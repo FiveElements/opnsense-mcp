@@ -40,7 +40,7 @@ pub struct Rule {
     pub reason: &'static str,
 }
 
-const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
+pub const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
     Rule { pattern, risk, reason }
 }
 
@@ -169,7 +169,8 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
-    if let Some(r) = RULES.iter().find(|r| matches(r.pattern, path)) {
+    let domain_rules = super::overrides::DOMAIN_RULES.iter().flat_map(|t| t.iter());
+    if let Some(r) = RULES.iter().chain(domain_rules).find(|r| matches(r.pattern, path)) {
         return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method });
     }
     if Catalog::is_denied(path.module(), path.controller(), path.command()) {
@@ -246,7 +247,7 @@ mod tests {
     #[test]
     fn rules_point_to_catalog_endpoints() {
         let c = Catalog::embedded();
-        for r in RULES {
+        for r in RULES.iter().chain(super::super::overrides::DOMAIN_RULES.iter().flat_map(|t| t.iter())) {
             let segs: Vec<&str> = r.pattern.split('/').collect();
             assert_eq!(segs.len(), 3, "{}", r.pattern);
             let hit = c.find(None, None, usize::MAX).into_iter().any(|e| {

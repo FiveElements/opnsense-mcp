@@ -4,7 +4,15 @@
 //! [`OVERRIDES`]. Seuls les champs donnés changent ; un id inconnu fait échouer la construction du registre
 //! (et donc les tests). Pour un type sans contrôleur CRUD généré, ajouter un [`ManualKind`] dans [`MANUAL`].
 //! Pour retirer un type, l'ajouter à [`DENIED_KINDS`] (ou son module à [`DENIED_MODULES`]).
-use super::kinds::{Cascade, Risk, ToggleMode};
+use super::kinds::{Cascade, KeyGen, Risk, ToggleMode};
+
+/// Surcharges et actions par domaine (une table par fichier de `overrides/`).
+pub mod vpn_plugins;
+
+/// Tables de surcharges des domaines, appliquées après [`OVERRIDES`].
+pub const DOMAIN_OVERRIDES: &[&[Override]] = &[vpn_plugins::OVERRIDES];
+/// Règles d'actions des domaines, consultées après `actions::RULES`.
+pub const DOMAIN_RULES: &[&[super::actions::Rule]] = &[vpn_plugins::RULES];
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
 pub const DENIED_MODULES: &[&str] = &["auth"];
@@ -38,6 +46,8 @@ pub struct Override {
     /// L'écriture est effective sans apply.
     pub apply_none: bool,
     pub notes: &'static [&'static str],
+    /// Génération de clé par l'API (déclencheur `<generate>`, toujours confirmée).
+    pub keygen: Option<KeyGen>,
 }
 
 impl Override {
@@ -57,6 +67,7 @@ impl Override {
             read_only: false,
             apply_none: false,
             notes: &[],
+            keygen: None,
         }
     }
 }

@@ -34,6 +34,23 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 **Kinds** : un par collection de chaque contrôleur CRUD (`ApiMutableModelControllerBase`) d'OPNsense 26.7.11 et des plugins, id `module.controller.noun` (`firewall.d_nat.rule`, `unbound.settings.forward`, `haproxy.settings.backend`, `routes.routes.route`…), générés dans `data/opnsense_models.json` puis ajustés à la main (`src/domain/overrides.rs`). Les ids historiques restent acceptés comme alias : `kea.subnet`, `kea.reservation`, `kea.lease`, `unbound.host_override`, `unbound.host_alias`, `wireguard.client`, `wireguard.server`, `firewall.alias`, `firewall.rule`, `core.service` (et `firewall.d_nat`, `unbound.forward`, `dnsmasq.host`, `kea.option`, `routes.static`, `routing.gateway`…). Le module `auth` (comptes, clés d'API) n'est jamais exposé.
 
+### Domaine VPN et plugins
+
+Vérifié contre les contrôleurs PHP et modèles XML d'OPNsense 26.7.11 (cœur et plugins), surcharges et actions dans `src/domain/overrides/vpn_plugins.rs`.
+
+| Module | Kinds | Particularités |
+|---|---|---|
+| WireGuard | `wireguard.server` (instances, écritures confirmées), `wireguard.client` (pairs) | `servers` d'un pair conservé quand le patch l'omet ; clés privées et PSK masquées ; **génération par l'API** : `privkey: "<generate>"` (instance : paire générée par `key_pair`, seule la clé publique apparaît) et `psk: "<generate>"` (pair), toujours confirmées par l'humain, la clé part directement vers OPNsense ; réglages globaux : `api_get wireguard/general/get`, `action wireguard/general/set` (renforcée) |
+| OpenVPN | `openvpn.instances.instance` (écritures confirmées), `openvpn.instances.static_key`, `openvpn.client_overwrites.cso` | clés statiques jamais renvoyées, `key: "<generate>"` selon `mode` (crypt → tls-crypt, auth → tls-auth, crypt-v2 → tls-crypt-v2-server) ; export client interdit ; sessions par `api_get openvpn/service/search_sessions` |
+| IPsec | `ipsec.connections.{connection,local,remote,child}`, `ipsec.pools.pool`, `ipsec.vti.vti`, `ipsec.manual_spd.spd`, `ipsec.pre_shared_keys.item`, `ipsec.key_pairs.item` | supprimer une connexion supprime ses locals, remotes et children (compte annoncé dans la confirmation) ; PSK et clés privées masquées ; `gen_key_pair` interdit ; sessions : `api_get ipsec/sessions/search_phase1`/`search_phase2`, `connect` (confirmé) / `disconnect` (renforcé) par `action` |
+| HAProxy, nginx, Caddy | `haproxy.settings.*`, `nginx.settings.*`, `caddy.reverse_proxy.*` | SafeDelete ; mots de passe masqués ; `configtest`/`testconfig` libres, arrêt du service renforcé, maintenance des serveurs HAProxy confirmée ; exports et configurations générées interdits |
+| Client ACME | `acmeclient.{accounts,certificates,validations,actions}.*` | `set` = `update` ; clés de compte, EAB et identifiants d'API DNS masqués ; `sign`, `register`, `automation` confirmés, `revoke` et `removekey` renforcés, `reset` interdit |
+| FRR (`quagga`) | BGP, OSPF, OSPFv3, BFD, routes statiques (écritures confirmées) | toggles = bascules ; SafeDelete ; apply renforcé |
+| Tailscale, ZeroTier | `tailscale.settings.subnet`, `zerotier.network.network` | ZeroTier sans apply : toggle et delete rejoignent/quittent le réseau immédiatement (confirmés) |
+| Telegraf, CrowdSec, ntopng | aucun kind (réglages globaux, listes) | lecture par `api_get`, réglages par `action` (`*/general/set`, confirmé) ; jetons Telegraf jamais exposés ; `crowdsec/decisions/del` confirmé |
+
+Un plugin non installé répond HTTP 404 : l'erreur l'indique avec son paquet (`os-haproxy`, `os-frr`, `os-acme-client`…).
+
 **Resources** : `opnsense://kinds`, `opnsense://status/system`, `opnsense://status/services`, `opnsense://status/wireguard`, `opnsense://kea/leases` (500 baux au plus, `truncated: true` au-delà).
 
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.

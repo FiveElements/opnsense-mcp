@@ -168,6 +168,32 @@ pub enum Apply {
     FirewallReload,
 }
 
+/// Génération de matériel secret par l'API OPNsense (`wireguard/server/key_pair`, `openvpn/instances/gen_key`…) :
+/// déclenchée par la valeur [`KeyGen::TRIGGER`] dans le premier champ cible d'un create/update, toujours confirmée
+/// par l'humain ; la clé générée part directement dans l'objet et n'est jamais renvoyée (seuls les champs non secrets,
+/// comme la clé publique, apparaissent dans le diff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyGen {
+    /// `module/controller/command` (GET, sans effet de bord persistant).
+    pub endpoint: &'static str,
+    /// Champ de l'objet qui choisit l'argument de l'endpoint (vide = sans argument).
+    pub arg_field: &'static str,
+    /// Valeur du champ → argument ; la première entrée vaut pour un champ absent (défaut du modèle).
+    pub arg_map: &'static [(&'static str, &'static str)],
+    /// (champ de la réponse, champ de l'objet) ; le premier champ de l'objet porte le déclencheur.
+    pub fields: &'static [(&'static str, &'static str)],
+}
+
+impl KeyGen {
+    /// Valeur à donner au champ cible pour demander une génération côté OPNsense.
+    pub const TRIGGER: &'static str = "<generate>";
+
+    /// Champ de l'objet qui porte le déclencheur.
+    pub fn trigger_field(&self) -> &'static str {
+        self.fields.first().map_or("", |(_, to)| to)
+    }
+}
+
 /// Suppression en cascade : les objets du kind `kind` dont le champ `field` vaut l'uuid supprimé disparaissent aussi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cascade {
@@ -206,6 +232,8 @@ pub struct KindSpec {
     pub preserve_fields: Vec<String>,
     /// Remarques montrées à l'agent (SafeDelete, sémantique particulière…).
     pub notes: Vec<String>,
+    /// Génération de clé par l'API (voir [`KeyGen`]).
+    pub keygen: Option<KeyGen>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +341,7 @@ impl KindSpec {
             cascade: None,
             preserve_fields: vec![],
             notes: vec![],
+            keygen: None,
         };
         spec.derive_risk();
         spec
@@ -352,6 +381,7 @@ impl KindSpec {
             cascade: None,
             preserve_fields: vec![],
             notes: vec![],
+            keygen: None,
         };
         spec.derive_risk();
         spec
@@ -393,6 +423,9 @@ impl KindSpec {
         }
         self.preserve_fields.extend(o.preserve_fields.iter().map(|s| (*s).to_owned()));
         self.notes.extend(o.notes.iter().map(|s| (*s).to_owned()));
+        if o.keygen.is_some() {
+            self.keygen = o.keygen;
+        }
         if let (Some(mode), Some(crud)) = (o.toggle_mode, self.crud.as_mut())
             && let Some(t) = crud.toggle.as_mut()
         {
@@ -439,7 +472,7 @@ impl Registry {
             .map(KindSpec::from_generated)
             .collect();
         kinds.extend(overrides::MANUAL.iter().map(KindSpec::from_manual));
-        for o in overrides::OVERRIDES {
+        for o in overrides::OVERRIDES.iter().chain(overrides::DOMAIN_OVERRIDES.iter().flat_map(|t| t.iter())) {
             let spec = kinds
                 .iter_mut()
                 .find(|k| k.id == o.id)
