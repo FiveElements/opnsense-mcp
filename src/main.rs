@@ -1,7 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
-use clap::Parser;
 use opnsense_mcp::{
     app::{OpnsenseService, ServicePolicy},
     backup::FsBackupStore,
@@ -21,10 +20,16 @@ async fn main() -> anyhow::Result<()> {
         .add_directive("rmcp=info".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).init();
 
-    let cfg = Config::parse();
+    let (cfg, warnings) = Config::load();
+    for w in &warnings {
+        tracing::warn!("{w}");
+    }
     // Garde-fous avant toute construction (et sans appel réseau : démarrage immédiat).
     let http_token = match cfg.transport {
-        Transport::Http => Some(http::validate(cfg.bind, cfg.http_token.as_ref())?.clone()),
+        Transport::Http => {
+            http::validate_origins(&cfg.allowed_origins)?;
+            Some(http::validate(cfg.bind, cfg.http_token.as_ref())?.clone())
+        }
         Transport::Stdio => None,
     };
     let server = build_server(&cfg)?;
@@ -41,9 +46,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn build_server(cfg: &Config) -> anyhow::Result<OpnsenseMcp> {
-    if cfg.insecure && cfg.ca_cert.is_some() {
-        tracing::warn!("OPNSENSE_INSECURE annule OPNSENSE_CA_CERT : la vérification TLS est désactivée");
-    }
     let client = HttpClient::new(HttpClientOptions {
         base_url: cfg.url.clone(),
         api_key: cfg.api_key.clone(),
@@ -67,7 +69,7 @@ async fn serve_http(
     token: opnsense_mcp::config::SecretString,
 ) -> anyhow::Result<()> {
     let ct = tokio_util::sync::CancellationToken::new();
-    let router = http::router(server, token, ct.child_token());
+    let router = http::router(server, token, &cfg.allowed_origins, ct.child_token());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(bind = %cfg.bind, "MCP streamable HTTP sur /mcp");
     axum::serve(listener, router)

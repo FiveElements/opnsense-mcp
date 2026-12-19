@@ -27,6 +27,15 @@ pub struct HttpClientOptions {
     pub timeout: Duration,
 }
 
+/// Délai maximal d'établissement de la connexion TCP/TLS (borné par `timeout`).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Taille maximale d'une réponse JSON : au-delà, la réponse est refusée.
+pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Taille maximale d'un téléchargement brut (sauvegarde `config.xml`).
+pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Pause avant l'unique nouvel essai d'un GET en échec de connexion.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// Client HTTP réel (reqwest + rustls, authentification Basic).
 #[derive(Clone)]
 pub struct HttpClient {
@@ -45,17 +54,31 @@ impl std::fmt::Debug for HttpClient {
 impl HttpClient {
     pub fn new(opts: HttpClientOptions) -> Result<Self, ApiError> {
         validate_base_url(&opts.base_url)?;
+        if opts.insecure && opts.ca_cert.is_some() {
+            return Err(ApiError::Transport(
+                "OPNSENSE_INSECURE et OPNSENSE_CA_CERT sont incompatibles : retirer OPNSENSE_INSECURE pour valider \
+                 le certificat avec le CA fourni"
+                    .into(),
+            ));
+        }
         let mut builder = reqwest::Client::builder()
             .timeout(opts.timeout)
+            .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
+            // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
         if let Some(path) = &opts.ca_cert {
             let pem = std::fs::read(path)
                 .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
-            let cert =
-                reqwest::Certificate::from_pem(&pem).map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
-            builder = builder.add_root_certificate(cert);
-        }
-        if opts.insecure {
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
+            if certs.is_empty() {
+                return Err(ApiError::Transport(format!("CA invalide: aucun certificat PEM dans {}", path.display())));
+            }
+            // Seul le CA fourni est accepté : pas de repli sur les racines publiques ou du système.
+            builder = builder.tls_certs_only(certs);
+        } else if opts.insecure {
+            tracing::warn!("OPNSENSE_INSECURE : vérification TLS désactivée, préférer OPNSENSE_CA_CERT");
             builder = builder.danger_accept_invalid_certs(true);
         }
         let http = builder.build().map_err(|e| ApiError::Transport(e.to_string()))?;
@@ -71,35 +94,82 @@ impl HttpClient {
         format!("{}/{}", self.base, path)
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder, path: &ApiPath) -> Result<reqwest::Response, ApiError> {
+    /// Envoie la requête construite par `build`. Un GET (`retry`) en échec de connexion est retenté une fois :
+    /// rien n'a atteint OPNsense, le nouvel essai est donc sans effet de bord.
+    async fn send(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        path: &ApiPath,
+        retry: bool,
+    ) -> Result<reqwest::Response, ApiError> {
         tracing::debug!(%path, "appel API OPNsense");
-        let resp = req
-            .basic_auth(self.key.expose(), Some(self.secret.expose()))
-            .send()
-            .await
-            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        let attempt = || build().basic_auth(self.key.expose(), Some(self.secret.expose())).send();
+        let resp = match attempt().await {
+            Err(e) if retry && e.is_connect() => {
+                tracing::debug!(%path, "échec de connexion, nouvel essai");
+                tokio::time::sleep(RETRY_DELAY).await;
+                attempt().await
+            }
+            other => other,
+        }
+        .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ApiError::Unauthorized(status.as_u16()));
         }
+        if status.is_redirection() {
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                message: "redirection refusée : vérifier OPNSENSE_URL (schéma, hôte et port exacts)".into(),
+            });
+        }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http { status: status.as_u16(), message: error_message(&body) });
+            let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                message: error_message(&String::from_utf8_lossy(&body)),
+            });
         }
         Ok(resp)
     }
 
-    async fn json(&self, req: reqwest::RequestBuilder, path: &ApiPath) -> Result<Value, ApiError> {
-        let resp = self.send(req, path).await?;
-        let text = resp.text().await.map_err(|e| ApiError::Transport(e.to_string()))?;
-        let value: Value = if text.trim().is_empty() {
+    /// Lit une réponse JSON. `check` : détecter les échecs « HTTP 200 » (POST uniquement ; un GET générique
+    /// peut légitimement renvoyer `status: failed`, par exemple l'état d'une passerelle).
+    async fn json(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        path: &ApiPath,
+        retry: bool,
+        check: bool,
+    ) -> Result<Value, ApiError> {
+        let resp = self.send(build, path, retry).await?;
+        let bytes = read_limited(resp, MAX_JSON_BYTES).await?;
+        let value: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
             Value::Null
         } else {
-            serde_json::from_str(&text).map_err(|e| ApiError::Decode(e.to_string()))?
+            serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))?
         };
-        outcome::check(&value)?;
+        if check {
+            outcome::check(&value)?;
+        }
         Ok(value)
     }
+}
+
+/// Lit le corps en refusant de dépasser `limit` octets (protège la mémoire et le contexte de l'agent).
+async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let too_big = || ApiError::Decode(format!("réponse trop volumineuse (plus de {} Kio)", limit / 1024));
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Transport(e.without_url().to_string()))? {
+        if buf.len() + chunk.len() > limit {
+            return Err(too_big());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// HTTPS obligatoire : la clé et le secret partent en Basic à chaque requête.
@@ -107,6 +177,12 @@ impl HttpClient {
 fn validate_base_url(raw: &str) -> Result<(), ApiError> {
     let url =
         reqwest::Url::parse(raw).map_err(|e| ApiError::Transport(format!("OPNSENSE_URL invalide ({raw}): {e}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        // Ne pas recopier l'URL : elle contient des identifiants.
+        return Err(ApiError::Transport(
+            "OPNSENSE_URL ne doit pas contenir d'identifiants (user:pass@) : utiliser OPNSENSE_API_KEY/SECRET".into(),
+        ));
+    }
     let loopback = match url.host() {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -135,19 +211,22 @@ fn error_message(body: &str) -> String {
 #[async_trait]
 impl OpnsenseApi for HttpClient {
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
-        self.json(self.http.get(self.url(path)), path).await
+        let url = self.url(path);
+        self.json(|| self.http.get(&url), path, true, false).await
     }
 
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
-        // OPNsense attend un corps JSON (éventuellement vide) sur les POST.
+        // OPNsense attend un corps JSON (éventuellement vide) sur les POST. Jamais retenté (écriture possible).
         let empty = Value::Object(Default::default());
-        let req = self.http.post(self.url(path)).json(body.unwrap_or(&empty));
-        self.json(req, path).await
+        let body = body.unwrap_or(&empty);
+        let url = self.url(path);
+        self.json(|| self.http.post(&url).json(body), path, false, true).await
     }
 
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
-        let resp = self.send(self.http.get(self.url(path)), path).await?;
-        Ok(resp.bytes().await.map_err(|e| ApiError::Transport(e.to_string()))?.to_vec())
+        let url = self.url(path);
+        let resp = self.send(|| self.http.get(&url), path, true).await?;
+        read_limited(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -173,16 +252,51 @@ mod tests {
     }
 
     #[test]
-    fn debug_does_not_leak_credentials() {
-        let c = HttpClient::new(HttpClientOptions {
+    fn base_url_rejects_userinfo_without_echoing_it() {
+        for raw in ["https://admin:hunter2@fw", "https://admin@fw", "http://u:hunter2@127.0.0.1"] {
+            let err = validate_base_url(raw).unwrap_err().to_string();
+            assert!(err.contains("identifiants"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    fn opts() -> HttpClientOptions {
+        HttpClientOptions {
             base_url: "https://fw/".into(),
             api_key: SecretString::new("K"),
             api_secret: SecretString::new("S3cr3t"),
             ca_cert: None,
             insecure: false,
             timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn insecure_and_ca_cert_are_mutually_exclusive() {
+        let err = HttpClient::new(HttpClientOptions {
+            insecure: true,
+            ca_cert: Some(PathBuf::from("does-not-matter.pem")),
+            ..opts()
         })
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().contains("incompatibles"), "{err}");
+        assert!(HttpClient::new(HttpClientOptions { insecure: true, ..opts() }).is_ok());
+    }
+
+    #[test]
+    fn ca_cert_without_certificate_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("opnsense-mcp-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem = dir.join("empty.pem");
+        std::fs::write(&pem, "pas un certificat").unwrap();
+        let err = HttpClient::new(HttpClientOptions { ca_cert: Some(pem), ..opts() }).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.to_string().contains("CA invalide"), "{err}");
+    }
+
+    #[test]
+    fn debug_does_not_leak_credentials() {
+        let c = HttpClient::new(opts()).unwrap();
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("S3cr3t"));
         assert_eq!(c.url(&ApiPath::new("core", "system", "status")), "https://fw/api/core/system/status");

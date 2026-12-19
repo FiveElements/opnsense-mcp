@@ -13,8 +13,12 @@ use wiremock::{
 };
 
 fn client(server: &MockServer) -> HttpClient {
+    client_for(server.uri())
+}
+
+fn client_for(base_url: String) -> HttpClient {
     HttpClient::new(HttpClientOptions {
-        base_url: server.uri(),
+        base_url,
         api_key: SecretString::new("key"),
         api_secret: SecretString::new("secret"),
         ca_cert: None,
@@ -120,4 +124,77 @@ async fn transport_error_does_not_leak_url_credentials() {
     let err = c.get(&ApiPath::new("core", "system", "status")).await.unwrap_err();
     assert!(matches!(err, ApiError::Transport(_)));
     assert!(!err.to_string().contains("secret"));
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api/core/system/status"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "https://attacker.example/steal"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    match client(&server).get(&ApiPath::new("core", "system", "status")).await {
+        Err(ApiError::Http { status: 302, message }) => assert!(message.contains("redirection"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn oversized_json_is_refused() {
+    let server = MockServer::start().await;
+    let big = format!("{{\"data\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
+    Mock::given(path("/api/core/big/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(big))
+        .mount(&server)
+        .await;
+    match client(&server).get(&ApiPath::new("core", "big", "get")).await {
+        Err(ApiError::Decode(m)) => assert!(m.contains("volumineuse"), "{m}"),
+        other => panic!("{:?}", other.map(|_| "ok")),
+    }
+}
+
+#[tokio::test]
+async fn failure_detection_applies_to_post_only() {
+    let server = MockServer::start().await;
+    // Un GET générique peut légitimement décrire un état « failed » (passerelle, service…).
+    Mock::given(method("GET"))
+        .and(path("/api/routes/gateway/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "failed", "items": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/firewall/filter/apply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "failed"})))
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let v = c.get(&ApiPath::new("routes", "gateway", "status")).await.unwrap();
+    assert_eq!(v["status"], "failed");
+    assert!(matches!(c.post(&ApiPath::new("firewall", "filter", "apply"), None).await, Err(ApiError::Rejected { .. })));
+}
+
+#[tokio::test]
+async fn get_is_retried_once_after_connection_failure() {
+    // Port libre, encore fermé au premier essai ; le faux OPNsense l'ouvre avant le nouvel essai.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let c = client_for(format!("http://127.0.0.1:{port}"));
+    let call = tokio::spawn(async move { c.get(&ApiPath::new("core", "system", "status")).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let server = MockServer::builder().listener(listener).start().await;
+    Mock::given(path("/api/core/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": 1})))
+        .mount(&server)
+        .await;
+    let v = call.await.unwrap().unwrap();
+    assert_eq!(v["ok"], 1);
+}
+
+#[tokio::test]
+async fn post_is_never_retried() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let c = client_for(format!("http://127.0.0.1:{port}"));
+    let err = c.post(&ApiPath::new("core", "service", "restart"), None).await.unwrap_err();
+    assert!(matches!(err, ApiError::Transport(_)), "{err:?}");
 }

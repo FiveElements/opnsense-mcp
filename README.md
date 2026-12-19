@@ -22,16 +22,18 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 | `get` | Objet par uuid (selects aplatis, `raw` possible) | lecture |
 | `create` | Création (`dry_run`) | écriture |
 | `update` | Patch partiel + **diff** (`dry_run`) | destructif, idempotent |
-| `delete` | Suppression après **confirmation utilisateur** | destructif |
+| `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
-| `apply` | `reconfigure` du service ; pare-feu : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif |
-| `service_status` / `service_control` | Services (stop/restart confirmés) | lecture / destructif |
+| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour les règles et alias du pare-feu, Unbound, Kea et WireGuard (`apply_needs_confirmation` dans `list_kinds`) ; pare-feu : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif, non idempotent |
+| `service_status` / `service_control` | Services (`stop` et `restart` confirmés par l'utilisateur) | lecture / destructif |
 | `wireguard_status`, `system_status` | État sans secrets | lecture |
 | `find_endpoints` / `api_get` | Catalogue des 2471 endpoints et lecture GET générique sûre | lecture |
 
 **Kinds** : `kea.subnet`, `kea.reservation`, `kea.lease`, `unbound.host_override`, `unbound.host_alias`, `wireguard.client`, `wireguard.server`, `firewall.alias`, `firewall.rule`, `core.service`.
 
-**Resources** : `opnsense://kinds`, `opnsense://status/system`, `opnsense://status/services`, `opnsense://status/wireguard`, `opnsense://kea/leases`.
+**Resources** : `opnsense://kinds`, `opnsense://status/system`, `opnsense://status/services`, `opnsense://status/wireguard`, `opnsense://kea/leases` (500 baux au plus, `truncated: true` au-delà).
+
+Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
 **Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
 
@@ -40,18 +42,22 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 | Variable | Rôle | Défaut |
 |---|---|---|
 | `OPNSENSE_URL` | URL d'OPNsense | requis |
-| `OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET` | Identifiants API (jamais journalisés) | requis |
-| `OPNSENSE_CA_CERT` | CA PEM pour un certificat auto-signé | — |
-| `OPNSENSE_INSECURE` | Désactive la vérification TLS (déconseillé) | `false` |
-
-Les booléens acceptent `1/0`, `true/false`, `yes/no`, `on/off`. L'URL doit être en `https` (sauf boucle locale).
+| `OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET` | Identifiants API (jamais journalisés ; `--api-secret` en argument est déprécié) | requis |
+| `OPNSENSE_CA_CERT` | CA PEM (un ou plusieurs certificats) : **seul** ce CA est accepté, sans repli sur les racines publiques | — |
+| `OPNSENSE_INSECURE` | Désactive la vérification TLS (déconseillé, avertissement au démarrage ; refusé avec `OPNSENSE_CA_CERT`) | `false` |
+| `OPNSENSE_TIMEOUT_SECS` | Délai maximal d'une requête (connexion : 5 s au plus) | `30` |
 | `OPNSENSE_ALLOW_WRITES` | Autorise les écritures | `false` |
 | `OPNSENSE_BACKUP_DIR` / `OPNSENSE_BACKUP_KEEP` | Sauvegardes `config.xml` avant écriture | `%LOCALAPPDATA%/opnsense-mcp/backups`, 30 |
 | `OPNSENSE_REDACT_PUBKEYS` | Masque aussi les clés publiques | `false` |
 | `OPNSENSE_SKIP_CONFIRMATION` | Désactive l'élicitation (clients sans support) — décision de l'utilisateur | `false` |
 | `MCP_TRANSPORT` | `stdio` ou `http` | `stdio` |
-| `MCP_BIND` / `MCP_HTTP_TOKEN` | HTTP : boucle locale **obligatoire**, jeton ≥ 32 caractères obligatoire | `127.0.0.1:8765` |
+| `MCP_BIND` / `MCP_HTTP_TOKEN` | HTTP : boucle locale **obligatoire**, jeton aléatoire ≥ 32 caractères (≥ 10 caractères distincts) obligatoire ; `--http-token` en argument est déprécié | `127.0.0.1:8765` |
+| `MCP_ALLOWED_ORIGINS` | HTTP : origines navigateur autorisées (virgules, ex. `http://localhost:6274`) ; par défaut toute requête portant un en-tête `Origin` est refusée (403) | — |
 | `OPNSENSE_MCP_LOG` | Filtre de logs (stderr) | `info` |
+
+Les booléens acceptent `1/0`, `true/false`, `yes/no`, `on/off`.
+
+Client HTTP vers OPNsense : `https` obligatoire (sauf boucle locale), URL sans identifiants (`user:pass@` refusé), aucune redirection suivie (les identifiants Basic ne quittent jamais l'hôte configuré), réponses JSON plafonnées à 4 Mio, un seul nouvel essai pour un GET en échec de connexion (jamais pour un POST).
 
 Exemple Claude Code (`.mcp.json`) :
 
@@ -71,7 +77,7 @@ Exemple Claude Code (`.mcp.json`) :
 }
 ```
 
-Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKEN`, puis client sur `http://127.0.0.1:8765/mcp` avec l'en-tête `Authorization: Bearer <jeton>`.
+Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKEN` (ex. `openssl rand -hex 32`), puis client sur `http://127.0.0.1:8765/mcp` avec l'en-tête `Authorization: Bearer <jeton>`. Les clients non navigateurs n'envoient pas d'en-tête `Origin` ; pour un client web (inspecteur MCP…), déclarer son origine dans `MCP_ALLOWED_ORIGINS`.
 
 ## Architecture
 
@@ -92,7 +98,7 @@ Les dépendances vont vers l'intérieur : `mcp → app → domain/opnsense`. La 
 
 ```sh
 cargo test                       # unitaires + wiremock + bout en bout MCP
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --all
 cargo deny check
 cargo build --release
