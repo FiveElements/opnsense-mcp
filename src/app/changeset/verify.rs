@@ -76,9 +76,12 @@ pub(crate) async fn verify_update(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    if sent.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec.separator(k))) {
+    // Feuilles envoyées (noms pointés dans les conteneurs : `option_data.routers`, `destination.port`).
+    let mut leaves = Vec::new();
+    item::leaves(sent, "", &mut leaves);
+    if leaves.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec.separator(k))) {
         Verified::Applied(None)
-    } else if sent.keys().all(|k| same(item::field(&now, k), item::field(&before, k), spec.separator(k))) {
+    } else if leaves.iter().all(|(k, _)| same(item::field(&now, k), item::field(&before, k), spec.separator(k))) {
         Verified::NotApplied
     } else {
         Verified::Unknown("l'objet relu ne correspond ni à l'état d'avant ni à l'état demandé".into())

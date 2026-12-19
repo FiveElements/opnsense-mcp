@@ -138,9 +138,10 @@ async fn tools_are_few_and_correctly_annotated() {
         }
     }
     let prompts = client.list_all_prompts().await.unwrap();
-    assert_eq!(prompts.len(), 6);
-    let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.contains(&"open-port") && names.contains(&"block-host"), "{names:?}");
+    assert_eq!(prompts.len(), 9);
+    for name in ["open-port", "block-host", "reserve-ip", "dns-override", "block-domain"] {
+        assert!(prompts.iter().any(|p| p.name == name), "prompt {name}");
+    }
     client.cancel().await.unwrap();
 }
 

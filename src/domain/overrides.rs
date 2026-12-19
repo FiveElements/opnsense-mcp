@@ -5,9 +5,16 @@
 //! (et donc les tests). Pour un type sans contrôleur CRUD généré, ajouter un [`ManualKind`] dans [`MANUAL`].
 //! Pour retirer un type, l'ajouter à [`DENIED_KINDS`] (ou son module à [`DENIED_MODULES`]).
 //!
-//! **Surcharges d'un domaine** (pare-feu, DNS, VPN…) : un fichier `overrides/<domaine>.rs` qui expose un [`Domain`]
-//! (surcharges, kinds manuels, règles d'actions, contrôle des paramètres d'actions), enregistré par une ligne dans
-//! [`DOMAINS`]. Ses surcharges s'appliquent après [`OVERRIDES`], ses règles d'actions avant `actions::RULES`.
+//! **Domaines** (pare-feu, DNS/DHCP, système, VPN…) : un fichier `overrides/<domaine>.rs` expose un [`Domain`]
+//! (surcharges, kinds manuels, kinds « settings », règles d'actions, contrôle des paramètres d'actions) et
+//! s'enregistre par **une ligne** dans [`DOMAINS`]. Ordre de priorité (voir `docs/DESIGN.md`) :
+//! 1. tables centrales de ce fichier (`DENIED_*`, [`OVERRIDES`], [`MANUAL`]) et `actions::RULES` ;
+//! 2. contributions des domaines, dans l'ordre de [`DOMAINS`] : leurs surcharges s'appliquent après les surcharges
+//!    centrales et se cumulent ; une règle d'action de domaine précise une règle centrale ;
+//! 3. un domaine **ne peut pas assouplir** une décision centrale : risque d'apply abaissé, confirmation d'écriture
+//!    retirée, `apply_none` sur un kind confirmé, règle d'action moins stricte que la règle centrale ou ouvrant un
+//!    endpoint exclu du catalogue. La construction du registre échoue (surcharges) ou la règle centrale l'emporte
+//!    (actions), sauf exception explicite : champ `relax` renseigné avec sa justification.
 use serde_json::{Map, Value};
 
 use super::{
@@ -16,28 +23,53 @@ use super::{
 };
 use crate::opnsense::ApiPath;
 
+mod dns_dhcp;
 mod firewall;
 
-/// Domaines enregistrés (un fichier par domaine dans `overrides/`).
-pub const DOMAINS: &[Domain] = &[
-    // une ligne par domaine
-    firewall::DOMAIN,
-];
+/// Domaines enregistrés : une ligne par fichier `overrides/<domaine>.rs`.
+pub const DOMAINS: &[Domain] = &[firewall::DOMAIN, dns_dhcp::DOMAIN];
 
 /// Contrôle des paramètres d'une action : `None` = action hors du domaine, `Some(Err)` = refus avant confirmation.
 pub type BodyCheck = fn(&ApiPath, Option<&Map<String, Value>>) -> Option<Result<(), String>>;
 
-/// Contributions d'un domaine au registre et à la table des actions.
+/// Contributions d'un domaine au registre et à la table des actions (champs vides par défaut : `..Domain::new(nom)`).
 #[derive(Debug, Clone, Copy)]
 pub struct Domain {
     pub name: &'static str,
-    /// Surcharges de kinds (appliquées après [`OVERRIDES`]).
+    /// Surcharges de kinds, appliquées après [`OVERRIDES`] (plusieurs surcharges d'un même kind se cumulent).
     pub overrides: &'static [Override],
-    /// Kinds écrits à la main (ajoutés après [`MANUAL`]).
+    /// Kinds écrits à la main, ajoutés après [`MANUAL`].
     pub manual: &'static [ManualKind],
-    /// Règles d'actions, consultées avant `actions::RULES`.
+    /// Règles d'actions : précisent `actions::RULES` sans pouvoir l'assouplir (voir `actions::find_rule`).
     pub rules: &'static [Rule],
+    /// Contrôle des paramètres des actions du domaine, avant toute confirmation.
     pub check_body: Option<BodyCheck>,
+}
+
+impl Domain {
+    pub const fn new(name: &'static str) -> Self {
+        Self { name, overrides: &[], manual: &[], rules: &[], check_body: None }
+    }
+}
+
+/// Toutes les surcharges : fichier central puis domaines (`true` = surcharge de domaine, qui ne peut pas assouplir).
+pub fn all_overrides() -> impl Iterator<Item = (&'static Override, bool)> {
+    OVERRIDES.iter().map(|o| (o, false)).chain(DOMAINS.iter().flat_map(|d| d.overrides.iter().map(|o| (o, true))))
+}
+
+/// Tous les kinds manuels : fichier central puis domaines.
+pub fn all_manual() -> impl Iterator<Item = &'static ManualKind> {
+    MANUAL.iter().chain(DOMAINS.iter().flat_map(|d| d.manual))
+}
+
+/// Règles d'action des domaines, dans l'ordre de [`DOMAINS`].
+pub fn domain_rules() -> impl Iterator<Item = &'static Rule> {
+    DOMAINS.iter().flat_map(|d| d.rules)
+}
+
+/// Contrôles de paramètres d'actions des domaines.
+pub fn body_checks() -> impl Iterator<Item = BodyCheck> {
+    DOMAINS.iter().filter_map(|d| d.check_body)
 }
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
@@ -71,7 +103,12 @@ pub struct Override {
     pub read_only: bool,
     /// L'écriture est effective sans apply.
     pub apply_none: bool,
+    /// Endpoint d'application `module/controller/command` à la place de celui détecté (confirmé comme tout apply).
+    pub apply: Option<&'static str>,
     pub notes: &'static [&'static str],
+    /// Exception explicite (surcharge de domaine seulement) : justification qui autorise à assouplir une décision
+    /// centrale (risque d'apply abaissé, confirmation retirée, `apply_none`).
+    pub relax: Option<&'static str>,
 }
 
 impl Override {
@@ -90,7 +127,9 @@ impl Override {
             preserve_fields: &[],
             read_only: false,
             apply_none: false,
+            apply: None,
             notes: &[],
+            relax: None,
         }
     }
 }

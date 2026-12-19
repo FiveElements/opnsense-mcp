@@ -1,6 +1,17 @@
 //! Workflows d'administration exposés comme prompts MCP.
-use rmcp::schemars;
+use rmcp::{handler::server::router::prompt::PromptRouter, schemars};
 use serde::Deserialize;
+
+use super::server::OpnsenseMcp;
+
+// Prompts des domaines : un fichier par domaine, chacun avec son routeur, réunis par [`domain_routers`].
+mod dns_dhcp;
+mod firewall;
+
+/// Routeurs de prompts des domaines, ajoutés à celui du serveur (prompts généraux).
+pub(super) fn domain_routers() -> PromptRouter<OpnsenseMcp> {
+    OpnsenseMcp::firewall_prompt_router() + OpnsenseMcp::dns_dhcp_prompt_router()
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AddDeviceArgs {

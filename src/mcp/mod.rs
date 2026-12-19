@@ -5,7 +5,6 @@ pub mod http;
 mod metadata;
 mod mrtr;
 mod prompts;
-mod prompts_firewall;
 mod resources;
 mod server;
 mod tasks;

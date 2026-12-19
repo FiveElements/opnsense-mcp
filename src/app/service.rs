@@ -907,8 +907,6 @@ impl OpnsenseService {
     ) -> Result<(Map<String, Value>, Vec<String>), ServiceError> {
         let mut patch = item::normalize_patch(patch, &|f| spec.separator(f)).map_err(ServiceError::InvalidInput)?;
         let ignored = item::strip_masked(&mut patch);
-        // Noms pointés (champs imbriqués) : un conflit est refusé avant toute lecture ou écriture.
-        item::nest_dotted(&patch).map_err(ServiceError::InvalidInput)?;
         Ok((patch, ignored))
     }
 
@@ -981,9 +979,7 @@ impl OpnsenseService {
             action: WriteAction::Create,
             uuid: None,
             path: crud_path(spec, CrudVerb::Add)?,
-            body: Some(
-                json!({ crud.body_key.as_str(): item::nest_dotted(&item).map_err(ServiceError::InvalidInput)? }),
-            ),
+            body: Some(json!({ crud.body_key.as_str(): item })),
             sent: item,
             enabled: None,
             preimage: None,
@@ -1008,9 +1004,7 @@ impl OpnsenseService {
             action: WriteAction::Update,
             uuid: Some(uuid.into()),
             path: crud_path(spec, CrudVerb::Set)?.arg(uuid)?,
-            body: Some(
-                json!({ crud.body_key.as_str(): item::nest_dotted(&body_patch).map_err(ServiceError::InvalidInput)? }),
-            ),
+            body: Some(json!({ crud.body_key.as_str(): body_patch.clone() })),
             sent: body_patch,
             enabled: None,
             preimage: Some(current.clone()),
@@ -1133,6 +1127,7 @@ impl OpnsenseService {
         // Verrou avant la lecture : l'état lu (diff, servers réinjectés, pre-image) est celui qui sera écrit.
         let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
         let current = self.fetch_writable(spec, uuid).await?;
+        item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
         let changes = self.diff(spec, &current, &patch);
         let base = WriteOutcome {
             kind: spec.id.as_str(),
@@ -1975,6 +1970,7 @@ impl OpnsenseService {
                 let spec = kind.spec();
                 let (patch, _) = Self::prepare_patch(spec, &patch)?;
                 let current = self.fetch_writable(spec, &uuid).await?;
+                item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
                 let changes = item::diff_with(&current, &patch, &self.redactor, &|f| spec.separator(f));
                 let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
                 let line = format!(

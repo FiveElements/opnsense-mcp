@@ -371,6 +371,27 @@ impl KindSpec {
     }
 
     /// Applique une surcharge (voir `overrides.rs`).
+    /// Une surcharge de domaine ne peut pas assouplir le kind (risque d'apply, confirmation des écritures,
+    /// suppression de l'apply confirmé) sans exception explicite (`relax`).
+    fn check_not_relaxed(&self, o: &Override) -> Result<(), String> {
+        if o.relax.is_some() {
+            return Ok(());
+        }
+        let relaxed = if o.apply_risk.is_some_and(|r| r < self.apply_risk) {
+            Some("risque d'apply abaissé")
+        } else if o.critical_writes == Some(false) && self.critical_writes {
+            Some("confirmation des écritures retirée")
+        } else if o.apply_none && self.apply_needs_confirmation {
+            Some("apply confirmé retiré (apply_none)")
+        } else {
+            None
+        };
+        match relaxed {
+            Some(what) => Err(format!("surcharge de domaine pour {} : {what} sans exception relax", o.id)),
+            None => Ok(()),
+        }
+    }
+
     fn apply_override(&mut self, o: &Override) {
         self.aliases.extend(o.aliases.iter().map(|s| (*s).to_owned()));
         if let Some(d) = o.description {
@@ -397,6 +418,11 @@ impl KindSpec {
             && let Some(t) = crud.toggle.as_mut()
         {
             t.mode = mode;
+        }
+        if let Some(e) = o.apply.and_then(Endpoint3::parse) {
+            self.apply = Apply::Reconfigure(e);
+            self.apply_needs_confirmation = true;
+            self.apply_risk = self.apply_risk.max(Risk::Normal);
         }
         if o.read_only {
             self.crud = None;
@@ -438,13 +464,15 @@ impl Registry {
             .filter(|g| !overrides::DENIED_KINDS.contains(&g.id.as_str()))
             .map(KindSpec::from_generated)
             .collect();
-        let domains = overrides::DOMAINS;
-        kinds.extend(overrides::MANUAL.iter().chain(domains.iter().flat_map(|d| d.manual)).map(KindSpec::from_manual));
-        for o in overrides::OVERRIDES.iter().chain(domains.iter().flat_map(|d| d.overrides)) {
+        kinds.extend(overrides::all_manual().map(KindSpec::from_manual));
+        for (o, from_domain) in overrides::all_overrides() {
             let spec = kinds
                 .iter_mut()
                 .find(|k| k.id == o.id)
                 .ok_or_else(|| format!("surcharge pour un kind inconnu : {}", o.id))?;
+            if from_domain {
+                spec.check_not_relaxed(o)?;
+            }
             spec.apply_override(o);
         }
         kinds.sort_by(|a, b| a.id.cmp(&b.id));

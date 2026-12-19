@@ -114,16 +114,25 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - **Surcharger un kind** (`domain/overrides.rs`, pour les agents de domaine) : ajouter
   `Override { champ: valeur, ..Override::new("module.controller.noun") }` à `OVERRIDES`. Champs : `aliases`, `description`,
   `apply_risk`, `critical_writes`, `separators`, `secret_fields`, `system_rows`, `toggle_mode`, `cascade`, `preserve_fields`,
-  `read_only`, `apply_none`, `notes` (montrées dans `list_kinds`). Un type sans contrôleur CRUD détectable s'ajoute dans
+  `read_only`, `apply_none`, `apply` (autre endpoint d'application), `notes` (montrées dans `list_kinds`). Un type sans contrôleur CRUD détectable s'ajoute dans
   `MANUAL` ; un type à retirer dans `DENIED_KINDS`. Le test `every_endpoint_exists_in_catalog` vérifie chaque chemin. Un
   comportement nouveau se code une fois dans le service, piloté par un champ de `KindSpec`, jamais par un id.
-- **Domaines** (`domain/overrides/<domaine>.rs`) : chaque domaine exporte un `Domain { name, overrides, manual, rules, check_body }`
-  inscrit par une ligne dans `overrides::DOMAINS`. `Registry::build` enchaîne ses `manual` et `overrides` après les listes
-  centrales ; `actions::classify` consulte ses `rules` avant `RULES` (`rule_post` impose POST quand le catalogue documente
-  GET à tort, ex. `move_rule_before`, `toggle_rule_log`, `upload_rules`) ; `actions::check_body` lui soumet les paramètres d'une
-  action avant toute confirmation (paramètre trop large ou invalide = `InvalidInput`, l'humain n'est pas dérangé).
-- **Champs pointés** (`item::nest_dotted`, `item::field`) : un patch `destination.port` est envoyé imbriqué (`setNodes` ignore un
-  nom pointé sans erreur), et le diff lit la valeur imbriquée ; un champ donné seul et comme parent est refusé.
+- **Domaines** (`domain/overrides/<domaine>.rs`) : chaque domaine exporte un `Domain { overrides, manual, rules, check_body, .. }`
+  inscrit par une ligne dans `overrides::DOMAINS` (ordre de priorité et règle de non-assouplissement : section « Domaines »).
+  `rule_post` impose POST quand le catalogue documente GET à tort (`move_rule_before`, `toggle_rule_log`, `upload_rules`) ;
+  `actions::check_body` soumet au domaine les paramètres d'une action avant toute confirmation (paramètre trop large ou
+  invalide = `InvalidInput`, l'humain n'est pas dérangé).
+- **Conteneurs** (`option_data` des sous-réseaux et réservations Kea) : `setNodes` attend un objet imbriqué. Le patch accepte
+  un objet ou un nom pointé (`option_data.routers`) ; `item::normalize_patch` construit l'objet (4 niveaux au plus, séparateur
+  cherché sous le nom pointé), le diff et `strip_masked` travaillent sur les feuilles pointées, et `update` refuse un objet
+  qui ne désigne pas un conteneur de l'objet courant (sinon HTTP 500 d'OPNsense).
+- **Séparateurs `\n` détectés** par le générateur : `AliasContentField`, `<FieldSeparator>`, et les types de champ propres au
+  module qui découpent leur valeur sur `"\n"` (`KeaPoolsField` des `pools` Kea, options DHCP des interfaces).
+- **DNS et DHCP** (`overrides/dns_dhcp.rs`) : la DNSBL s'applique par `unbound/service/dnsbl` (bouton Apply de sa page :
+  rechargement des templates puis `blocklists.py update`), pas par `reconfigure` ; les forwards (dont DoT) et les ACL
+  Unbound, les plages dnsmasq, les sous-réseaux, pools de préfixes et pairs HA Kea demandent une confirmation à l'écriture ;
+  `dnsmasq.settings.option` renvoie toujours son `type` (le contrôleur vide `set_tag` ou `tag` selon le type posté) ;
+  dnsmasq et Kea sont en SafeDelete. Le vidage du cache Unbound reste interdit (historique de résolution, réponse non paginée).
 - **Découverte** : `list_kinds` sans argument renvoie les modules (nombre de types) et les alias ; avec `module` et/ou `query`
   (tous les mots dans l'id, les alias ou la description), des fiches limitées à `limit` (50 par défaut, 200 au plus).
 

@@ -87,7 +87,7 @@ pub struct GetArgs {
 pub struct CreateArgs {
     /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
-    /// Champs de l'objet (sans l'enveloppe, ex. {"hostname": "tv", "hw_address": "..."}). Selects : clés séparées par des virgules.
+    /// Champs de l'objet (sans l'enveloppe, ex. {"hostname": "tv", "hw_address": "..."}). Selects : clés séparées par des virgules. Conteneurs : nom pointé ("option_data.routers") ou objet.
     pub item: JsonObject,
     /// Montre ce qui serait créé sans rien écrire
     #[serde(default)]
@@ -102,7 +102,7 @@ pub struct UpdateArgs {
     /// uuid de l'objet à modifier
     #[schemars(regex(pattern = UUID_PATTERN))]
     pub uuid: String,
-    /// Champs à modifier uniquement (patch partiel)
+    /// Champs à modifier uniquement (patch partiel ; conteneurs : nom pointé ou objet)
     pub item: JsonObject,
     /// Calcule le diff sans rien écrire
     #[serde(default)]
@@ -333,7 +333,7 @@ impl OpnsenseMcp {
             ledger: Arc::new(ConfirmationLedger::new()),
             tasks: TaskManager::new(),
             tool_router,
-            prompt_router: Self::prompt_router() + Self::firewall_prompt_router(),
+            prompt_router: Self::prompt_router() + prompts::domain_routers(),
         }
     }
 

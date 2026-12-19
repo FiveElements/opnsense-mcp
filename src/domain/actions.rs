@@ -43,15 +43,25 @@ pub struct Rule {
     pub reason: &'static str,
     /// Verbe imposé quand le catalogue se trompe (ex. `isPost()` exigé mais documenté GET).
     pub method: Option<&'static str>,
+    /// Exception explicite (règle de domaine seulement) : justification qui autorise la règle à être moins stricte
+    /// que la règle centrale correspondante, ou à ouvrir un endpoint exclu du catalogue.
+    pub relax: Option<&'static str>,
 }
 
 pub const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
-    Rule { pattern, risk, reason, method: None }
+    Rule { pattern, risk, reason, method: None, relax: None }
 }
 
 /// Règle dont l'endpoint exige POST quel que soit le verbe documenté.
 pub const fn rule_post(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
-    Rule { pattern, risk, reason, method: Some("POST") }
+    Rule { pattern, risk, reason, method: Some("POST"), relax: None }
+}
+
+impl Rule {
+    /// Marque une règle de domaine comme exception documentée (voir [`find_rule`]).
+    pub const fn relaxing(self, why: &'static str) -> Rule {
+        Rule { relax: Some(why), ..self }
+    }
 }
 
 pub use ActionRisk::{Confirm, Critical, Forbidden, None as Free};
@@ -108,6 +118,25 @@ pub const RULES: &[Rule] = &[
     rule("interfaces/overview/reload_interface", Critical, "recharge une interface : coupure réseau"),
     rule("unbound/service/reconfigure_general", Critical, "recharge le DNS et redémarre le DHCP"),
 ];
+
+/// Règles du fichier central puis celles des domaines (`overrides::DOMAINS`).
+pub fn all_rules() -> impl Iterator<Item = &'static Rule> {
+    RULES.iter().chain(overrides::domain_rules())
+}
+
+/// Règle applicable à un chemin, et `true` si une règle centrale correspond. La règle de domaine (plus précise)
+/// l'emporte sur la règle centrale, sauf si elle est moins stricte sans exception (`relax`) : la règle centrale
+/// est alors gardée, avec le verbe imposé par le domaine s'il y en a un.
+pub fn find_rule(path: &ApiPath) -> Option<(Rule, bool)> {
+    let central = RULES.iter().find(|r| matches(r.pattern, path)).copied();
+    let domain = overrides::domain_rules().find(|r| matches(r.pattern, path)).copied();
+    let rule = match (domain, central) {
+        (Some(d), Some(c)) if d.risk < c.risk && d.relax.is_none() => Rule { method: d.method.or(c.method), ..c },
+        (Some(d), Some(c)) => Rule { method: d.method.or(c.method), ..d },
+        (d, c) => d.or(c)?,
+    };
+    Some((rule, central.is_some()))
+}
 
 /// Décision pour un chemin d'action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -171,8 +200,14 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
-    let domain_rules = overrides::DOMAINS.iter().flat_map(|d| d.rules);
-    if let Some(r) = domain_rules.chain(RULES).find(|r| matches(r.pattern, path)) {
+    if let Some((r, central)) = find_rule(path) {
+        // Une règle de domaine seule n'ouvre pas un endpoint exclu (sauf exception explicite).
+        if !central && r.relax.is_none() && Catalog::is_denied(path.module(), path.controller(), path.command()) {
+            return Ok(ActionPolicy {
+                method,
+                ..forbidden("module ou endpoint exclu (comptes, secrets, effets de bord)")
+            });
+        }
         return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method: r.method.unwrap_or(method) });
     }
     if Catalog::is_denied(path.module(), path.controller(), path.command()) {
@@ -196,7 +231,7 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
 /// Paramètres d'une action, contrôlés par le domaine concerné (`overrides::Domain::check_body`) avant toute
 /// confirmation : un paramètre trop large ou invalide est refusé sans déranger l'humain.
 pub fn check_body(path: &ApiPath, body: Option<&Map<String, Value>>) -> Result<(), String> {
-    overrides::DOMAINS.iter().filter_map(|d| d.check_body).find_map(|check| check(path, body)).unwrap_or(Ok(()))
+    overrides::body_checks().find_map(|check| check(path, body)).unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
@@ -253,15 +288,39 @@ mod tests {
         assert!(class("nope/nope/nope").is_err());
     }
 
+    /// Deux motifs peuvent désigner un même chemin (segment égal ou joker).
+    fn overlap(a: &str, b: &str) -> bool {
+        a.split('/').zip(b.split('/')).all(|(x, y)| x == "*" || y == "*" || x == y)
+    }
+
+    #[test]
+    fn domain_rules_never_relax_central_rules_silently() {
+        for d in overrides::domain_rules().filter(|d| d.relax.is_none()) {
+            for c in RULES.iter().filter(|c| overlap(c.pattern, d.pattern)) {
+                assert!(
+                    d.risk >= c.risk,
+                    "règle de domaine {} ({:?}) moins stricte que la règle centrale {} ({:?}) sans exception relax",
+                    d.pattern,
+                    d.risk,
+                    c.pattern,
+                    c.risk
+                );
+            }
+        }
+        for d in overrides::domain_rules().filter(|d| d.relax.is_some()) {
+            assert!(d.relax.is_some_and(|w| w.len() > 20), "exception sans justification : {}", d.pattern);
+        }
+    }
+
     #[test]
     fn rules_point_to_catalog_endpoints() {
         let c = Catalog::embedded();
-        for r in RULES {
+        for r in all_rules() {
             let segs: Vec<&str> = r.pattern.split('/').collect();
             assert_eq!(segs.len(), 3, "{}", r.pattern);
             let hit = c.find(None, None, usize::MAX).into_iter().any(|e| {
                 [&e.module, &e.controller, &e.command].iter().zip(&segs).all(|(s, p)| *p == "*" || s.as_str() == *p)
-            });
+            }) || c.lookup(segs[0], segs[1], segs[2]).is_some();
             assert!(hit, "règle sans endpoint : {}", r.pattern);
         }
     }

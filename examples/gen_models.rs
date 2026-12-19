@@ -12,7 +12,8 @@
 //! un `get` appelant `getBase`. On relève : clé d'enveloppe (1er argument de getBase/addBase/setBase), chemin du modèle,
 //! sens du toggle (`$disabled` = inversé), endpoint d'application (apply hérité de FilterBaseController, reconfigure du
 //! contrôleur, sinon reconfigure du contrôleur de service du module), champs secrets (PasswordField…) et séparateurs de
-//! liste différents de la virgule (AliasContentField, FieldSeparator).
+//! liste différents de la virgule (AliasContentField, FieldSeparator, types de champ propres au module qui découpent leur
+//! valeur sur les retours ligne, comme KeaPoolsField).
 //! Chaque chemin est vérifié contre le catalogue embarqué : une action absente du catalogue est abandonnée (avertissement).
 use std::{
     collections::{BTreeMap, HashMap},
@@ -362,8 +363,23 @@ const NON_SECRET_TYPES: &[&str] = &[
     "PortField",
 ];
 
+/// Type de champ propre au module (`.\KeaPoolsField`, dans `models/<module>/FieldTypes`) dont la valeur est une liste
+/// séparée par des retours ligne : son code découpe la valeur (`$data` validé ou valeur interne) sur `"\n"`.
+fn newline_list_type(app_dirs: &[PathBuf], model_dir: &str, field_type: &str) -> bool {
+    app_dirs
+        .iter()
+        .find_map(|d| {
+            fs::read_to_string(d.join("models").join(model_dir).join("FieldTypes").join(format!("{field_type}.php")))
+                .ok()
+        })
+        .is_some_and(|src| {
+            ["explode(\"\\n\", $data", "explode(\"\\n\", $this->internalValue"].iter().any(|p| src.contains(p))
+        })
+}
+
 fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, Vec<String>, BTreeMap<String, String>) {
     let rel = model_class.replace('\\', "/");
+    let model_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
     let Some(xml) = app_dirs.iter().find_map(|d| fs::read_to_string(d.join("models").join(format!("{rel}.xml"))).ok())
     else {
         return (String::new(), vec![], BTreeMap::new());
@@ -394,7 +410,7 @@ fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, V
         .filter_map(|(n, t, s)| {
             let sep = match s {
                 Some(s) if !s.is_empty() => s.clone(),
-                _ if t == "AliasContentField" => "\n".to_owned(),
+                _ if t == "AliasContentField" || newline_list_type(app_dirs, model_dir, t) => "\n".to_owned(),
                 _ => return None,
             };
             (sep != ",").then(|| (n.clone(), sep))

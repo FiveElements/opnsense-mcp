@@ -1,6 +1,6 @@
 //! Prompts du domaine pare-feu et NAT : « ouvrir un port » et « bloquer un hôte ».
 //!
-//! Routeur de prompts propre au domaine, ajouté à celui du serveur (`PromptRouter` se combine par `+`).
+//! Routeur de prompts propre au domaine, réuni aux autres par `prompts::domain_routers`.
 use rmcp::{
     ErrorData as McpError,
     handler::server::wrapper::Parameters,
@@ -9,7 +9,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use super::server::OpnsenseMcp;
+use crate::mcp::server::OpnsenseMcp;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OpenPortArgs {

@@ -1565,7 +1565,13 @@
       "set": "set_item",
       "del": "del_item",
       "apply": "interfaces/assignment/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "list_separators": {
+        "dhcp6_request_options": "\n",
+        "dhcp6_send_options": "\n",
+        "dhcp_request_options": "\n",
+        "dhcp_send_options": "\n"
+      }
     },
     {
       "id": "interfaces.bridge_settings.item",
@@ -2009,7 +2015,10 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "ddns_domain_key_secret"
-      ]
+      ],
+      "list_separators": {
+        "pools": "\n"
+      }
     },
     {
       "id": "kea.dhcpv6.option",
@@ -2097,7 +2106,10 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "ddns_domain_key_secret"
-      ]
+      ],
+      "list_separators": {
+        "pools": "\n"
+      }
     },
     {
       "id": "monit.settings.alert",
