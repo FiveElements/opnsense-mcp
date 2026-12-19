@@ -112,7 +112,7 @@ impl HttpClient {
             }
             other => other,
         }
-        .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        .map_err(classify)?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ApiError::Unauthorized(status.as_u16()));
@@ -156,6 +156,20 @@ impl HttpClient {
     }
 }
 
+/// Classe une erreur reqwest : connexion impossible (rien n'est parti), requête mal construite,
+/// ou échange interrompu après envoi (issue inconnue pour une écriture).
+fn classify(e: reqwest::Error) -> ApiError {
+    let (connect, builder) = (e.is_connect(), e.is_builder());
+    let text = e.without_url().to_string();
+    if connect {
+        ApiError::Connect(text)
+    } else if builder {
+        ApiError::Transport(text)
+    } else {
+        ApiError::Interrupted(text)
+    }
+}
+
 /// Lit le corps en refusant de dépasser `limit` octets (protège la mémoire et le contexte de l'agent).
 async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
     let too_big = || ApiError::Decode(format!("réponse trop volumineuse (plus de {} Kio)", limit / 1024));
@@ -163,7 +177,7 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
         return Err(too_big());
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Transport(e.without_url().to_string()))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Interrupted(e.without_url().to_string()))? {
         if buf.len() + chunk.len() > limit {
             return Err(too_big());
         }

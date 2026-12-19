@@ -29,6 +29,62 @@
 - `search_rule` mêle règles utilisateur et règles automatiques/legacy (`is_automatic`, `legacy`) : ces dernières sont en lecture seule (paramètre `scope`).
 - `wireguard/service/show` : un pair runtime sans `name` n'existe plus en configuration → changement en attente d'apply.
 - `core/backup/download/this` renvoie la dernière révision de `/conf/backup`.
+- `core/backup/backups/this` → `{items:[{id, time, time_iso, username, description, filesize}]}` (5 plus récentes, `id` = nom
+  de fichier de la révision) ; `core/backup/diff/this/{a}/{b}` → `{items:[lignes de diff unifié]}` du `config.xml` **brut**.
+- Bug 26.7.11 : une réponse de plus d'environ 64 Ko est servie en chunked corrompu → toute recherche est paginée par 50 lignes
+  (`search`, empreintes, vérifications, listes internes).
+
+## Sûreté transactionnelle des écritures (`app/changeset`)
+Inspirée de `mechubsec/rustopnsmcp` (MIT). OPNsense n'a ni candidate ni point de retour : `add/set/del_*` écrivent `config.xml`
+tout de suite, seul `apply` charge. Les écritures non appliquées sont regroupées par **cible d'apply** (`apply_label` :
+`kea/service/reconfigure` couvre `kea.subnet` et `kea.reservation`) dans un *changeset* (en mémoire, sous `write_lock`). L'API
+du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, `search_path`, `body_key`, `separator`).
+- **Sauvegarde de référence** : la sauvegarde prise avant la première écriture non appliquée, avec la révision OPNsense en vigueur
+  (`BackupRecord.revision`, lue dans `core/backup/backups/this`) ; protégée de la rotation (`BackupStore::pin`, marqueur
+  `<fichier>.keep` sur disque, respecté par toutes les instances) jusqu'à un apply réussi ou un rollback complet.
+- **Dérive** (`fingerprint`) : avant la première écriture d'un type, sa collection est lue en entier par pages de 50 (lecture
+  incomplète — lignes ≠ `total` ou `total` absent — refusée : l'écriture n'a pas lieu), chaque ligne mise en forme canonique (clés
+  triées, champs volatils retirés au premier niveau : `current_items`, `last_updated`, `eval_match`/`eval_nomatch`,
+  `in_|out_` `block|pass` `_*`, `%*`, `sort_*`) et hachée en SHA-256 ; seuls les hachages sont gardés. À l'apply, la
+  collection relue doit être celle de départ modifiée par nos seules mutations (créés présents, supprimés absents, modifiés libres,
+  issues inconnues tolérées) ; sinon `refused_stale` sans rien écrire ni charger, avec la liste `drift` et les empreintes.
+  `apply(accept_drift=true)` charge quand même, après avoir montré la dérive à l'humain dans la confirmation. Contrôle refait
+  après l'accord (l'humain peut mettre des minutes à répondre).
+  **Limite** : un changement GUI enregistré mais non appliqué **avant** notre première écriture fait partie de l'état de départ et
+  sera chargé. Il est signalé (`warnings`, et dans la question posée à l'humain) quand la révision de départ date de moins de 24 h
+  et vient d'un autre compte que celui du MCP (appris de la révision créée par sa première écriture). Les révisions d'autres
+  comptes postérieures à la référence sont listées à l'apply (`foreign_revisions`, 5 révisions visibles au plus). Faux positif
+  connu : une écriture qui change le libellé affiché dans une autre collection de la même cible (ex. CIDR d'un subnet vu
+  depuis les réservations) est vue comme une dérive.
+- **Pre-images et rollback** : avant chaque update/toggle/delete, l'objet brut (`get_*`, secrets compris, en mémoire
+  seulement, `Debug` masqué, jamais sérialisé ni journalisé) ; après un create, l'uuid ; pour la suppression d'un objet
+  dont le kind porte une `cascade` (ex. surcharge d'hôte Unbound → alias), les objets supprimés avec lui. Si l'apply est refusé, si un write d'un lot échoue, ou sur `rollback_pending`,
+  les mutations sont rejouées en ordre inverse : `del` des créés, `set` de l'ancienne valeur (selects aplatis), `add` des
+  supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les alias Unbound rattachés au nouveau
+  parent, via le champ `cascade.field`). Aucun apply après rollback. La sauvegarde de référence reste le filet de dernier recours.
+- **États** : `applied`, `partial` (write d'un lot en échec, précédents défaits), `not_loaded` (apply refusé par OPNsense,
+  tout défait), `partial_rollback_failed` (un rejeu a échoué : les mutations concernées restent en attente, référence toujours
+  protégée), `refused_stale`, `indeterminate` (réponse de l'apply perdue : rien n'est défait ni relancé), `api_unreachable`
+  (pare-feu). Chaque mutation : `succeeded` / `failed` / `not_attempted` / `indeterminate`, et son `rollback`.
+- **Erreurs indéterminées** (`ApiError::is_indeterminate`) : après un POST d'écriture, délai dépassé ou corps interrompu
+  (`Interrupted`), réponse illisible ou trop grande (`Decode`) et 502/503/504 ne valent pas échec : l'objet est relu (update :
+  champs envoyés vs pre-image ; toggle : `enabled`, ou `disabled` pour un toggle `Inverted` ; delete : existence ; create : collection relue comparée aux uuid connus,
+  départage par les champs envoyés) avant toute autre action. Résultat : écriture confirmée (avertissement), `NotApplied`
+  (vérifié absent, nouvel essai possible) ou `Indeterminate` (enregistrée comme incertaine, prise en compte par la dérive et le
+  rollback). Aucun POST n'est retenté. `Connect` (rien n'est parti) et tout refus explicite (validations, 4xx, 500) sont des
+  échecs certains.
+- **Une cible par apply** : l'apply liste les autres cibles en attente (`pending_targets`, aussi dans la question) ; un lot
+  (`OpnsenseService::transaction`, une seule confirmation pour tout le lot) est refusé s'il vise plusieurs cibles ou si des
+  écritures non appliquées existent déjà.
+- **Registre** : tout est piloté par les champs de `KindSpec` (`cascade`, `preserve_fields`, `toggle_mode`, `crud`,
+  `search_command`), jamais par l'id. Un kind sans commande de recherche (`bind.domain.domain`,
+  `proxy.settings.remote_blacklist`) n'a pas d'empreinte possible : ses écritures sont refusées (lecture incomplète).
+- **Outil `action`** : hors changeset (pas de pre-image ni de rollback : ses effets ne sont pas des CRUD de collection). Sa
+  sauvegarde reste celle d'avant l'appel ; la question posée à l'humain et la réponse listent les écritures non appliquées
+  (`pending_targets`), qu'une action (rechargement, `set` d'un modèle, restauration) peut charger ou rendre caduques. Un `set`
+  fait par `action` sur une collection gouvernée apparaît comme une dérive au prochain apply.
+- **Diff** : `core/backup/diff/this/{référence}/{actuelle}` dans la réponse d'apply ou d'échec (`config_diff`), masqué ligne par
+  ligne (valeur des balises secrètes, y compris sur plusieurs lignes, puis PEM/clés base64), 400 lignes au plus.
 
 ## Registre générique des kinds (`domain/kinds.rs`)
 - **Génération** (`examples/gen_models.rs`, lancé à la main, sortie committée dans `data/opnsense_models.json`) : lit les contrôleurs
@@ -143,3 +199,8 @@
 - Surcharges fines par domaine (pare-feu/NAT, DNS/DHCP, système, VPN) : contrôles métier (port de la WebGUI sur le WAN,
   mode du NAT sortant, plages DHCP hors pool…), `MANUAL` pour les quelques contrôleurs à forme atypique (`bind/domain` à trois `add`,
   `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`, `firewall/alias_util`).
+- Outils MCP pour `transaction` (lot) et `rollback_pending` (déjà dans le service, non exposés).
+- Champ unique par kind (registre) pour retrouver un create indéterminé sans relire toute la collection.
+- `action` et changesets : actions marquées « configuration » dans `RULES` (`set` de réglages, `revert_backup`) intégrées à
+  la logique de cibles (référence prise avant, empreintes des collections du module) ; après `core/backup/revert_backup`,
+  fermer les changesets (leurs pre-images ne correspondent plus à la configuration restaurée) au lieu de compter sur la dérive.

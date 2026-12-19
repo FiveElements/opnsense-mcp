@@ -12,6 +12,7 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 - **Un seul binaire** (~8 Mo), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
 - **16 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode : **~210 types** générés depuis le code d'OPNsense 26.7.11 (cœur et plugins), plus des lectures et des actions génériques classées par risque.
 - **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation, ou MRTR en 2026-07-28) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
+- **Écritures transactionnelles** : contrôle de dérive (empreinte SHA-256 des collections touchées) avant chaque apply, pre-images rejouées en ordre inverse si l'apply échoue, réponses perdues vérifiées par relecture (jamais de nouvel essai d'un POST), sauvegarde de référence protégée de la rotation, diff de configuration masqué : voir [Sûreté des écritures](#sûreté-des-écritures).
 - **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 : voir [Protocole MCP](#protocole-mcp).
 
 ## Outils
@@ -25,7 +26,7 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 | `update` | Patch partiel + **diff** (`dry_run`) | destructif, idempotent |
 | `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
-| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif, non idempotent |
+| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond. Refus `refused_stale` si la configuration a changé hors MCP (`accept_drift`), rollback des écritures si OPNsense refuse | destructif, non idempotent |
 | `service_status` / `service_control` | Services (`stop` et `restart` confirmés par l'utilisateur) | lecture / destructif |
 | `wireguard_status`, `system_status` | État sans secrets | lecture |
 | `find_endpoints` / `api_get` | Catalogue des 2480 endpoints (26.7.11 ; mots-clés, outil utilisable par endpoint : `usable_with`) et lecture GET générique sûre (dont journal et états du pare-feu, ressources système, statistiques Unbound) | lecture |
@@ -58,6 +59,16 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 - **Journal MCP** (`notifications/message`, logger `opnsense-mcp`) pour les étapes notables : sauvegarde prise (`info`), configuration appliquée ou objet supprimé (`notice`), API injoignable après rechargement (`warning`), échec (`error`). Envoyé seulement si le client le demande : `logging/setLevel` (≤ 2025-11-25) ou `_meta.io.modelcontextprotocol/logLevel` de la requête (2026-07-28). Messages repassés par le masquage : ni secret ni contenu de `config.xml`.
 - **Abonnements** aux resources `opnsense://status/wireguard`, `opnsense://kea/leases` et `opnsense://status/services` : `resources/subscribe`/`unsubscribe` (≤ 2025-11-25) ou `subscriptions/listen` avec `resourceSubscriptions` (2026-07-28), puis `notifications/resources/updated` à chaque changement. OPNsense n'émettant aucun événement, le serveur sonde la resource (`OPNSENSE_POLL_SECS`) **uniquement tant qu'elle a un abonné** (une sonde par resource, partagée entre sessions), compare l'empreinte du contenu masqué (compteurs d'octets WireGuard et renouvellements de baux ignorés), espace ses lectures en cas d'erreur (×2 jusqu'à 15 min) et s'arrête au désabonnement ou à la fin de la session. Les autres resources ne sont pas observables (`invalid params`). `listChanged` n'est pas déclaré : les listes d'outils, de prompts et de resources sont fixes.
 
+## Sûreté des écritures
+
+Les écritures non appliquées d'une même cible d'apply (ex. `kea/service/reconfigure` pour `kea.subnet` et `kea.reservation`) forment un *changeset* :
+
+- **Sauvegarde de référence** : celle prise avant la première écriture non appliquée, avec la révision OPNsense en vigueur (`reference_backup.revision`) ; jamais supprimée par la rotation (`OPNSENSE_BACKUP_KEEP`) tant que ces écritures ne sont ni appliquées ni défaites (marqueur `<fichier>.keep`).
+- **Dérive** : la collection de chaque type touché est lue en entier (pages de 50, lecture incomplète refusée) et hachée avant sa première écriture ; à l'`apply`, elle doit être l'état de départ plus nos seules mutations, sinon `status: refused_stale` avec `drift` et rien n'est écrit ni chargé. `apply(accept_drift=true)` charge quand même, après confirmation de l'humain qui voit la dérive. Limite : un changement fait dans la GUI, enregistré mais non appliqué **avant** la première écriture, sera chargé ; il est signalé (`warnings`) si la révision de départ est récente et vient d'un autre compte que celui du MCP.
+- **Rollback** : si OPNsense refuse l'apply, les écritures sont défaites en ordre inverse (suppression des créés, ancienne valeur restaurée, supprimés recréés — avec un **nouvel uuid**) ; `status` : `not_loaded` ou `partial_rollback_failed`, détail par mutation dans `mutations[]`.
+- **Réponse perdue** (délai, corps interrompu, réponse trop grande, 502/503/504) : l'objet est relu pour savoir si l'écriture a eu lieu ; aucun POST n'est retenté. Un échec de connexion et un refus explicite sont des échecs certains.
+- Réponse d'`apply` : `mutations`, `fingerprints`, `pending_targets` (autres cibles toujours en attente), `foreign_revisions`, `config_diff` (diff `config.xml` référence → actuelle, masqué ligne par ligne).
+
 ## Configuration
 
 | Variable | Rôle | Défaut |
@@ -79,7 +90,7 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 
 Les booléens acceptent `1/0`, `true/false`, `yes/no`, `on/off`.
 
-Client HTTP vers OPNsense : `https` obligatoire (sauf boucle locale), URL sans identifiants (`user:pass@` refusé), aucune redirection suivie (les identifiants Basic ne quittent jamais l'hôte configuré), réponses JSON plafonnées à 4 Mio, un seul nouvel essai pour un GET en échec de connexion (jamais pour un POST).
+Client HTTP vers OPNsense : `https` obligatoire (sauf boucle locale), URL sans identifiants (`user:pass@` refusé), aucune redirection suivie (les identifiants Basic ne quittent jamais l'hôte configuré), réponses JSON plafonnées à 4 Mio, un seul nouvel essai pour un GET en échec de connexion (jamais pour un POST). Les erreurs distinguent l'échec de connexion (rien n'est parti) de l'échange interrompu (issue inconnue pour une écriture).
 
 Exemple Claude Code (`.mcp.json`) :
 
@@ -109,8 +120,9 @@ src/
   opnsense/          port OpnsenseApi + HttpClient (reqwest/rustls), ApiPath validé, détection des échecs « HTTP 200 »
   domain/            pur et testé : catalogue et politique de lecture, registre des kinds (kinds.rs, généré + overrides.rs),
                      classement des actions (actions.rs), masquage des secrets, aplatissement/diff
-  backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé)
+  backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé), sauvegardes de référence protégées (pin)
   app/               cas d'usage et règles de sécurité (lecture seule, sauvegarde, confirmation)
+    changeset/       sûreté transactionnelle : empreintes/dérive, pre-images et rollback, vérification des écritures indéterminées, révisions et diff masqué
   mcp/               adaptateur rmcp : outils, resources, prompts, transport HTTP ;
                      confirm.rs (élicitation 2025-x), mrtr.rs (MRTR 2026-07-28), tasks.rs (SEP-2663), metadata.rs (titres, icône)
     events/          progression, journal MCP, abonnements (sondes partagées, empreintes, retour arrière)

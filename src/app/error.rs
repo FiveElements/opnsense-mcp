@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::changeset::{ApplyReport, ChangesetState};
 use crate::{backup::BackupError, opnsense::ApiError};
 
 #[derive(Debug, thiserror::Error)]
@@ -23,15 +24,37 @@ pub enum ServiceError {
     ConfirmationPending,
     #[error("paramètre invalide: {0}")]
     InvalidInput(String),
-    /// L'application des modifications en attente a échoué : la sauvegarde de référence (prise avant la
-    /// première modification non appliquée) est citée pour un éventuel retour arrière.
-    #[error("échec de l'application de {kind} : {message}{}", reference_hint(reference.as_deref()))]
+    /// Collection lue partiellement (lignes ≠ total, ou total absent) : empreinte impossible.
+    #[error(
+        "lecture incomplète de {kind} ({detail}) : contrôle de dérive impossible, opération refusée sans rien écrire"
+    )]
+    IncompleteListing { kind: &'static str, detail: String },
+    /// La configuration gouvernée a changé hors de ce processus depuis la première écriture non appliquée.
+    #[error(
+        "apply de {kind} refusé (refused_stale) : la configuration a changé hors de ce MCP depuis la première écriture non appliquée ; rien n'a été écrit ni chargé. Vérifier (search/get), puis relancer apply avec accept_drift=true pour charger aussi ces changements"
+    )]
+    Stale { kind: &'static str, report: Box<ApplyReport> },
+    /// Réponse perdue après un POST d'écriture et relecture non concluante.
+    #[error(
+        "{kind} {action} : réponse d'OPNsense perdue ({message}) et relecture non concluante ({detail}) : l'écriture a peut-être eu lieu. Aucun nouvel essai automatique : vérifier avec get/search"
+    )]
+    Indeterminate { kind: &'static str, action: &'static str, message: String, detail: String },
+    /// Réponse perdue après un POST d'écriture, mais la relecture montre que rien n'a été enregistré.
+    #[error(
+        "{kind} {action} non enregistré (vérifié par relecture après « {message} ») : aucune modification, un nouvel essai est possible"
+    )]
+    NotApplied { kind: &'static str, action: &'static str, message: String },
+    /// L'application des modifications en attente (ou un lot) a échoué : état final, mutations, rollback et
+    /// sauvegarde de référence (prise avant la première modification non appliquée) sont rapportés.
+    #[error("échec de l'application de {kind} ({}) : {message}{}", state.as_str(), reference_hint(reference.as_deref()))]
     ApplyFailed {
         kind: &'static str,
         message: String,
         /// Erreur OPNsense d'origine (validations comprises), si elle existe.
         api: Option<Value>,
         reference: Option<String>,
+        state: ChangesetState,
+        report: Box<ApplyReport>,
     },
     #[error("{0}")]
     Unexpected(String),
@@ -46,18 +69,35 @@ fn reference_hint(reference: Option<&str>) -> String {
     }
 }
 
+/// Ajoute les champs du compte rendu (mutations, dérive, diff…) à un objet d'erreur.
+fn merge_report(v: &mut Value, report: &ApplyReport) {
+    if let (Ok(Value::Object(src)), Some(o)) = (serde_json::to_value(report), v.as_object_mut()) {
+        o.extend(src);
+    }
+}
+
 impl ServiceError {
     pub fn to_json(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_json(),
-            ServiceError::ApplyFailed { api, reference, .. } => {
-                let mut v = json!({ "error": self.to_string(), "reference_backup": reference });
+            ServiceError::ApplyFailed { api, reference, state, report, .. } => {
+                let mut v =
+                    json!({ "error": self.to_string(), "status": state.as_str(), "reference_backup": reference });
                 if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {
                     for (k, val) in src.iter().filter(|(k, _)| k.as_str() != "error") {
                         o.insert(k.clone(), val.clone());
                     }
                 }
+                merge_report(&mut v, report);
                 v
+            }
+            ServiceError::Stale { report, .. } => {
+                let mut v = json!({ "error": self.to_string(), "status": ChangesetState::RefusedStale.as_str() });
+                merge_report(&mut v, report);
+                v
+            }
+            ServiceError::Indeterminate { .. } => {
+                json!({ "error": self.to_string(), "status": ChangesetState::Indeterminate.as_str(), "indeterminate": true })
             }
             other => json!({ "error": other.to_string() }),
         }

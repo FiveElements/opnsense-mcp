@@ -122,7 +122,7 @@ async fn transport_error_does_not_leak_url_credentials() {
     })
     .unwrap();
     let err = c.get(&ApiPath::new("core", "system", "status")).await.unwrap_err();
-    assert!(matches!(err, ApiError::Transport(_)));
+    assert!(matches!(err, ApiError::Connect(_) | ApiError::Interrupted(_)), "{err:?}");
     assert!(!err.to_string().contains("secret"));
 }
 
@@ -196,5 +196,54 @@ async fn post_is_never_retried() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let c = client_for(format!("http://127.0.0.1:{port}"));
     let err = c.post(&ApiPath::new("core", "service", "restart"), None).await.unwrap_err();
-    assert!(matches!(err, ApiError::Transport(_)), "{err:?}");
+    assert!(matches!(err, ApiError::Connect(_)), "{err:?}");
+    assert!(!err.is_indeterminate(), "rien n'est parti : échec certain");
+}
+
+fn client_with_timeout(server: &MockServer, timeout: Duration) -> HttpClient {
+    HttpClient::new(HttpClientOptions {
+        base_url: server.uri(),
+        api_key: SecretString::new("key"),
+        api_secret: SecretString::new("secret"),
+        ca_cert: None,
+        insecure: false,
+        timeout,
+    })
+    .unwrap()
+}
+
+/// Un POST dont la réponse n'arrive pas à temps a pu être exécuté : issue inconnue, jamais retenté.
+#[tokio::test]
+async fn post_timeout_is_indeterminate_and_not_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/kea/dhcpv4/add_reservation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"result": "saved"})).set_delay(Duration::from_secs(2)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = client_with_timeout(&server, Duration::from_millis(300));
+    let err = c.post(&ApiPath::new("kea", "dhcpv4", "add_reservation"), None).await.unwrap_err();
+    assert!(matches!(err, ApiError::Interrupted(_)), "{err:?}");
+    assert!(err.is_indeterminate());
+}
+
+/// 502/503/504 viennent d'un mandataire : ils ne disent rien de ce qu'a fait OPNsense.
+#[tokio::test]
+async fn gateway_errors_are_indeterminate_but_500_is_not() {
+    let server = MockServer::start().await;
+    for (cmd, status) in [("a", 502u16), ("b", 503), ("c", 504), ("d", 500)] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/core/x/{cmd}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server);
+    for (cmd, indeterminate) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+        let err = c.post(&ApiPath::new("core", "x", cmd), None).await.unwrap_err();
+        assert_eq!(err.is_indeterminate(), indeterminate, "{cmd}: {err:?}");
+    }
 }
