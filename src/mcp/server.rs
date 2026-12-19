@@ -14,7 +14,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{PeerConfirmer, prompts, resources};
+use super::{PeerConfirmer, events, prompts, resources};
 use crate::{
     app::{Confirmer, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError, confirm::AlwaysApprove},
     domain::{catalog::Catalog, kinds::KindId, redact::Redactor},
@@ -199,6 +199,8 @@ struct EndpointView<'a> {
 #[derive(Clone)]
 pub struct OpnsenseMcp {
     svc: Arc<OpnsenseService>,
+    /// Progression, journal et abonnements aux resources (voir `events`).
+    pub(super) events: events::Events,
     skip_confirmation: bool,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
@@ -231,7 +233,13 @@ fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResu
 #[tool_router]
 impl OpnsenseMcp {
     pub fn new(svc: Arc<OpnsenseService>, skip_confirmation: bool) -> Self {
-        Self { svc, skip_confirmation, tool_router: Self::tool_router(), prompt_router: Self::prompt_router() }
+        Self {
+            events: events::Events::new(svc.clone()),
+            svc,
+            skip_confirmation,
+            tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
+        }
     }
 
     fn confirmer(&self, ctx: &RequestContext<RoleServer>) -> Box<dyn Confirmer> {
@@ -314,7 +322,7 @@ impl OpnsenseMcp {
             return r;
         }
         let confirmer = self.confirmer(&ctx);
-        respond(self.svc.delete(a.kind, &a.uuid, confirmer.as_ref()).await)
+        respond(self.svc.delete_observed(a.kind, &a.uuid, confirmer.as_ref(), &self.observer(&ctx)).await)
     }
 
     #[tool(
@@ -344,7 +352,7 @@ impl OpnsenseMcp {
         Parameters(a): Parameters<KindArgs>,
     ) -> Result<CallToolResult, McpError> {
         let confirmer = self.confirmer(&ctx);
-        respond(self.svc.apply(a.kind, confirmer.as_ref()).await)
+        respond(self.svc.apply_observed(a.kind, confirmer.as_ref(), &self.observer(&ctx)).await)
     }
 
     #[tool(
@@ -461,7 +469,8 @@ En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un a
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for OpnsenseMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build())
+        let capabilities = ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build();
+        ServerConfig::new(events::capabilities(capabilities))
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
             // L'élicitation classique (requête serveur → client) n'existe plus en 2026-07-28 (MRTR).
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
@@ -471,6 +480,42 @@ impl ServerHandler for OpnsenseMcp {
     /// L'élicitation classique (requête serveur → client) n'existe plus en 2026-07-28 (MRTR) : on plafonne à 2025-11-25.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
         std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+    }
+
+    // ---------- événements (voir events/) ----------
+
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        request: SetLevelRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.set_log_level(request.level);
+        Ok(())
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.subscribe_resource(&request.uri, ctx.peer)
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.unsubscribe_resource(&request.uri)
+    }
+
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        Some(Self::accepted_filter(requested))
+    }
+
+    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), McpError> {
+        self.listen_resources(context).await
     }
 
     async fn list_resources(

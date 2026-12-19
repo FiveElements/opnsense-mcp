@@ -4,7 +4,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-use super::{Confirmation, Confirmer, ServiceError};
+use super::{
+    Confirmation, Confirmer, ServiceError,
+    progress::{EventLevel, NoProgress, ProgressSink, Steps},
+};
 use crate::{
     backup::{BackupRecord, BackupStore},
     domain::{
@@ -573,7 +576,19 @@ impl OpnsenseService {
         uuid: &str,
         confirmer: &dyn Confirmer,
     ) -> Result<WriteOutcome, ServiceError> {
+        self.delete_observed(kind, uuid, confirmer, &NoProgress).await
+    }
+
+    /// [`Self::delete`] avec suivi des étapes (confirmation, revérification, sauvegarde, suppression).
+    pub async fn delete_observed(
+        &self,
+        kind: KindId,
+        uuid: &str,
+        confirmer: &dyn Confirmer,
+        progress: &dyn ProgressSink,
+    ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
+        let mut steps = Steps::new(progress, 4);
         self.ensure_writable(spec)?;
         let path = crud_path(spec, CrudVerb::Del)?.arg(uuid)?;
         let _guard = self.write_lock.lock().await;
@@ -588,6 +603,7 @@ impl OpnsenseService {
             });
         }
         self.require_confirmation(confirmer, &message).await?;
+        steps.step("suppression confirmée par l'utilisateur").await;
         // L'objet a pu changer pendant que l'humain lisait la confirmation (GUI, autre session).
         let again = self.fetch(spec, uuid).await?;
         if again != current {
@@ -596,11 +612,18 @@ impl OpnsenseService {
                 spec.id
             )));
         }
+        steps.step("objet inchangé depuis la confirmation").await;
         let (backup, reference) = self.pre_write_backup(spec).await?;
+        steps.step("sauvegarde de configuration prise").await;
+        steps
+            .event(EventLevel::Info, &format!("sauvegarde {} prise avant suppression ({})", backup.file, spec.id))
+            .await;
         let resp = self.api.post(&path, None).await?;
         if resp.get("result").and_then(Value::as_str) == Some("not found") {
             return Err(ServiceError::NotFound { kind: spec.id, uuid: uuid.into() });
         }
+        steps.step("objet supprimé (actif après apply)").await;
+        steps.event(EventLevel::Notice, &format!("{} {uuid} supprimé ; actif après apply", spec.id)).await;
         Ok(WriteOutcome {
             kind: spec.id,
             action: "delete",
@@ -678,11 +701,22 @@ impl OpnsenseService {
 
     /// Applique les modifications en attente d'un type.
     pub async fn apply(&self, kind: KindId, confirmer: &dyn Confirmer) -> Result<ApplyOutcome, ServiceError> {
+        self.apply_observed(kind, confirmer, &NoProgress).await
+    }
+
+    /// [`Self::apply`] avec suivi des étapes (confirmation, sauvegarde, rechargement, sondes du pare-feu).
+    pub async fn apply_observed(
+        &self,
+        kind: KindId,
+        confirmer: &dyn Confirmer,
+        progress: &dyn ProgressSink,
+    ) -> Result<ApplyOutcome, ServiceError> {
         let spec = kind.spec();
         self.ensure_writable(spec)?;
         match spec.apply {
             Apply::None => Err(ServiceError::ReadOnlyKind(spec.id)),
             Apply::Reconfigure { module, controller, command } => {
+                let mut steps = Steps::new(progress, if spec.apply_needs_confirmation { 3 } else { 2 });
                 // Verrou avant l'élicitation : aucune écriture ne peut s'intercaler entre l'accord et l'apply.
                 let _guard = self.write_lock.lock().await;
                 let reference = self.reference(spec);
@@ -703,11 +737,22 @@ impl OpnsenseService {
                         ),
                     )
                     .await?;
+                    steps.step("application confirmée par l'utilisateur").await;
                 }
                 let backup = self.backup().await?;
+                steps.step("sauvegarde de configuration prise").await;
+                steps
+                    .event(EventLevel::Info, &format!("sauvegarde {} prise avant apply de {}", backup.file, spec.id))
+                    .await;
                 let resp = match self.api.post(&ApiPath::new(module, controller, command), None).await {
                     Ok(resp) => resp,
                     Err(e) => {
+                        steps
+                            .event(
+                                EventLevel::Error,
+                                &format!("échec de {module}/{controller}/{command} pour {}", spec.id),
+                            )
+                            .await;
                         return Err(ServiceError::ApplyFailed {
                             kind: spec.id,
                             message: e.to_string(),
@@ -724,6 +769,8 @@ impl OpnsenseService {
                     .trim()
                     .to_owned();
                 let reference = self.clear_reference(spec);
+                steps.finish(&format!("{module}/{controller}/{command} appliqué")).await;
+                steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
                 Ok(ApplyOutcome {
                     kind: spec.id,
                     status: "applied",
@@ -732,7 +779,7 @@ impl OpnsenseService {
                     detail,
                 })
             }
-            Apply::FirewallReload => self.firewall_apply(spec, confirmer).await,
+            Apply::FirewallReload => self.firewall_apply(spec, confirmer, progress).await,
         }
     }
 
@@ -742,7 +789,10 @@ impl OpnsenseService {
         &self,
         spec: &'static KindSpec,
         confirmer: &dyn Confirmer,
+        progress: &dyn ProgressSink,
     ) -> Result<ApplyOutcome, ServiceError> {
+        // Étapes : confirmation, sauvegarde, rechargement, puis une par sonde de l'API.
+        let mut steps = Steps::new(progress, 3 + PROBE_ATTEMPTS);
         let _guard = self.write_lock.lock().await;
         let reference = self.reference(spec);
         self.require_confirmation(
@@ -753,7 +803,12 @@ impl OpnsenseService {
             ),
         )
         .await?;
+        steps.step("rechargement du pare-feu confirmé par l'utilisateur").await;
         let backup = self.backup().await?;
+        steps.step("sauvegarde de configuration prise").await;
+        steps
+            .event(EventLevel::Info, &format!("sauvegarde {} prise avant rechargement du pare-feu", backup.file))
+            .await;
         // Le POST peut échouer alors que les règles sont déjà rechargées : on sonde l'API dans tous les cas.
         let post_problem = match self.api.post(&ApiPath::new("firewall", "filter", "apply"), None).await {
             Ok(resp) => {
@@ -763,7 +818,8 @@ impl OpnsenseService {
             }
             Err(e) => Some((format!("firewall/filter/apply a échoué ({e})"), Some(e.to_json()))),
         };
-        let probe = self.probe_api().await;
+        steps.step("firewall/filter/apply envoyé ; sondes de l'API").await;
+        let probe = self.probe_api(&mut steps).await;
         let restore = match &reference {
             Some(r) => format!(
                 "Restaurer si besoin la sauvegarde de référence {} (état avant les modifications en attente) via la console ou la GUI ; la sauvegarde {} contient déjà ces modifications.",
@@ -776,6 +832,8 @@ impl OpnsenseService {
         };
         match (post_problem, probe) {
             (None, Ok(())) => {
+                steps.finish("règles rechargées ; API joignable").await;
+                steps.event(EventLevel::Notice, "règles de pare-feu rechargées ; API toujours joignable").await;
                 let reference = self.clear_reference(spec);
                 Ok(ApplyOutcome {
                     kind: spec.id,
@@ -785,28 +843,42 @@ impl OpnsenseService {
                     detail: "règles rechargées (OK) ; API toujours joignable. Les alias modifiés s'appliquent séparément : apply(kind=\"firewall.alias\").".into(),
                 })
             }
-            (problem, Err(e)) => Ok(ApplyOutcome {
-                kind: spec.id,
-                status: "api_unreachable",
-                detail: format!(
-                    "API injoignable après rechargement ({e}){}. {restore}",
-                    problem.map(|(p, _)| format!(" ; {p}")).unwrap_or_default()
-                ),
-                backup: Some(backup),
-                reference_backup: reference,
-            }),
+            (problem, Err(e)) => {
+                steps.finish("API injoignable après rechargement").await;
+                steps
+                    .event(
+                        EventLevel::Warning,
+                        "API OPNsense injoignable après rechargement du pare-feu : voir la sauvegarde de référence",
+                    )
+                    .await;
+                Ok(ApplyOutcome {
+                    kind: spec.id,
+                    status: "api_unreachable",
+                    detail: format!(
+                        "API injoignable après rechargement ({e}){}. {restore}",
+                        problem.map(|(p, _)| format!(" ; {p}")).unwrap_or_default()
+                    ),
+                    backup: Some(backup),
+                    reference_backup: reference,
+                })
+            }
             (Some((message, api)), Ok(())) => {
+                steps.finish("rechargement en échec ; API joignable").await;
+                steps.event(EventLevel::Error, "firewall/filter/apply en échec (API toujours joignable)").await;
                 Err(ServiceError::ApplyFailed { kind: spec.id, message, api, reference: reference.map(|r| r.file) })
             }
         }
     }
 
     /// Vérifie que l'API répond encore (plusieurs tentatives espacées).
-    async fn probe_api(&self) -> Result<(), String> {
+    async fn probe_api(&self, steps: &mut Steps<'_>) -> Result<(), String> {
         let mut last = String::new();
         for attempt in 0..PROBE_ATTEMPTS {
             if attempt > 0 && !PROBE_DELAY.is_zero() {
                 tokio::time::sleep(PROBE_DELAY).await;
+            }
+            if attempt > 0 {
+                steps.step(&format!("sonde {attempt}/{PROBE_ATTEMPTS} en échec, nouvel essai")).await;
             }
             match self.api.get(&ApiPath::new("core", "system", "status")).await {
                 Ok(_) => return Ok(()),

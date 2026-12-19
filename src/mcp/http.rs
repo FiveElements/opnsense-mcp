@@ -95,7 +95,8 @@ pub fn router(server: OpnsenseMcp, token: SecretString, allowed_origins: &[Strin
         .with_allowed_origins(allowed_origins.iter().cloned())
         .enforce_origin_validation()
         .with_cancellation_token(ct);
-    let service = StreamableHttpService::new(move || Ok(server.clone()), LocalSessionManager::default().into(), config);
+    let service =
+        StreamableHttpService::new(move || Ok(server.for_session()), LocalSessionManager::default().into(), config);
     Router::new().route_service("/mcp", service).layer(middleware::from_fn_with_state(token, require_token))
 }
 

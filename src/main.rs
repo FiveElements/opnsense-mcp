@@ -60,7 +60,7 @@ fn build_server(cfg: &Config) -> anyhow::Result<OpnsenseMcp> {
         Arc::new(FsBackupStore::new(backup_dir, cfg.backup_keep)),
         ServicePolicy { allow_writes: cfg.allow_writes, redact_pubkeys: cfg.redact_pubkeys },
     );
-    Ok(OpnsenseMcp::new(Arc::new(svc), cfg.skip_confirmation))
+    Ok(OpnsenseMcp::new(Arc::new(svc), cfg.skip_confirmation).with_poll_interval(Duration::from_secs(cfg.poll_secs)))
 }
 
 async fn serve_http(

@@ -37,6 +37,12 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 
 **Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
 
+### Notifications et abonnements
+
+- **Progression** (`notifications/progress`, si la requête porte un `progressToken`) pour `apply` (confirmation → sauvegarde → rechargement ; pare-feu : une étape par sonde de l'API) et `delete` (confirmation → revérification → sauvegarde → suppression).
+- **Journal MCP** (`notifications/message`, logger `opnsense-mcp`) pour les étapes notables : sauvegarde prise (`info`), configuration appliquée ou objet supprimé (`notice`), API injoignable après rechargement (`warning`), échec (`error`). Envoyé seulement si le client le demande : `logging/setLevel` (≤ 2025-11-25) ou `_meta.io.modelcontextprotocol/logLevel` de la requête (2026-07-28). Messages repassés par le masquage : ni secret ni contenu de `config.xml`.
+- **Abonnements** aux resources `opnsense://status/wireguard`, `opnsense://kea/leases` et `opnsense://status/services` : `resources/subscribe`/`unsubscribe` (≤ 2025-11-25) ou `subscriptions/listen` avec `resourceSubscriptions` (2026-07-28), puis `notifications/resources/updated` à chaque changement. OPNsense n'émettant aucun événement, le serveur sonde la resource (`OPNSENSE_POLL_SECS`) **uniquement tant qu'elle a un abonné** (une sonde par resource, partagée entre sessions), compare l'empreinte du contenu masqué (compteurs d'octets WireGuard et renouvellements de baux ignorés), espace ses lectures en cas d'erreur (×2 jusqu'à 15 min) et s'arrête au désabonnement ou à la fin de la session. Les autres resources ne sont pas observables (`invalid params`). `listChanged` n'est pas déclaré : les listes d'outils, de prompts et de resources sont fixes.
+
 ## Configuration
 
 | Variable | Rôle | Défaut |
@@ -46,6 +52,7 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 | `OPNSENSE_CA_CERT` | CA PEM (un ou plusieurs certificats) : **seul** ce CA est accepté, sans repli sur les racines publiques | — |
 | `OPNSENSE_INSECURE` | Désactive la vérification TLS (déconseillé, avertissement au démarrage ; refusé avec `OPNSENSE_CA_CERT`) | `false` |
 | `OPNSENSE_TIMEOUT_SECS` | Délai maximal d'une requête (connexion : 5 s au plus) | `30` |
+| `OPNSENSE_POLL_SECS` | Intervalle des sondes des resources abonnées (au moins 10 s ; aucune sonde sans abonné) | `30` |
 | `OPNSENSE_ALLOW_WRITES` | Autorise les écritures | `false` |
 | `OPNSENSE_BACKUP_DIR` / `OPNSENSE_BACKUP_KEEP` | Sauvegardes `config.xml` avant écriture | `%LOCALAPPDATA%/opnsense-mcp/backups`, 30 |
 | `OPNSENSE_REDACT_PUBKEYS` | Masque aussi les clés publiques | `false` |
@@ -89,10 +96,11 @@ src/
   backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé)
   app/               cas d'usage et règles de sécurité (lecture seule, sauvegarde, confirmation)
   mcp/               adaptateur rmcp : outils, resources, prompts, élicitation, transport HTTP
+    events/          progression, journal MCP, abonnements (sondes partagées, empreintes, retour arrière)
 data/opnsense_endpoints.json   catalogue généré (examples/gen_catalog.rs)
 ```
 
-Les dépendances vont vers l'intérieur : `mcp → app → domain/opnsense`. La couche `app` dépend de traits (`OpnsenseApi`, `BackupStore`, `Confirmer`), d'où des tests unitaires rapides avec des doublures.
+Les dépendances vont vers l'intérieur : `mcp → app → domain/opnsense`. La couche `app` dépend de traits (`OpnsenseApi`, `BackupStore`, `Confirmer`, `ProgressSink`), d'où des tests unitaires rapides avec des doublures.
 
 ## Développement
 

@@ -830,3 +830,107 @@ async fn firewall_rule_scope_filters_then_paginates_locally() {
     let (svc, _, _) = service(api, false);
     assert!(svc.search(KindId::FirewallRule, &SearchOptions::default()).await.unwrap().truncated);
 }
+
+/// Observateur qui enregistre progression et événements.
+#[derive(Default)]
+struct Recorder {
+    progress: Mutex<Vec<(u32, u32, String)>>,
+    events: Mutex<Vec<(EventLevel, String)>>,
+}
+
+#[async_trait]
+impl ProgressSink for Recorder {
+    async fn progress(&self, done: u32, total: u32, message: &str) {
+        self.progress.lock().unwrap().push((done, total, message.into()));
+    }
+    async fn event(&self, level: EventLevel, message: &str) {
+        self.events.lock().unwrap().push((level, message.into()));
+    }
+}
+
+impl Recorder {
+    fn assert_monotonic_and_complete(&self) {
+        let p = self.progress.lock().unwrap().clone();
+        assert!(!p.is_empty());
+        assert!(p.windows(2).all(|w| w[0].0 < w[1].0), "progression strictement croissante : {p:?}");
+        let (done, total, _) = p.last().unwrap();
+        assert_eq!(done, total, "terminée : {p:?}");
+    }
+    fn texts(&self) -> String {
+        let p = self.progress.lock().unwrap().iter().map(|(_, _, m)| m.clone()).collect::<Vec<_>>().join("\n");
+        let e = self.events.lock().unwrap().iter().map(|(_, m)| m.clone()).collect::<Vec<_>>().join("\n");
+        format!("{p}\n{e}")
+    }
+}
+
+#[tokio::test]
+async fn firewall_apply_reports_steps_and_probes() {
+    let (svc, _, _) = service(firewall_api(), true);
+    let rec = Recorder::default();
+    let out = svc.apply_observed(KindId::FirewallRule, &yes(), &rec).await.unwrap();
+    assert_eq!(out.status, "applied");
+    rec.assert_monotonic_and_complete();
+    let p = rec.progress.lock().unwrap().clone();
+    assert_eq!(p[0].1, 6, "confirmation, sauvegarde, rechargement + 3 sondes");
+    let events = rec.events.lock().unwrap().clone();
+    assert_eq!(events[0].0, EventLevel::Info);
+    assert!(events[0].1.contains("mem-1"), "nom de la sauvegarde : {events:?}");
+    assert_eq!(events.last().unwrap().0, EventLevel::Notice);
+    assert!(!rec.texts().contains("<opnsense"), "jamais de contenu de config.xml");
+}
+
+#[tokio::test]
+async fn firewall_apply_lost_api_reports_each_probe_and_warns() {
+    let (svc, _, _) = service(firewall_api().on_error("core/system/status", "timeout"), true);
+    let rec = Recorder::default();
+    let out = svc.apply_observed(KindId::FirewallRule, &yes(), &rec).await.unwrap();
+    assert_eq!(out.status, "api_unreachable");
+    rec.assert_monotonic_and_complete();
+    let p = rec.progress.lock().unwrap().clone();
+    assert_eq!(p.iter().filter(|(_, _, m)| m.contains("sonde")).count(), 3, "{p:?}");
+    assert_eq!(rec.events.lock().unwrap().last().unwrap().0, EventLevel::Warning);
+}
+
+#[tokio::test]
+async fn declined_apply_reports_nothing() {
+    let (svc, _, _) = service(firewall_api(), true);
+    let rec = Recorder::default();
+    let never = ScriptedConfirmer::new(Confirmation::Declined);
+    assert!(svc.apply_observed(KindId::FirewallRule, &never, &rec).await.is_err());
+    assert!(rec.progress.lock().unwrap().is_empty());
+    assert!(rec.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reconfigure_apply_reports_confirmation_backup_and_apply() {
+    let (svc, _, _) = service(FakeApi::new().on("kea/service/reconfigure", json!({"status": "ok"})), true);
+    let rec = Recorder::default();
+    svc.apply_observed(KindId::KeaReservation, &yes(), &rec).await.unwrap();
+    rec.assert_monotonic_and_complete();
+    let p = rec.progress.lock().unwrap().clone();
+    assert_eq!(p.iter().map(|(d, t, _)| (*d, *t)).collect::<Vec<_>>(), vec![(1, 3), (2, 3), (3, 3)]);
+}
+
+#[tokio::test]
+async fn reconfigure_apply_failure_is_reported_as_error_event() {
+    let api = FakeApi::new().on_error("kea/service/reconfigure", "connexion coupée");
+    let (svc, _, _) = service(api, true);
+    let rec = Recorder::default();
+    assert!(svc.apply_observed(KindId::KeaReservation, &yes(), &rec).await.is_err());
+    assert_eq!(rec.events.lock().unwrap().last().unwrap().0, EventLevel::Error);
+}
+
+#[tokio::test]
+async fn delete_reports_four_steps() {
+    let api = FakeApi::new()
+        .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
+        .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
+    let (svc, _, _) = service(api, true);
+    let rec = Recorder::default();
+    svc.delete_observed(KindId::KeaReservation, UUID, &yes(), &rec).await.unwrap();
+    rec.assert_monotonic_and_complete();
+    assert_eq!(rec.progress.lock().unwrap().len(), 4);
+    let events = rec.events.lock().unwrap().clone();
+    assert_eq!(events.iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![EventLevel::Info, EventLevel::Notice]);
+    assert!(!rec.texts().contains("aa:bb:cc"), "pas de contenu d'objet dans le journal");
+}
