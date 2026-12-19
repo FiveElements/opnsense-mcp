@@ -74,7 +74,7 @@ async fn search_posts_paging_and_redacts_rows() {
 #[tokio::test]
 async fn search_fetches_large_pages_in_chunks_of_50() {
     let rows: Vec<Value> =
-        (0..50).map(|i| json!({"uuid": format!("u{i}"), "sort_address": 1, "eval_match": 0})).collect();
+        (0..50).map(|i| json!({"uuid": format!("u{i}"), "sort_address": 1, "eval_match": 0, "action": "pass", "%action": "Pass", "%orphan": "x"})).collect();
     let api = FakeApi::new().on("kea/leases4/search", json!({"rows": rows, "total": 120}));
     let (svc, api, _) = service(api, false);
     let page = svc.search(KindId::KeaLease, &SearchOptions { rows: Some(120), ..Default::default() }).await.unwrap();
@@ -82,7 +82,11 @@ async fn search_fetches_large_pages_in_chunks_of_50() {
     assert_eq!(pages, vec![json!(1), json!(2), json!(3)]);
     assert!(api.calls().iter().all(|c| c.body.as_ref().unwrap()["rowCount"] == 50));
     assert_eq!(page.total, 120);
-    assert_eq!(page.rows[0], json!({"uuid": "u0"}), "colonnes de tri et compteurs retirées hors full");
+    assert_eq!(
+        page.rows[0],
+        json!({"uuid": "u0", "action": "pass", "%orphan": "x"}),
+        "colonnes de tri et compteurs retirées hors full"
+    );
 }
 
 #[tokio::test]

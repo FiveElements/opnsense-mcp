@@ -212,8 +212,16 @@ impl OpnsenseService {
                     r
                 } else {
                     if let Some(o) = r.as_object_mut() {
+                        // « %champ » : libellé d'affichage dupliquant « champ » (souvent ~40 % de la ligne).
+                        let shadowed: Vec<String> = o
+                            .keys()
+                            .filter(|k| k.strip_prefix('%').is_some_and(|base| o.contains_key(base)))
+                            .cloned()
+                            .collect();
                         o.retain(|k, _| {
-                            !NOISE_FIELDS.contains(&k.as_str()) && !NOISE_PREFIXES.iter().any(|p| k.starts_with(p))
+                            !NOISE_FIELDS.contains(&k.as_str())
+                                && !NOISE_PREFIXES.iter().any(|p| k.starts_with(p))
+                                && !shadowed.contains(k)
                         });
                     }
                     item::compact(&r)
