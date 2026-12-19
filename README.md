@@ -11,7 +11,8 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 - **Un seul binaire** (~8 Mo), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
 - **13 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode.
-- **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
+- **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation, ou MRTR en 2026-07-28) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
+- **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 : voir [Protocole MCP](#protocole-mcp).
 
 ## Outils
 
@@ -37,6 +38,18 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 
 **Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
 
+## Protocole MCP
+
+| Révision du client | Démarrage | Confirmations humaines | Opérations longues |
+|---|---|---|---|
+| `2025-06-18`, `2025-11-25` | `initialize` | élicitation (requête serveur → client, 45 s) | appel bloquant |
+| `2026-07-28` | `server/discover` puis `_meta` par requête (stdio, ou Streamable HTTP **sans session**) | **MRTR** : `InputRequiredResult` (élicitation « confirm » + `requestState`), puis nouvel appel avec `inputResponses` | extension **Tasks** si le client la déclare |
+
+- Le serveur annonce `2026-07-28` ; un client qui fait encore `initialize` obtient au plus `2025-11-25` (la révision 2026 n'a plus de poignée de main).
+- **MRTR** (`delete`, `toggle`, `update` des types critiques, `apply`, `service_control` stop/restart) : le premier appel ne modifie rien et renvoie la question ; le `requestState` est signé (HMAC-SHA256, clé aléatoire tirée au démarrage), lié à l'outil, aux arguments exacts et au message montré à l'humain, valable 2 minutes et à usage unique. Un jeton absent, falsifié, expiré, rejoué ou émis pour une autre opération ne vaut jamais accord : la question est reposée. Le verrou d'écriture n'est plus tenu pendant que l'humain réfléchit : l'opération est entièrement rejouée (et l'état relu) au second tour.
+- **Tasks** (SEP-2663, `io.modelcontextprotocol/tasks`) : si le client déclare l'extension, `apply` (rechargement, sauvegarde, sonde du pare-feu) et `service_control` répondent `CreateTaskResult` ; suivi par `tasks/get` (`notifications/tasks` au mieux sur une session), confirmation **dans** la tâche (`input_required` → `tasks/update`), `tasks/cancel` avant l'accord = rien n'est appliqué.
+- Outils avec `title` lisible ; `serverInfo` avec titre, description, site et icône SVG embarquée.
+
 ## Configuration
 
 | Variable | Rôle | Défaut |
@@ -49,7 +62,7 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 | `OPNSENSE_ALLOW_WRITES` | Autorise les écritures | `false` |
 | `OPNSENSE_BACKUP_DIR` / `OPNSENSE_BACKUP_KEEP` | Sauvegardes `config.xml` avant écriture | `%LOCALAPPDATA%/opnsense-mcp/backups`, 30 |
 | `OPNSENSE_REDACT_PUBKEYS` | Masque aussi les clés publiques | `false` |
-| `OPNSENSE_SKIP_CONFIRMATION` | Désactive l'élicitation (clients sans support) — décision de l'utilisateur | `false` |
+| `OPNSENSE_SKIP_CONFIRMATION` | Désactive les confirmations (élicitation, MRTR, tâches) pour les clients sans support — décision de l'utilisateur | `false` |
 | `MCP_TRANSPORT` | `stdio` ou `http` | `stdio` |
 | `MCP_BIND` / `MCP_HTTP_TOKEN` | HTTP : boucle locale **obligatoire**, jeton aléatoire ≥ 32 caractères (≥ 10 caractères distincts) obligatoire ; `--http-token` en argument est déprécié | `127.0.0.1:8765` |
 | `MCP_ALLOWED_ORIGINS` | HTTP : origines navigateur autorisées (virgules, ex. `http://localhost:6274`) ; par défaut toute requête portant un en-tête `Origin` est refusée (403) | — |
@@ -88,7 +101,8 @@ src/
   domain/            pur et testé : catalogue, registre des kinds, masquage des secrets, aplatissement/diff
   backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé)
   app/               cas d'usage et règles de sécurité (lecture seule, sauvegarde, confirmation)
-  mcp/               adaptateur rmcp : outils, resources, prompts, élicitation, transport HTTP
+  mcp/               adaptateur rmcp : outils, resources, prompts, transport HTTP ;
+                     confirm.rs (élicitation 2025-x), mrtr.rs (MRTR 2026-07-28), tasks.rs (SEP-2663), metadata.rs (titres, icône)
 data/opnsense_endpoints.json   catalogue généré (examples/gen_catalog.rs)
 ```
 

@@ -808,3 +808,24 @@ async fn firewall_rule_scope_filters_then_paginates_locally() {
     let (svc, _, _) = service(api, false);
     assert!(svc.search(KindId::FirewallRule, &SearchOptions::default()).await.unwrap().truncated);
 }
+
+/// Confirmation transmise hors bande (MRTR) : chaque opération confirmée s'arrête avant tout effet de bord.
+#[tokio::test]
+async fn deferred_confirmation_stops_every_operation_without_side_effects() {
+    let api = firewall_api()
+        .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on("kea/service/reconfigure", json!({"status": "ok"}))
+        .on("core/service/stop/unbound", json!({"result": "ok"}));
+    let (svc, api, backups) = service(api, true);
+    let later = ScriptedConfirmer::new(Confirmation::Deferred);
+    let pending = |r: Result<(), ServiceError>| assert!(matches!(r, Err(ServiceError::ConfirmationPending)), "{r:?}");
+    pending(svc.delete(KindId::KeaReservation, UUID, &later).await.map(drop));
+    pending(svc.toggle(KindId::WireguardClient, UUID, Some(false), &later).await.map(drop));
+    pending(svc.apply(KindId::FirewallRule, &later).await.map(drop));
+    pending(svc.apply(KindId::KeaReservation, &later).await.map(drop));
+    pending(svc.service_control("unbound", None, ServiceAction::Stop, &later).await.map(drop));
+    assert_eq!(later.asked.lock().unwrap().len(), 5, "une question par opération");
+    assert!(backups.stored.lock().unwrap().is_empty(), "aucune sauvegarde");
+    assert!(api.paths().iter().all(|p| p.starts_with("GET")), "aucune écriture : {:?}", api.paths());
+}

@@ -9,14 +9,19 @@ use rmcp::{
     model::*,
     prompt, prompt_handler, prompt_router, schemars,
     service::RequestContext,
+    task_manager::TaskManager,
     tool, tool_handler, tool_router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{PeerConfirmer, prompts, resources};
+use super::{
+    metadata,
+    mrtr::{ConfirmationLedger, Gate, ToolRound, tool_result},
+    prompts, resources, tasks,
+};
 use crate::{
-    app::{Confirmer, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError, confirm::AlwaysApprove},
+    app::{OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError},
     domain::{catalog::Catalog, kinds::KindId, redact::Redactor},
 };
 
@@ -200,6 +205,10 @@ struct EndpointView<'a> {
 pub struct OpnsenseMcp {
     svc: Arc<OpnsenseService>,
     skip_confirmation: bool,
+    /// Clé de signature des confirmations MRTR (tirée au démarrage) et accords consommés, communs à toutes les sessions.
+    ledger: Arc<ConfirmationLedger>,
+    /// Tâches SEP-2663 en cours, communes à toutes les sessions (HTTP sans session en 2026-07-28 compris).
+    tasks: TaskManager,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -214,7 +223,7 @@ fn scrub(e: ServiceError) -> ServiceError {
     }
 }
 
-fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
+pub(super) fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
     Ok(match result {
         Ok(v) => CallToolResult::structured(
             serde_json::to_value(v).map_err(|e| McpError::internal_error(e.to_string(), None))?,
@@ -231,11 +240,29 @@ fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResu
 #[tool_router]
 impl OpnsenseMcp {
     pub fn new(svc: Arc<OpnsenseService>, skip_confirmation: bool) -> Self {
-        Self { svc, skip_confirmation, tool_router: Self::tool_router(), prompt_router: Self::prompt_router() }
+        let mut tool_router = Self::tool_router();
+        metadata::decorate(&mut tool_router);
+        Self {
+            svc,
+            skip_confirmation,
+            ledger: Arc::new(ConfirmationLedger::new()),
+            tasks: TaskManager::new(),
+            tool_router,
+            prompt_router: Self::prompt_router(),
+        }
     }
 
-    fn confirmer(&self, ctx: &RequestContext<RoleServer>) -> Box<dyn Confirmer> {
-        if self.skip_confirmation { Box::new(AlwaysApprove) } else { Box::new(PeerConfirmer::new(ctx.peer.clone())) }
+    /// Mécanisme de confirmation de l'appel : élicitation (2025-x), MRTR (2026-07-28) ou désactivé par l'utilisateur.
+    fn gate<'a>(&'a self, round: &'a ToolRound) -> Gate<'a> {
+        Gate::new(&self.ledger, self.skip_confirmation, round)
+    }
+
+    /// Exécute l'opération en tâche SEP-2663 si le client déclare l'extension (opérations longues).
+    fn as_task(&self, round: &ToolRound, label: &str, op: tasks::TaskOperation) -> Option<CallToolResponse> {
+        round.supports_tasks().then(|| {
+            let can_elicit = round.supports_elicitation();
+            tasks::spawn(&self.tasks, round.ctx.peer.clone(), self.skip_confirmation, can_elicit, label, op).into()
+        })
     }
 
     #[tool(
@@ -291,14 +318,14 @@ impl OpnsenseMcp {
     )]
     async fn update(
         &self,
-        ctx: RequestContext<RoleServer>,
+        round: ToolRound,
         Parameters(a): Parameters<UpdateArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if let Err(r) = check_uuid(&a.uuid) {
-            return r;
+            return r.map(Into::into);
         }
-        let confirmer = self.confirmer(&ctx);
-        respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run, confirmer.as_ref()).await)
+        let gate = self.gate(&round);
+        gate.respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run, gate.confirmer()).await)
     }
 
     #[tool(
@@ -307,14 +334,14 @@ impl OpnsenseMcp {
     )]
     async fn delete(
         &self,
-        ctx: RequestContext<RoleServer>,
+        round: ToolRound,
         Parameters(a): Parameters<UuidArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if let Err(r) = check_uuid(&a.uuid) {
-            return r;
+            return r.map(Into::into);
         }
-        let confirmer = self.confirmer(&ctx);
-        respond(self.svc.delete(a.kind, &a.uuid, confirmer.as_ref()).await)
+        let gate = self.gate(&round);
+        gate.respond(self.svc.delete(a.kind, &a.uuid, gate.confirmer()).await)
     }
 
     #[tool(
@@ -323,14 +350,14 @@ impl OpnsenseMcp {
     )]
     async fn toggle(
         &self,
-        ctx: RequestContext<RoleServer>,
+        round: ToolRound,
         Parameters(a): Parameters<ToggleArgs>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if let Err(r) = check_uuid(&a.uuid) {
-            return r;
+            return r.map(Into::into);
         }
-        let confirmer = self.confirmer(&ctx);
-        respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, confirmer.as_ref()).await)
+        let gate = self.gate(&round);
+        gate.respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, gate.confirmer()).await)
     }
 
     #[tool(
@@ -338,13 +365,15 @@ impl OpnsenseMcp {
         // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn apply(
-        &self,
-        ctx: RequestContext<RoleServer>,
-        Parameters(a): Parameters<KindArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let confirmer = self.confirmer(&ctx);
-        respond(self.svc.apply(a.kind, confirmer.as_ref()).await)
+    async fn apply(&self, round: ToolRound, Parameters(a): Parameters<KindArgs>) -> Result<CallToolResponse, McpError> {
+        let svc = self.svc.clone();
+        let op: tasks::TaskOperation =
+            Box::new(move |c| Box::pin(async move { tool_result(svc.apply(a.kind, c.as_ref()).await) }));
+        if let Some(task) = self.as_task(&round, &format!("apply {}", a.kind.spec().id), op) {
+            return Ok(task);
+        }
+        let gate = self.gate(&round);
+        gate.respond(self.svc.apply(a.kind, gate.confirmer()).await)
     }
 
     #[tool(
@@ -361,11 +390,20 @@ impl OpnsenseMcp {
     )]
     async fn service_control(
         &self,
-        ctx: RequestContext<RoleServer>,
+        round: ToolRound,
         Parameters(a): Parameters<ServiceControlArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let confirmer = self.confirmer(&ctx);
-        respond(self.svc.service_control(&a.name, a.instance.as_deref(), a.action, confirmer.as_ref()).await)
+    ) -> Result<CallToolResponse, McpError> {
+        let (svc, name, instance, action) = (self.svc.clone(), a.name.clone(), a.instance.clone(), a.action);
+        let op: tasks::TaskOperation = Box::new(move |c| {
+            Box::pin(
+                async move { tool_result(svc.service_control(&name, instance.as_deref(), action, c.as_ref()).await) },
+            )
+        });
+        if let Some(task) = self.as_task(&round, &format!("service_control {}", a.name), op) {
+            return Ok(task);
+        }
+        let gate = self.gate(&round);
+        gate.respond(self.svc.service_control(&a.name, a.instance.as_deref(), a.action, gate.confirmer()).await)
     }
 
     #[tool(
@@ -461,16 +499,34 @@ En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un a
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for OpnsenseMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build())
-            .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            // L'élicitation classique (requête serveur → client) n'existe plus en 2026-07-28 (MRTR).
-            .with_protocol_version(ProtocolVersion::V_2025_11_25)
-            .with_instructions(INSTRUCTIONS.to_string())
+        ServerConfig::new(
+            ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().enable_tasks().build(),
+        )
+        .with_server_info(metadata::implementation())
+        // 2026-07-28 n'a plus d'initialize : un client qui fait encore la poignée de main obtient au mieux 2025-11-25.
+        .with_protocol_version(ProtocolVersion::LATEST)
+        .with_instructions(INSTRUCTIONS.to_string())
     }
 
-    /// L'élicitation classique (requête serveur → client) n'existe plus en 2026-07-28 (MRTR) : on plafonne à 2025-11-25.
+    /// Toutes les révisions connues jusqu'à 2026-07-28 : confirmations par élicitation jusqu'à 2025-11-25, par MRTR ensuite.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::LATEST))
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(&self, request: UpdateTaskParams, _ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+        self.tasks.update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(&self, request: CancelTaskParams, _ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+        self.tasks.cancel_task(&request.task_id)
     }
 
     async fn list_resources(

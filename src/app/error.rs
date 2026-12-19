@@ -18,6 +18,9 @@ pub enum ServiceError {
     Declined,
     #[error("confirmation utilisateur impossible ({0}) : action refusée par sécurité")]
     ConfirmationUnavailable(String),
+    /// Confirmation transmise à l'humain hors de cet appel : rien n'a été modifié, l'appel sera rejoué avec sa réponse.
+    #[error("confirmation demandée à l'utilisateur : aucune modification effectuée, relancer l'appel avec sa réponse")]
+    ConfirmationPending,
     #[error("paramètre invalide: {0}")]
     InvalidInput(String),
     /// L'application des modifications en attente a échoué : la sauvegarde de référence (prise avant la
