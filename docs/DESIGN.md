@@ -111,9 +111,6 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   générées en lecture seule, paramètre `scope`), `cascade` (compte des objets supprimés avec l'objet, cité dans la confirmation),
   `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide), `secret_fields` (masqués en plus des noms
   reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted`.
-- **Domaines** : chaque domaine a son fichier `domain/overrides/<domaine>.rs` qui expose un `Domain` (surcharges, kinds
-  manuels, kinds « settings », règles d'action), enregistré par une ligne dans `overrides::DOMAINS`. Le registre
-  enchaîne la table centrale puis les domaines ; les règles d'action des domaines passent **avant** `actions::RULES`.
 - **Surcharger un kind** (`domain/overrides.rs` ou le fichier du domaine) : ajouter
   `Override { champ: valeur, ..Override::new("module.controller.noun") }` à `OVERRIDES`. Champs : `aliases`, `description`,
   `apply_risk`, `critical_writes`, `separators`, `secret_fields`, `system_rows`, `toggle_mode`, `cascade`, `preserve_fields`,
@@ -159,8 +156,48 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   d'une collection) ; diff (secrets toujours « modifiés ») ; confirmation de l'humain avec le diff (élicitation ou MRTR,
   message déterministe) ; sauvegarde ; `set` avec le corps imbriqué (`{"syslog": {"general": {"enabled": "0"}}}`),
   que `setNodes` applique partiellement. Puis `apply` du module, confirmé comme les autres.
+- **Changeset** : l'écriture passe par `pre_write`/`commit` comme un update d'objet, sur la ligne fictive
+  `SETTINGS_ROW` (`"settings"`). L'empreinte d'un kind settings a **une ligne par champ feuille** (`{"uuid": champ,
+  "value": v}`, collections exclues) : une modification extérieure d'un autre champ est une dérive (`Stale`) au moment de
+  l'apply. La pre-image est **partielle** (anciennes valeurs des seuls champs modifiés, imbriquées) : le rollback la renvoie
+  par `set` (sans uuid) et ne touche pas aux autres champs ; la vérification après réponse perdue compare feuille à feuille.
+  Refusé dans un lot `transaction` (pas d'uuid, pas de rejeu partiel sûr dans un lot).
 - Outils MCP : `uuid` devient optionnel dans `get` et `update` ; obligatoire (et validé) pour les autres kinds,
   refusé pour un kind settings.
+
+## Domaines (`domain/overrides`)
+- **Mécanisme unique** : chaque domaine expose `pub const DOMAIN: Domain = Domain { overrides, manual, settings, rules,
+  check_body, ..Domain::new("nom") }` dans `domain/overrides/<domaine>.rs`, inscrit par **une ligne** dans
+  `overrides::DOMAINS` (`firewall`, `dns-dhcp`, `system`, `vpn-plugins`). Le registre (`all_overrides`, `all_manual`,
+  `all_settings`) et `actions` (`all_rules`, `body_checks`) ne lisent que cette liste ; aucun autre point d'enregistrement.
+- **Ordre de priorité** :
+  1. Tables centrales : `DENIED_MODULES`/`DENIED_KINDS`, `derive_risk` (`CRITICAL_APPLY_MODULES`,
+     `CRITICAL_WRITE_MODULES`), `OVERRIDES` central, `actions::RULES`, refus des flux et des endpoints exclus des lectures.
+  2. Domaines, dans l'ordre de `DOMAINS`. Les surcharges d'un même kind se cumulent (centrale puis domaines) ; les kinds
+     manuels et settings s'ajoutent (doublon d'id ou d'alias = échec au chargement, testé).
+  3. Règles d'action : la règle de domaine qui correspond est examinée avant `RULES`, mais `find_rule` garde la règle
+     centrale correspondante si elle est plus stricte (risque plus élevé, ou `forbidden`). Les exceptions de lecture
+     (`READ_EXCEPTIONS` → `api_get`) passent avant toute règle.
+  4. `check_body` des domaines : contrôle supplémentaire des paramètres d'action (ne peut que refuser).
+- **Non-assouplissement** : une surcharge de domaine ne peut ni baisser `apply_risk`, ni passer `critical_writes` à
+  `false`, ni poser `apply_none` sur un kind dont l'apply est confirmé (`KindSpec::check_not_relaxed`, erreur au
+  chargement du registre, testée) ; `from_settings` garde `apply_risk.max(dérivé)`. Une règle d'action de domaine ne peut
+  pas ouvrir un endpoint exclu des lectures (auth, sauvegardes, générateurs) sauf si elle est elle-même `forbidden`.
+  **Exception explicite** : `relax: Some("raison")` sur `Override` ou `Rule::relaxing("raison")`, revue au cas par cas
+  (aucune en 26.7.11). Test : `domain_rules_never_relax_central_rules_silently`.
+- **Intégration au changeset** (aucun chemin d'écriture propre à un domaine) :
+  - *settings* : voir « Kinds settings » (empreinte par champ, pre-image partielle, rollback ciblé) ;
+  - *keygen* : la clé est générée après la confirmation et injectée dans le corps envoyé ; la mutation journalisée garde
+    comme pre-image l'objet **avant** l'écriture (pour un update, l'ancienne clé ; pour un create, rien), jamais la clé
+    générée ; un rollback restaure l'ancienne clé. Refusé dans un lot (`<generate>` dans `transaction` = `InvalidInput`) ;
+  - *anti-lockout* : `lockout_checked` est appelé par `firewall_locked` et `reconfigure_locked` (module `firewall`).
+    En interactif, avant la question (refus certain = rien n'est appliqué, les écritures restent en attente). Dans un lot,
+    le contrôle a lieu après les écritures et avant le rechargement : refus → `apply_failed` défait le lot ; risque
+    possible → avertissement dans `report.warnings` (pas de seconde confirmation) ;
+  - *plugin absent* : `module_missing` convertit un 404 du groupe `plugins` à toutes les étapes (`pre_write`, `commit`,
+    reconfigure).
+- **Tests** : `FakeApi::with_defaults()` (recherche vide pour chaque kind, liste de révisions, sauvegarde) et `ModelApi`
+  servent tous les tests de domaine (`app/tests_*.rs`, `domain/overrides/dns_dhcp/tests.rs`).
 
 ## Domaine VPN et plugins (`overrides/vpn_plugins.rs`)
 - WireGuard : `setClientAction` repart de `servers=[]` (préservé) ; `delClientAction` retire le pair des `peers` ;
@@ -270,11 +307,11 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - `firewall_explain` : résoudre une ligne du journal (rid/label) vers sa règle, automatique comprise.
 - Abonnements : passerelles/failover (`routes/gateway/status`) ; progression de create/update/toggle et de `service_control`.
 - Audit des dernières modifications via `core/backup/backups/this`.
-- Réglages généraux des autres domaines en kinds « settings » (mécanisme générique en place, déclarés par domaine ;
-  à terme, détection par le générateur des `get`/`set` hérités).
-- Surcharges fines par domaine (DNS/DHCP, système, VPN) : contrôles métier (plages DHCP hors pool…), `MANUAL` pour les quelques
-  contrôleurs à forme atypique (`bind/domain` à trois `add`, `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`,
-  `core/snapshots`).
+- Kinds « settings » : détection par le générateur des `get`/`set` hérités ; settings et `<generate>` dans un lot.
+- Anti-lockout en lot : contrôle avant les écritures (simulation sur les objets du lot) plutôt qu'après.
+- Non-assouplissement : étendre `check_not_relaxed` aux autres champs (`read_only`, `secret_fields` retirés…).
+- Contrôles métier (plages DHCP hors pool…), `MANUAL` pour les contrôleurs atypiques (`bind/domain` à trois `add`,
+  `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`).
 - Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff ;
   ne plus masquer `d_nat.pass` (option, pas un secret) sans affaiblir le masquage par nom.
 - Outils MCP pour `transaction` (lot) et `rollback_pending` (déjà dans le service, non exposés).

@@ -10,7 +10,7 @@
 Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16) pour administrer **OPNsense** en sécurité depuis un agent (Claude Code…).
 
 - **Un seul binaire** (~8 Mo), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
-- **16 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode : **~210 types** générés depuis le code d'OPNsense 26.7.11 (cœur et plugins), plus des lectures et des actions génériques classées par risque.
+- **16 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode : **220 types** (208 générés depuis le code d'OPNsense 26.7.11, cœur et plugins, plus kinds manuels et réglages globaux), plus des lectures et des actions génériques classées par risque.
 - **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation, ou MRTR en 2026-07-28) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
 - **Écritures transactionnelles** : contrôle de dérive (empreinte SHA-256 des collections touchées) avant chaque apply, pre-images rejouées en ordre inverse si l'apply échoue, réponses perdues vérifiées par relecture (jamais de nouvel essai d'un POST), sauvegarde de référence protégée de la rotation, diff de configuration masqué : voir [Sûreté des écritures](#sûreté-des-écritures).
 - **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 : voir [Protocole MCP](#protocole-mcp).
@@ -22,41 +22,28 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 | `list_kinds` | Types gérés : sans argument, modules et alias ; `module` et/ou `query` (mots) pour les fiches (opérations, toggle, apply, risque) ; aussi en resource `opnsense://kinds` | lecture |
 | `search` | `search_*` paginé, lignes avec `uuid` | lecture |
 | `get` | Objet par uuid (selects aplatis, `raw` possible) ; sans uuid pour un kind « settings » (réglages globaux en champs pointés) | lecture |
-| `create` | Création (`dry_run`) ; **confirmation utilisateur** pour les types `critical_writes` | écriture |
-| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** | destructif, idempotent |
+| `create` | Création (`dry_run`) ; **confirmation utilisateur** pour les types `critical_writes` ; conteneurs en nom pointé (`destination.port`, `option_data.routers`) ; `"<generate>"` : clé générée par OPNsense après confirmation, jamais renvoyée | écriture |
+| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** ; `"<generate>"` comme `create` | destructif, idempotent |
 | `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
-| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond. Refus `refused_stale` si la configuration a changé hors MCP (`accept_drift`), rollback des écritures si OPNsense refuse | destructif, non idempotent |
+| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : contrôle **anti-lockout** → confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond. Refus `refused_stale` si la configuration a changé hors MCP (`accept_drift`), rollback des écritures si OPNsense refuse | destructif, non idempotent |
 | `service_status` / `service_control` | Services (`stop` et `restart` confirmés par l'utilisateur) | lecture / destructif |
 | `wireguard_status`, `system_status` | État sans secrets | lecture |
 | `find_endpoints` / `api_get` | Catalogue des 2480 endpoints (26.7.11 ; mots-clés, outil utilisable par endpoint : `usable_with`) et lecture GET générique sûre (dont journal et états du pare-feu, ressources système, statistiques Unbound) | lecture |
 | `api_search` | Recherche POST générique en lecture : `search*`/`query*` du catalogue (états pf, règles de tous les modules…) et journaux `diagnostics/log/<module>/<scope>` ; pages serveur de 50 lignes, `filters` scalaires, secrets masqués | lecture |
-| `action` | Action hors CRUD classée par risque : `none` (exécutée), `confirm` (confirmation), `critical` (confirmation renforcée), `forbidden` (arrêt, réglages d'usine, effacement de journaux, sauvegardes…) ; sauvegarde avant toute action confirmée ; `dry_run` donne le niveau ; renvoie vers les outils de kind pour le CRUD et l'apply | destructif, non idempotent |
+| `action` | Action hors CRUD classée par risque : `none` (exécutée), `confirm` (confirmation), `critical` (confirmation renforcée), `forbidden` (arrêt, réglages d'usine, effacement de journaux, sauvegardes…) ; sauvegarde avant toute action confirmée ; paramètres contrôlés par le domaine avant toute question (ex. `kill_states` ciblé) ; `dry_run` donne le niveau ; renvoie vers les outils de kind pour le CRUD et l'apply | destructif, non idempotent |
 
 **Kinds** : un par collection de chaque contrôleur CRUD (`ApiMutableModelControllerBase`) d'OPNsense 26.7.11 et des plugins, id `module.controller.noun` (`firewall.d_nat.rule`, `unbound.settings.forward`, `haproxy.settings.backend`, `routes.routes.route`…), générés dans `data/opnsense_models.json` puis ajustés à la main (`src/domain/overrides.rs`). Les ids historiques restent acceptés comme alias : `kea.subnet`, `kea.reservation`, `kea.lease`, `unbound.host_override`, `unbound.host_alias`, `wireguard.client`, `wireguard.server`, `firewall.alias`, `firewall.rule`, `core.service` (et `firewall.d_nat`, `unbound.forward`, `dnsmasq.host`, `kea.option`, `routes.static`, `routing.gateway`…). Le module `auth` (comptes, clés d'API) n'est jamais exposé.
-
-### Domaine VPN et plugins
-
-Vérifié contre les contrôleurs PHP et modèles XML d'OPNsense 26.7.11 (cœur et plugins), surcharges et actions dans `src/domain/overrides/vpn_plugins.rs`.
-
-| Module | Kinds | Particularités |
-|---|---|---|
-| WireGuard | `wireguard.server` (instances, écritures confirmées), `wireguard.client` (pairs) | `servers` d'un pair conservé quand le patch l'omet ; clés privées et PSK masquées ; **génération par l'API** : `privkey: "<generate>"` (instance : paire générée par `key_pair`, seule la clé publique apparaît) et `psk: "<generate>"` (pair), toujours confirmées par l'humain, la clé part directement vers OPNsense ; réglages globaux : `api_get wireguard/general/get`, `action wireguard/general/set` (renforcée) |
-| OpenVPN | `openvpn.instances.instance` (écritures confirmées), `openvpn.instances.static_key`, `openvpn.client_overwrites.cso` | clés statiques jamais renvoyées, `key: "<generate>"` selon `mode` (crypt → tls-crypt, auth → tls-auth, crypt-v2 → tls-crypt-v2-server) ; export client interdit ; sessions par `api_get openvpn/service/search_sessions` |
-| IPsec | `ipsec.connections.{connection,local,remote,child}`, `ipsec.pools.pool`, `ipsec.vti.vti`, `ipsec.manual_spd.spd`, `ipsec.pre_shared_keys.item`, `ipsec.key_pairs.item` | supprimer une connexion supprime ses locals, remotes et children (compte annoncé dans la confirmation) ; PSK et clés privées masquées ; `gen_key_pair` interdit ; sessions : `api_get ipsec/sessions/search_phase1`/`search_phase2`, `connect` (confirmé) / `disconnect` (renforcé) par `action` |
-| HAProxy, nginx, Caddy | `haproxy.settings.*`, `nginx.settings.*`, `caddy.reverse_proxy.*` | SafeDelete ; mots de passe masqués ; `configtest`/`testconfig` libres, arrêt du service renforcé, maintenance des serveurs HAProxy confirmée ; exports et configurations générées interdits |
-| Client ACME | `acmeclient.{accounts,certificates,validations,actions}.*` | `set` = `update` ; clés de compte, EAB et identifiants d'API DNS masqués ; `sign`, `register`, `automation` confirmés, `revoke` et `removekey` renforcés, `reset` interdit |
-| FRR (`quagga`) | BGP, OSPF, OSPFv3, BFD, routes statiques (écritures confirmées) | toggles = bascules ; SafeDelete ; apply renforcé |
-| Tailscale, ZeroTier | `tailscale.settings.subnet`, `zerotier.network.network` | ZeroTier sans apply : toggle et delete rejoignent/quittent le réseau immédiatement (confirmés) |
-| Telegraf, CrowdSec, ntopng | aucun kind (réglages globaux, listes) | lecture par `api_get`, réglages par `action` (`*/general/set`, confirmé) ; jetons Telegraf jamais exposés ; `crowdsec/decisions/del` confirmé |
-
-Un plugin non installé répond HTTP 404 : l'erreur l'indique avec son paquet (`os-haproxy`, `os-frr`, `os-acme-client`…).
 
 **Resources** : `opnsense://kinds`, `opnsense://status/system`, `opnsense://status/services`, `opnsense://status/wireguard`, `opnsense://kea/leases` (500 baux au plus, `truncated: true` au-delà).
 
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
 **Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`, `open-port` (redirection de port + règle associée, dry-run puis apply), `block-host` (hôte ajouté à un alias de blocage), `reserve-ip`, `dns-override`, `block-domain`.
+
+## Domaines
+
+Chaque domaine (pare-feu et NAT, DNS et DHCP, système, VPN et plugins) est décrit dans un fichier `src/domain/overrides/<domaine>.rs` vérifié contre le source d'OPNsense 26.7.11 : surcharges des kinds générés, kinds écrits à la main, kinds « settings », règles de l'outil `action` et contrôle des paramètres d'actions. Un domaine s'enregistre par une ligne dans `overrides::DOMAINS` et **ne peut pas assouplir** les règles centrales (risque d'apply, confirmations, endpoints exclus) sauf exception explicite et justifiée : voir [docs/DESIGN.md](docs/DESIGN.md#domaines-domainoverrides). Toutes les écritures des domaines passent par le changeset (voir [Sûreté des écritures](#sûreté-des-écritures)).
 
 ### Pare-feu et NAT
 
@@ -66,7 +53,6 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 - Contrôle **anti-lockout** avant tout rechargement pf (`apply` d'un kind pare-feu/NAT, `reconfigure` des alias et groupes) : à partir de l'hôte et du port de `OPNSENSE_URL`, le serveur relit interfaces, groupes, règles de filtrage, redirections et NAT 1:1. Une règle qui coupe **certainement** l'accès à l'API fait refuser le rechargement (rien n'est appliqué) ; une règle qui **peut** le couper (alias, source restreinte, règle non `quick`…) est citée dans une confirmation renforcée ; un contrôle incomplet est signalé. La règle anti-lockout automatique d'OPNsense lève l'alerte. Pas de retour arrière automatique en 26.x (`savepoint` n'existe plus).
 - Actions : `firewall/alias_util/add|delete` (une adresse IP/CIDR dans un alias, confirmé), `flush` (critique) ; `diagnostics/firewall/kill_states` exige un filtre ciblé (IP ou réseau ≥ /16, /48 en IPv6, ou id de règle) et une confirmation, `flush_states` est critique ; `move_rule_before`, `toggle_rule_log` envoyés en POST.
 - Diagnostics en lecture : `api_get` (`diagnostics/firewall/log`, `pf_states`, `pf_statistics/*`), `api_search` (`diagnostics/firewall/query_states`).
-
 
 ### DNS et DHCP
 
@@ -89,7 +75,7 @@ Unbound, dnsmasq et Kea (v4 et v6), vérifiés contre le source 26.7.11 (`src/do
 
 Actions (outil `action`) : `unbound/settings/update_blocklist` (ajout immédiat d'un domaine à une politique DNSBL) et `unbound/service/dnsbl` : **confirm** ; `unbound/diagnostics/test_blocklist` : sans confirmation ; `kea/leases{4,6}/del_lease`, imports CSV (`upload_*`), réglages généraux `kea/dhcpv{4,6}/set`, `kea/ddns/set`, `dnsmasq/settings/set`, `unbound/settings/set` : **confirm** ; `kea/ctrl_agent/set` (API Kea sans authentification) et `unbound/service/reconfigure_general` : **critical** ; exports CSV (`download_*`) et vidage du cache (`dumpcache`, `dumpinfra` : historique de résolution de tous les clients, réponse non paginée au-delà de 64 Ko) : **forbidden**. Lectures (`api_get`) : `unbound/diagnostics/stats`, `listlocaldata`, `listlocalzones`, `unbound/overview/totals/<n>`, `rolling`, réglages `kea/dhcpv4/get`, `kea/ctrl_agent/get`, `dnsmasq/settings/get`.
 
-### Domaine système
+### Système
 
 Vérifié contre le source d'OPNsense 26.7.11 (`src/domain/overrides/system.rs`).
 
@@ -107,6 +93,23 @@ Vérifié contre le source d'OPNsense 26.7.11 (`src/domain/overrides/system.rs`)
 - **Sauvegardes** : `api_get core/backup/backups/this` (liste) et `core/backup/diff/this/<a>/<b>` (diff **masqué** ligne par ligne : contenu des éléments XML secrets → `<set>`, PEM et clés base64) ; téléchargement toujours refusé ; `core/backup/revert_backup` en **critical** (sauvegarde locale prise avant).
 - **Diagnostics** (`api_get`) : `diagnostics/activity/get_activity`, `diagnostics/system/{memory,system_disk,system_temperature,system_resources…}`, `interfaces/overview/interfaces_info`.
 - **Interdits** : effacement des journaux (`syslog/service/reset`, `ids/service/drop_alert_log`), historique des graphes, génération de vouchers du portail captif, authentification des clients du portail.
+
+### VPN et plugins
+
+Vérifié contre les contrôleurs PHP et modèles XML d'OPNsense 26.7.11 (cœur et plugins), surcharges et actions dans `src/domain/overrides/vpn_plugins.rs`.
+
+| Module | Kinds | Particularités |
+|---|---|---|
+| WireGuard | `wireguard.server` (instances, écritures confirmées), `wireguard.client` (pairs) | `servers` d'un pair conservé quand le patch l'omet ; clés privées et PSK masquées ; **génération par l'API** : `privkey: "<generate>"` (instance : paire générée par `key_pair`, seule la clé publique apparaît) et `psk: "<generate>"` (pair), toujours confirmées par l'humain, la clé part directement vers OPNsense ; réglages globaux : `api_get wireguard/general/get`, `action wireguard/general/set` (renforcée) |
+| OpenVPN | `openvpn.instances.instance` (écritures confirmées), `openvpn.instances.static_key`, `openvpn.client_overwrites.cso` | clés statiques jamais renvoyées, `key: "<generate>"` selon `mode` (crypt → tls-crypt, auth → tls-auth, crypt-v2 → tls-crypt-v2-server) ; export client interdit ; sessions par `api_get openvpn/service/search_sessions` |
+| IPsec | `ipsec.connections.{connection,local,remote,child}`, `ipsec.pools.pool`, `ipsec.vti.vti`, `ipsec.manual_spd.spd`, `ipsec.pre_shared_keys.item`, `ipsec.key_pairs.item` | supprimer une connexion supprime ses locals, remotes et children (compte annoncé dans la confirmation) ; PSK et clés privées masquées ; `gen_key_pair` interdit ; sessions : `api_get ipsec/sessions/search_phase1`/`search_phase2`, `connect` (confirmé) / `disconnect` (renforcé) par `action` |
+| HAProxy, nginx, Caddy | `haproxy.settings.*`, `nginx.settings.*`, `caddy.reverse_proxy.*` | SafeDelete ; mots de passe masqués ; `configtest`/`testconfig` libres, arrêt du service renforcé, maintenance des serveurs HAProxy confirmée ; exports et configurations générées interdits |
+| Client ACME | `acmeclient.{accounts,certificates,validations,actions}.*` | `set` = `update` ; clés de compte, EAB et identifiants d'API DNS masqués ; `sign`, `register`, `automation` confirmés, `revoke` et `removekey` renforcés, `reset` interdit |
+| FRR (`quagga`) | BGP, OSPF, OSPFv3, BFD, routes statiques (écritures confirmées) | toggles = bascules ; SafeDelete ; apply renforcé |
+| Tailscale, ZeroTier | `tailscale.settings.subnet`, `zerotier.network.network` | ZeroTier sans apply : toggle et delete rejoignent/quittent le réseau immédiatement (confirmés) |
+| Telegraf, CrowdSec, ntopng | aucun kind (réglages globaux, listes) | lecture par `api_get`, réglages par `action` (`*/general/set`, confirmé) ; jetons Telegraf jamais exposés ; `crowdsec/decisions/del` confirmé |
+
+Un plugin non installé répond HTTP 404 : l'erreur l'indique avec son paquet (`os-haproxy`, `os-frr`, `os-acme-client`…).
 
 ## Protocole MCP
 
@@ -134,6 +137,9 @@ Les écritures non appliquées d'une même cible d'apply (ex. `kea/service/recon
 - **Dérive** : la collection de chaque type touché est lue en entier (pages de 50, lecture incomplète refusée) et hachée avant sa première écriture ; à l'`apply`, elle doit être l'état de départ plus nos seules mutations, sinon `status: refused_stale` avec `drift` et rien n'est écrit ni chargé. `apply(accept_drift=true)` charge quand même, après confirmation de l'humain qui voit la dérive. Limite : un changement fait dans la GUI, enregistré mais non appliqué **avant** la première écriture, sera chargé ; il est signalé (`warnings`) si la révision de départ est récente et vient d'un autre compte que celui du MCP.
 - **Rollback** : si OPNsense refuse l'apply, les écritures sont défaites en ordre inverse (suppression des créés, ancienne valeur restaurée, supprimés recréés — avec un **nouvel uuid**) ; `status` : `not_loaded` ou `partial_rollback_failed`, détail par mutation dans `mutations[]`.
 - **Réponse perdue** (délai, corps interrompu, réponse trop grande, 502/503/504) : l'objet est relu pour savoir si l'écriture a eu lieu ; aucun POST n'est retenté. Un échec de connexion et un refus explicite sont des échecs certains.
+- **Réglages globaux** (kinds « settings ») : même changeset ; l'empreinte a une ligne par champ (une modification extérieure d'un autre champ est une dérive), la pre-image ne garde que les anciennes valeurs des champs modifiés et un rollback ne réécrit qu'eux. Hors lot transactionnel.
+- **Clés générées** (`<generate>`) : générées après l'accord, envoyées à OPNsense, jamais renvoyées ; la pre-image d'un update reste l'objet d'avant (ancienne clé), qu'un rollback restaure. Hors lot transactionnel.
+- **Anti-lockout** : avant un rechargement pf, refus si une règle coupe certainement l'accès à l'API (les écritures restent en attente) ; dans un lot, le contrôle a lieu après les écritures et un refus défait le lot.
 - Réponse d'`apply` : `mutations`, `fingerprints`, `pending_targets` (autres cibles toujours en attente), `foreign_revisions`, `config_diff` (diff `config.xml` référence → actuelle, masqué ligne par ligne).
 
 ## Configuration

@@ -385,7 +385,7 @@ async fn settings_update_is_journaled_and_can_be_restored() {
     assert_eq!(backups.pinned.lock().unwrap().len(), 1, "sauvegarde de référence protégée");
     let out = svc.rollback_pending(k, &human).await.unwrap();
     assert_eq!(out.status, "not_loaded", "{out:?}");
-    let restore = api.calls().into_iter().filter(|c| c.path == format!("{}/{}/set", s.module, s.controller)).last();
+    let restore = api.calls().into_iter().rfind(|c| c.path == format!("{}/{}/set", s.module, s.controller));
     assert_eq!(
         restore.unwrap().body,
         Some(json!({ key.as_str(): {"general": {"enabled": "1"}} })),
