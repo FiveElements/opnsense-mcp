@@ -20,9 +20,9 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 |---|---|---|
 | `list_kinds` | Types gérés : sans argument, modules et alias ; `module` et/ou `query` (mots) pour les fiches (opérations, toggle, apply, risque) ; aussi en resource `opnsense://kinds` | lecture |
 | `search` | `search_*` paginé, lignes avec `uuid` | lecture |
-| `get` | Objet par uuid (selects aplatis, `raw` possible) | lecture |
+| `get` | Objet par uuid (selects aplatis, `raw` possible) ; sans uuid pour un kind « settings » (réglages globaux en champs pointés) | lecture |
 | `create` | Création (`dry_run`) ; **confirmation utilisateur** pour les types `critical_writes` | écriture |
-| `update` | Patch partiel + **diff** (`dry_run`) | destructif, idempotent |
+| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** | destructif, idempotent |
 | `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
 | `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif, non idempotent |
@@ -39,6 +39,25 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
 **Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
+
+### Domaine système
+
+Vérifié contre le source d'OPNsense 26.7.11 (`src/domain/overrides/system.rs`).
+
+| Famille | Kinds (alias) | Particularités |
+|---|---|---|
+| Interfaces | `interfaces.vlan`, `.lagg`, `.bridge`, `.gif`, `.gre`, `.loopback`, `.vxlan`, `.vip` (ids `interfaces.<x>_settings.item`), `interfaces.assignment.item` ; `interfaces.overview` (lecture seule) | create/update confirmés ; apply **critique** (coupure de l'interface) |
+| Routes et passerelles | `routes.static`, `routing.gateway`, `routing.gateway_group` | apply critique ; passerelles dynamiques (uuid = nom) en lecture seule ; suppression refusée par OPNsense si la passerelle est utilisée ; état : `api_get routes/gateway/status` |
+| Cron, syslog, monit | `cron.job`, `syslog.destination`, `monit.service`, `monit.test`, `monit.alert` | tâches cron d'un service (origin ≠ cron) : command et parameters réinjectés à chaque update, suppression refusée |
+| Trust | `trust.ca`, `trust.cert` | écritures confirmées et effectives sans apply ; clés privées masquées (`prv`, `prv_payload`) ; `generate_file` (export de clé, PKCS#12) **interdit** |
+| Tunables | `core.tunable` | écritures confirmées, apply critique |
+| Services | `dyndns.account`, `wol.host`, `captiveportal.zone`, `ids.policy`, `ids.policy_rule`, `ids.user_rule`, `trafficshaper.pipe` / `.queue` / `.rule` ; `ids.rule` (règles installées) et `ids.alert` en lecture seule | ajustement d'une règle installée : `action ids/settings/set_rule` ou `toggle_rule` (confirmées) |
+| Réglages globaux | `syslog.settings`, `monit.settings`, `interfaces.settings`, `trust.settings`, `ids.settings`, `core.hasync`, `hostdiscovery.settings`, `dyndns.settings` | kinds « settings » : `get` et `update` **sans uuid**, champs pointés (`general.enabled`), collections résumées (gérées par leur kind) ; tout set est confirmé par l'humain avec le diff ; clé inconnue refusée |
+
+- **Firmware** (`action`) : `check`, `status`, `changelog` sans confirmation ; `update`, `upgrade`, `reboot`, `set` (miroir) en **critical** ; `poweroff` interdit. Lectures : `api_get core/firmware/info`, `upgradestatus`.
+- **Sauvegardes** : `api_get core/backup/backups/this` (liste) et `core/backup/diff/this/<a>/<b>` (diff **masqué** ligne par ligne : contenu des éléments XML secrets → `<set>`, PEM et clés base64) ; téléchargement toujours refusé ; `core/backup/revert_backup` en **critical** (sauvegarde locale prise avant).
+- **Diagnostics** (`api_get`) : `diagnostics/activity/get_activity`, `diagnostics/system/{memory,system_disk,system_temperature,system_resources…}`, `interfaces/overview/interfaces_info`.
+- **Interdits** : effacement des journaux (`syslog/service/reset`, `ids/service/drop_alert_log`), historique des graphes, génération de vouchers du portail captif, authentification des clients du portail.
 
 ## Protocole MCP
 

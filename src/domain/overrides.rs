@@ -4,7 +4,67 @@
 //! [`OVERRIDES`]. Seuls les champs donnés changent ; un id inconnu fait échouer la construction du registre
 //! (et donc les tests). Pour un type sans contrôleur CRUD généré, ajouter un [`ManualKind`] dans [`MANUAL`].
 //! Pour retirer un type, l'ajouter à [`DENIED_KINDS`] (ou son module à [`DENIED_MODULES`]).
-use super::kinds::{Cascade, Risk, ToggleMode};
+use super::{
+    actions::Rule,
+    kinds::{Cascade, Risk, ToggleMode},
+};
+
+pub mod system;
+
+/// Tables d'un domaine (fichier `overrides/<domaine>.rs`) : surcharges, kinds manuels, kinds « settings » et
+/// règles d'action. Chaque domaine s'enregistre par une ligne dans [`DOMAINS`].
+#[derive(Debug, Clone, Copy)]
+pub struct Domain {
+    pub name: &'static str,
+    pub overrides: &'static [Override],
+    pub manual: &'static [ManualKind],
+    pub settings: &'static [SettingsKind],
+    /// Règles de l'outil `action`, consultées avant la table générale (`actions::RULES`).
+    pub rules: &'static [Rule],
+}
+
+/// Domaines enregistrés (une ligne par fichier `overrides/<domaine>.rs`).
+pub const DOMAINS: &[&Domain] = &[&system::DOMAIN];
+
+/// Surcharges de la table centrale puis des domaines.
+pub fn all_overrides() -> impl Iterator<Item = &'static Override> {
+    OVERRIDES.iter().chain(DOMAINS.iter().flat_map(|d| d.overrides.iter()))
+}
+
+/// Kinds manuels de la table centrale puis des domaines.
+pub fn all_manual() -> impl Iterator<Item = &'static ManualKind> {
+    MANUAL.iter().chain(DOMAINS.iter().flat_map(|d| d.manual.iter()))
+}
+
+/// Kinds « settings » de tous les domaines.
+pub fn all_settings() -> impl Iterator<Item = &'static SettingsKind> {
+    DOMAINS.iter().flat_map(|d| d.settings.iter())
+}
+
+/// Règles d'action des domaines (prioritaires sur `actions::RULES`).
+pub fn domain_rules() -> impl Iterator<Item = &'static Rule> {
+    DOMAINS.iter().flat_map(|d| d.rules.iter())
+}
+
+/// Kind « settings » : le modèle unique d'un contrôleur (`module/controller/get` et `set` hérités
+/// d'ApiMutableModelControllerBase, enveloppe `internalModelName`). Lu par `get` sans uuid (champs pointés,
+/// collections résumées), modifié par `update` sans uuid : set partiel, diff, confirmation de l'humain.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsKind {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub description: &'static str,
+    pub module: &'static str,
+    pub controller: &'static str,
+    /// `internalModelName` du contrôleur (clé d'enveloppe de get/set).
+    pub body_key: &'static str,
+    /// `module/controller/command` ou vide.
+    pub apply: &'static str,
+    /// Risque de l'apply imposé (sinon dérivé du module).
+    pub apply_risk: Option<Risk>,
+    pub secret_fields: &'static [&'static str],
+    pub notes: &'static [&'static str],
+}
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
 pub const DENIED_MODULES: &[&str] = &["auth"];

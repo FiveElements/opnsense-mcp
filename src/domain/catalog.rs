@@ -120,6 +120,12 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
 const SEARCH_PREFIXES: &[&str] = &["search", "query"];
 /// Contrôleurs exclus (exposeraient la configuration complète et ses secrets).
 const DENIED_CONTROLLERS: &[(&str, &str)] = &[("core", "backup")];
+/// Lectures GET d'un contrôleur exclu, autorisées une à une : liste des sauvegardes (horodatage, auteur, taille),
+/// fournisseurs, et diff entre deux révisions, masqué ligne par ligne (`Redactor::redact_config_diff`).
+const READ_EXCEPTIONS: &[(&str, &str, &str)] =
+    &[("core", "backup", "backups"), ("core", "backup", "providers"), ("core", "backup", "diff")];
+/// Lectures renvoyant des lignes brutes de config.xml (à masquer ligne par ligne, pas par nom de champ JSON).
+const CONFIG_TEXT_READS: &[(&str, &str, &str)] = &[("core", "backup", "diff")];
 /// Modules exclus en bloc (comptes, graines TOTP, jetons).
 const DENIED_MODULES: &[&str] = &["auth"];
 /// Contrôleurs concrets absents de la documentation car ils n'ajoutent rien à leur classe de base abstraite.
@@ -210,10 +216,23 @@ impl Catalog {
 
     /// Endpoint exclu de toute lecture ou action générique (comptes, sauvegardes, générateurs de secrets…).
     pub fn is_denied(module: &str, controller: &str, command: &str) -> bool {
+        if Self::is_read_exception(module, controller, command) {
+            return false;
+        }
         DENIED_MODULES.contains(&module)
             || DENIED_CONTROLLERS.contains(&(module, controller))
             || DENIED_COMMANDS.contains(&command)
             || DENIED_PATHS.contains(&(module, controller, command))
+    }
+
+    /// Lecture autorisée par exception dans un contrôleur exclu (`core/backup/backups`, `diff`…).
+    pub fn is_read_exception(module: &str, controller: &str, command: &str) -> bool {
+        READ_EXCEPTIONS.contains(&(module, controller, command))
+    }
+
+    /// La réponse contient des lignes de config.xml (diff de sauvegardes) : masquage ligne par ligne obligatoire.
+    pub fn is_config_text(module: &str, controller: &str, command: &str) -> bool {
+        CONFIG_TEXT_READS.contains(&(module, controller, command))
     }
 
     /// Un endpoint peut-il être appelé en POST par l'outil de recherche générique (`api_search`) ?
@@ -256,6 +275,7 @@ impl Catalog {
             return Err(format!("{} est exclu (secrets ou effets de bord)", e.path()));
         }
         let read_like = READ_EXACT.contains(&command)
+            || Self::is_read_exception(module, controller, command)
             || READ_PATHS.contains(&(module, controller, command))
             || READ_PREFIXES.iter().any(|p| command.starts_with(p));
         if !read_like {

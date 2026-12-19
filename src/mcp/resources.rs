@@ -69,6 +69,9 @@ pub fn kind_view(k: KindId) -> Value {
         if let Some(t) = s.crud.as_ref().and_then(|c| c.toggle.as_ref()) {
             o.insert("toggle".into(), json!(t.mode));
         }
+        if s.singleton {
+            o.insert("singleton".into(), json!("réglages globaux : get et update sans uuid (champs pointés)"));
+        }
         if s.system_rows {
             o.insert("system_rows".into(), json!("lignes générées par OPNsense en lecture seule (paramètre scope)"));
         }

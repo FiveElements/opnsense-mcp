@@ -3,7 +3,8 @@
 //! Ordre de décision de [`classify`] :
 //! 1. lecteur de journaux `diagnostics/log` (effacement interdit, lecture par `api_search`) et flux `stream*` (interdits) ;
 //! 2. endpoint absent du catalogue : refusé ;
-//! 3. première règle de [`RULES`] qui correspond (`*` = n'importe quel segment) ;
+//! 3. première règle des domaines (`overrides::domain_rules`) puis de [`RULES`] qui correspond (`*` = n'importe quel
+//!    segment) ; les lectures autorisées d'un contrôleur exclu (liste des sauvegardes) sont renvoyées vers `api_get` ;
 //! 4. module ou chemin exclus des lectures (auth, sauvegardes, générateurs de clés…) : interdit ;
 //! 5. endpoint CRUD ou d'application d'un kind du registre : renvoi vers search/get/create/update/delete/toggle/apply ;
 //! 6. lecture reconnue : renvoi vers `api_get`/`api_search` ;
@@ -16,6 +17,7 @@ use serde::Serialize;
 use super::{
     catalog::Catalog,
     kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, KindId},
+    overrides,
 };
 use crate::opnsense::ApiPath;
 
@@ -169,7 +171,10 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
-    if let Some(r) = RULES.iter().find(|r| matches(r.pattern, path)) {
+    if Catalog::is_read_exception(path.module(), path.controller(), path.command()) {
+        return Err(format!("{path} est une lecture : utiliser api_get"));
+    }
+    if let Some(r) = overrides::domain_rules().chain(RULES).find(|r| matches(r.pattern, path)) {
         return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method });
     }
     if Catalog::is_denied(path.module(), path.controller(), path.command()) {

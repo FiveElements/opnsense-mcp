@@ -13,7 +13,7 @@ use std::{borrow::Cow, collections::BTreeMap, collections::HashMap, fmt, sync::O
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::overrides::{self, ManualKind, Override};
+use super::overrides::{self, ManualKind, Override, SettingsKind};
 use crate::opnsense::ApiPath;
 
 static MODELS: &str = include_str!("../../data/opnsense_models.json");
@@ -206,6 +206,8 @@ pub struct KindSpec {
     pub preserve_fields: Vec<String>,
     /// Remarques montrées à l'agent (SafeDelete, sémantique particulière…).
     pub notes: Vec<String>,
+    /// Kind « settings » : modèle unique du contrôleur (`get`/`set` sans uuid, set partiel par champs pointés).
+    pub singleton: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,6 +315,7 @@ impl KindSpec {
             cascade: None,
             preserve_fields: vec![],
             notes: vec![],
+            singleton: false,
         };
         spec.derive_risk();
         spec
@@ -352,8 +355,49 @@ impl KindSpec {
             cascade: None,
             preserve_fields: vec![],
             notes: vec![],
+            singleton: false,
         };
         spec.derive_risk();
+        spec
+    }
+
+    /// Kind « settings » (modèle unique) : get/set sans uuid ; chaque set est confirmé par l'humain.
+    fn from_settings(s: &SettingsKind) -> Self {
+        let apply = Endpoint3::parse(s.apply).map_or(Apply::None, Apply::Reconfigure);
+        let mut spec = Self {
+            id: s.id.into(),
+            aliases: s.aliases.iter().map(|a| (*a).to_owned()).collect(),
+            description: s.description.into(),
+            group: "settings".into(),
+            module: s.module.into(),
+            controller: s.controller.into(),
+            search_command: None,
+            crud: Some(Crud {
+                body_key: s.body_key.into(),
+                get: "get".into(),
+                add: None,
+                set: Some("set".into()),
+                del: None,
+                toggle: None,
+            }),
+            apply,
+            apply_risk: Risk::Low,
+            apply_needs_confirmation: false,
+            critical_writes: false,
+            list_separators: vec![],
+            secret_fields: s.secret_fields.iter().map(|f| (*f).to_owned()).collect(),
+            system_rows: false,
+            cascade: None,
+            preserve_fields: vec![],
+            notes: s.notes.iter().map(|n| (*n).to_owned()).collect(),
+            singleton: true,
+        };
+        spec.derive_risk();
+        // Réglages globaux : tout le module en dépend, chaque modification est confirmée.
+        spec.critical_writes = true;
+        if let Some(r) = s.apply_risk {
+            spec.apply_risk = r;
+        }
         spec
     }
 
@@ -438,8 +482,9 @@ impl Registry {
             .filter(|g| !overrides::DENIED_KINDS.contains(&g.id.as_str()))
             .map(KindSpec::from_generated)
             .collect();
-        kinds.extend(overrides::MANUAL.iter().map(KindSpec::from_manual));
-        for o in overrides::OVERRIDES {
+        kinds.extend(overrides::all_manual().map(KindSpec::from_manual));
+        kinds.extend(overrides::all_settings().map(KindSpec::from_settings));
+        for o in overrides::all_overrides() {
             let spec = kinds
                 .iter_mut()
                 .find(|k| k.id == o.id)

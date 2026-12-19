@@ -140,6 +140,88 @@ impl Redactor {
         redact_base64_tokens(&redact_pem_blocks(text))
     }
 
+    /// Réponse d'un diff de config.xml (`core/backup/diff` : `{"items": [lignes]}`, échappées en HTML) : chaque ligne
+    /// est décodée puis masquée par nom d'élément XML (`<password>…</password>` → `<password><set></password>`,
+    /// y compris sur plusieurs lignes), puis par forme (PEM, clés base64). Le reste de la réponse est masqué normalement.
+    pub fn redact_config_diff(&self, value: &Value) -> Value {
+        let mut out = self.redact(value);
+        if let Some(items) = value.get("items").and_then(Value::as_array)
+            && let Some(o) = out.as_object_mut()
+        {
+            let mut open: Option<String> = None;
+            let lines = items
+                .iter()
+                .map(|l| {
+                    Value::String(self.redact_config_line(&unescape_html(l.as_str().unwrap_or_default()), &mut open))
+                })
+                .collect();
+            o.insert("items".into(), Value::Array(lines));
+        }
+        out
+    }
+
+    /// Masque une ligne de diff de config.xml ; `open` = élément secret ouvert sur une ligne précédente.
+    fn redact_config_line(&self, line: &str, open: &mut Option<String>) -> String {
+        let header = line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@");
+        let (prefix, body) = match line.chars().next() {
+            Some(c @ ('+' | '-' | ' ')) if !header => line.split_at(c.len_utf8()),
+            _ => ("", line),
+        };
+        if header {
+            return self.redact_text(line);
+        }
+        if let Some(tag) = open.clone() {
+            let close = format!("</{tag}>");
+            return match body.find(&close) {
+                Some(i) => {
+                    *open = None;
+                    format!("{prefix}{SET}{}", self.redact_xml_body(&body[i..], open))
+                }
+                None => format!("{prefix}{SET}"),
+            };
+        }
+        format!("{prefix}{}", self.redact_xml_body(body, open))
+    }
+
+    /// Remplace le contenu des éléments secrets d'un fragment XML ; un élément secret non fermé ouvre `open`.
+    fn redact_xml_body(&self, body: &str, open: &mut Option<String>) -> String {
+        let mut out = String::with_capacity(body.len());
+        let mut rest = body;
+        while let Some(lt) = rest.find('<') {
+            out.push_str(&rest[..lt]);
+            let after = &rest[lt + 1..];
+            let Some(gt) = after.find('>') else {
+                out.push_str(&rest[lt..]);
+                rest = "";
+                break;
+            };
+            let tag = &after[..gt];
+            out.push('<');
+            out.push_str(tag);
+            out.push('>');
+            rest = &after[gt + 1..];
+            let name = tag.split_whitespace().next().unwrap_or_default();
+            let opening =
+                !tag.starts_with('/') && !tag.starts_with('!') && !tag.starts_with('?') && !tag.ends_with('/');
+            if opening && self.is_secret_field(name) {
+                let close = format!("</{name}>");
+                match rest.find(&close) {
+                    Some(i) => {
+                        out.push_str(if rest[..i].is_empty() { EMPTY } else { SET });
+                        rest = &rest[i..];
+                    }
+                    None => {
+                        out.push_str(SET);
+                        *open = Some(name.to_owned());
+                        rest = "";
+                    }
+                }
+            }
+        }
+        out.push_str(rest);
+        self.redact_text(&out)
+    }
+
     /// Erreur OPNsense dont les messages et validations ont été masqués.
     pub fn redact_error(&self, err: ApiError) -> ApiError {
         err.map_text(|s| self.redact_text(s))
@@ -163,6 +245,16 @@ fn mask_named(value: &Value, extra: &[String]) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(|v| mask_named(v, extra)).collect()),
         other => other.clone(),
     }
+}
+
+/// Décode l'échappement HTML appliqué par OPNsense aux lignes de diff (`htmlspecialchars`).
+fn unescape_html(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 /// `<set>` / `<empty>` selon que le secret est renseigné.
@@ -439,5 +531,37 @@ mod tests {
     fn select_options_are_set_or_empty() {
         assert_eq!(mask(&json!({"a": {"value": "A", "selected": 0}})), EMPTY);
         assert_eq!(mask(&json!({"a": {"value": "A", "selected": 1}})), SET);
+    }
+
+    #[test]
+    fn config_diff_masks_secret_elements_line_by_line() {
+        let r = Redactor::default();
+        let resp = json!({"items": [
+            "--- /conf/backup/config-2.xml",
+            "+++ /conf/backup/config-1.xml",
+            "@@ -1,4 +1,4 @@",
+            "-      &lt;password&gt;hunter2&lt;/password&gt;",
+            "+      &lt;password&gt;s3cret&lt;/password&gt;",
+            " &lt;descr&gt;LAN &amp;amp; IoT&lt;/descr&gt;",
+            "+&lt;prv&gt;LS0tLS1CRUdJTiBQUklWQVRF",
+            "+QUJD",
+            "+&lt;/prv&gt;&lt;descr&gt;cle&lt;/descr&gt;",
+            "-&lt;psk&gt;&lt;/psk&gt;",
+            "+&lt;authorizedkeys&gt;c3NoLXJzYSBBQUFB&lt;/authorizedkeys&gt;",
+        ]});
+        let out = r.redact_config_diff(&resp);
+        let lines: Vec<&str> = out["items"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(lines[3], "-      <password><set></password>");
+        assert_eq!(lines[4], "+      <password><set></password>");
+        assert_eq!(lines[5], " <descr>LAN &amp; IoT</descr>");
+        assert_eq!(lines[6], "+<prv><set>");
+        assert_eq!(lines[7], "+<set>");
+        assert_eq!(lines[8], "+<set></prv><descr>cle</descr>");
+        assert_eq!(lines[9], "-<psk><empty></psk>");
+        assert_eq!(lines[10], "+<authorizedkeys><set></authorizedkeys>");
+        let all = out.to_string();
+        for s in ["hunter2", "s3cret", "LS0tLS1CRUdJTi", "QUJD", "c3NoLXJzYSBBQUFB"] {
+            assert!(!all.contains(s), "{s}");
+        }
     }
 }

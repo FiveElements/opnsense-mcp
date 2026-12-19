@@ -55,7 +55,10 @@
   générées en lecture seule, paramètre `scope`), `cascade` (compte des objets supprimés avec l'objet, cité dans la confirmation),
   `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide), `secret_fields` (masqués en plus des noms
   reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted`.
-- **Surcharger un kind** (`domain/overrides.rs`, pour les agents de domaine) : ajouter
+- **Domaines** : chaque domaine a son fichier `domain/overrides/<domaine>.rs` qui expose un `Domain` (surcharges, kinds
+  manuels, kinds « settings », règles d'action), enregistré par une ligne dans `overrides::DOMAINS`. Le registre
+  enchaîne la table centrale puis les domaines ; les règles d'action des domaines passent **avant** `actions::RULES`.
+- **Surcharger un kind** (`domain/overrides.rs` ou le fichier du domaine) : ajouter
   `Override { champ: valeur, ..Override::new("module.controller.noun") }` à `OVERRIDES`. Champs : `aliases`, `description`,
   `apply_risk`, `critical_writes`, `separators`, `secret_fields`, `system_rows`, `toggle_mode`, `cascade`, `preserve_fields`,
   `read_only`, `apply_none`, `notes` (montrées dans `list_kinds`). Un type sans contrôleur CRUD détectable s'ajoute dans
@@ -64,11 +67,31 @@
 - **Découverte** : `list_kinds` sans argument renvoie les modules (nombre de types) et les alias ; avec `module` et/ou `query`
   (tous les mots dans l'id, les alias ou la description), des fiches limitées à `limit` (50 par défaut, 200 au plus).
 
+## Kinds « settings » (modèle unique)
+- Contrôleurs dont `get`/`set` (hérités d'`ApiMutableModelControllerBase`) lisent et écrivent tout le modèle, enveloppé
+  dans `internalModelName` (`syslog`, `monit`, `settings`, `trust`, `ids`, `hasync`, `hostdiscovery`, `ddclient`).
+  Déclarés par `SettingsKind` (`KindSpec::singleton`), sans search/add/del/toggle ; `critical_writes` toujours vrai.
+- **Lecture** (`get` sans uuid) : selects aplatis, feuilles en champs pointés (`general.enabled`), secrets masqués ;
+  les collections (objets dont toutes les clés sont des uuid, ou listes) sont retirées et comptées (`collections`) :
+  elles ont leur propre kind. `raw` = forme OPNsense sans les collections.
+- **Écriture** (`update` sans uuid) : patch pointé normalisé comme un patch d'objet ; **toute clé absente des champs lus
+  est refusée** (`BaseField::setNodes` d'OPNsense ignore une clé inconnue mais **crée un élément** pour une clé inconnue
+  d'une collection) ; diff (secrets toujours « modifiés ») ; confirmation de l'humain avec le diff (élicitation ou MRTR,
+  message déterministe) ; sauvegarde ; `set` avec le corps imbriqué (`{"syslog": {"general": {"enabled": "0"}}}`),
+  que `setNodes` applique partiellement. Puis `apply` du module, confirmé comme les autres.
+- Outils MCP : `uuid` devient optionnel dans `get` et `update` ; obligatoire (et validé) pour les autres kinds,
+  refusé pour un kind settings.
+
 ## Lectures et actions génériques
 - **Catalogue** (`data/opnsense_endpoints.json`) : régénéré au tag 26.7.11 en lançant le collecteur de opnsense/docs sur les sources
   du tag (la documentation publiée suit la branche de développement), plus les `__call` connus (`SUPPLEMENT` de
   `gen_catalog.rs`) ; le `_` initial que le collecteur ajoute aux méthodes en majuscule (`_rolling`) est retiré. Les contrôleurs
   NAT héritent des endpoints abstraits de `filter_base` (`INHERITED`).
+- **Sauvegardes** : le contrôleur `core/backup` reste exclu, sauf `READ_EXCEPTIONS` : `backups` (liste),
+  `providers` et `diff`. Le diff (`{"items": [lignes]}`, échappées en HTML, config.xml brut) passe par
+  `Redactor::redact_config_diff` : décodage, contenu des éléments XML dont le nom est secret remplacé par `<set>`/`<empty>`
+  (y compris sur plusieurs lignes), puis masquage des PEM et clés base64. `download` et `delete_backup` restent refusés ;
+  `revert_backup` est une action critique. Limite : un diff de plus de ~64 Ko est servi corrompu par OPNsense (non paginable).
 - **`api_get`** : préfixes de lecture, plus `READ_PATHS` (journal, états et statistiques pf, ressources système, statistiques Unbound,
   diagnostics FRR, état des interfaces…). Restent refusés : flux SSE, exports CSV ou porteurs de secrets, contenu de trafic, cache DNS.
 - **`api_search`** : POST sur `search*`/`query*` acceptant POST, et `diagnostics/log/<module>/<scope>` (un seul argument : ni
@@ -138,8 +161,8 @@
 - `firewall_explain` : résoudre une ligne du journal (rid/label) vers sa règle, automatique comprise.
 - Abonnements : passerelles/failover (`routes/gateway/status`) ; progression de create/update/toggle et de `service_control`.
 - Audit des dernières modifications via `core/backup/backups/this`.
-- Réglages généraux (`module/controller/get` et `set` d'un modèle entier) en kinds « singleton » avec diff ; aujourd'hui lisibles
-  par `api_get` et modifiables par `action` (confirmée, sans diff).
+- Réglages généraux des autres domaines en kinds « settings » (mécanisme générique en place, déclarés par domaine ;
+  à terme, détection par le générateur des `get`/`set` hérités).
 - Surcharges fines par domaine (pare-feu/NAT, DNS/DHCP, système, VPN) : contrôles métier (port de la WebGUI sur le WAN,
   mode du NAT sortant, plages DHCP hors pool…), `MANUAL` pour les quelques contrôleurs à forme atypique (`bind/domain` à trois `add`,
   `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`, `firewall/alias_util`).
