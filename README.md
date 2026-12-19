@@ -38,7 +38,28 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
-**Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
+**Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`, `reserve-ip`, `dns-override`, `block-domain`.
+
+### DNS et DHCP
+
+Unbound, dnsmasq et Kea (v4 et v6), vérifiés contre le source 26.7.11 (`src/domain/overrides/dns_dhcp.rs`). Les écritures ne prennent effet qu'après `apply`, toujours confirmé par l'utilisateur.
+
+| Kind (alias) | Enveloppe | Toggle | Apply | Confirmation des écritures | Pièges |
+|---|---|---|---|---|---|
+| `unbound.settings.host_override` (`unbound.host_override`) | `host` | oui | `unbound/service/reconfigure` | delete | A/AAAA : `server` ; MX : `mx`+`mxprio` ; la suppression emporte les alias (nombre cité dans la confirmation) |
+| `unbound.settings.host_alias` | `alias` | oui | idem | delete | `host` = uuid de l'override |
+| `unbound.settings.forward`, `unbound.settings.dot` (DoT) | `dot` | oui | idem | **create/update/toggle** | `domain` vide = toute la résolution ; DoT : `verify` = nom du certificat |
+| `unbound.settings.acl` | `acl` | oui | idem | **create/update/toggle** | `networks` à virgules ; `deny`/`refuse` sur le LAN coupe le DNS |
+| `unbound.settings.dnsbl` | `blocklist` | oui | **`unbound/service/dnsbl`** (retéléchargement des listes) | delete | `blocklists`/`allowlists`/`wildcards`/`source_nets` à virgules ; `description` obligatoire |
+| `dnsmasq.settings.host`, `domain`, `option`, `tag`, `boot` | `host`, `domainoverride`, `option`, `tag`, `boot` | non | `dnsmasq/service/reconfigure` | delete | SafeDelete (refus si référencé) ; `option` : le `type` est toujours renvoyé (le contrôleur vide `set_tag` ou `tag` selon lui) |
+| `dnsmasq.settings.range` | `range` | non | idem | **create/update** | plage sur la bonne interface |
+| `kea.dhcpv4.subnet` (`kea.subnet`), `kea.dhcpv6.subnet` (`kea.subnet6`) | `subnet4`, `subnet6` | non | `kea/service/reconfigure` (arrêt/redémarrage) | **create/update** | `pools` : **une plage par ligne** (liste JSON jointe par `\n`) ; `option_data.routers`, `option_data.domain_name_servers`… en nom pointé ; `ddns_domain_key_secret` masqué |
+| `kea.dhcpv4.reservation` (`kea.reservation`), `kea.dhcpv6.reservation` (`kea.reservation6`) | `reservation` | non | idem | delete | `subnet` = uuid ; `hw_address` **ou** `client_id`/`duid` |
+| `kea.dhcpv4.option`, `kea.dhcpv6.option` (`kea.option6`) | `option` | non | idem | delete | `code`, `encoding`, `data`, `description` obligatoires |
+| `kea.dhcpv4.peer` (`kea.peer`), `kea.dhcpv6.peer` (`kea.peer6`), `kea.dhcpv6.pd_pool` (`kea.pd_pool`) | `peer`, `pd_pool` | non | idem | **create/update** | HA : nom local = `this_server_name` ; `delegated_len` ≥ `prefix_len` |
+| `kea.leases4.lease` (`kea.lease`), `kea.leases6.lease` (`kea.lease6`), `dnsmasq.leases.lease` (`dnsmasq.lease`) | — | — | — | lecture seule | pages de 50 |
+
+Actions (outil `action`) : `unbound/settings/update_blocklist` (ajout immédiat d'un domaine à une politique DNSBL) et `unbound/service/dnsbl` : **confirm** ; `unbound/diagnostics/test_blocklist` : sans confirmation ; `kea/leases{4,6}/del_lease`, imports CSV (`upload_*`), réglages généraux `kea/dhcpv{4,6}/set`, `kea/ddns/set`, `dnsmasq/settings/set`, `unbound/settings/set` : **confirm** ; `kea/ctrl_agent/set` (API Kea sans authentification) et `unbound/service/reconfigure_general` : **critical** ; exports CSV (`download_*`) et vidage du cache (`dumpcache`, `dumpinfra` : historique de résolution de tous les clients, réponse non paginée au-delà de 64 Ko) : **forbidden**. Lectures (`api_get`) : `unbound/diagnostics/stats`, `listlocaldata`, `listlocalzones`, `unbound/overview/totals/<n>`, `rolling`, réglages `kea/dhcpv4/get`, `kea/ctrl_agent/get`, `dnsmasq/settings/get`.
 
 ## Protocole MCP
 

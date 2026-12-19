@@ -86,44 +86,137 @@ pub fn as_text_sep(v: &Value, sep: &str) -> String {
 /// Normalise un patch avant `add_*`/`set_*` : OPNsense n'accepte que des chaînes
 /// (`(string)false` donne "" et un tableau fait échouer `BaseField::setNodes` en HTTP 500).
 /// bool → "1"/"0", nombre → chaîne, null → "", tableau → chaîne jointe par le séparateur du champ,
-/// select brut (`{opt: {selected}}`) → clés sélectionnées. Tout autre objet est refusé.
+/// select brut (`{opt: {selected}}`) → clés sélectionnées.
+///
+/// Conteneurs du modèle (`option_data` d'un sous-réseau Kea…) : un objet ordinaire ou un nom pointé
+/// (`"option_data.routers"`) donnent un objet imbriqué, comme l'attend `setNodes` ; le séparateur d'une feuille est
+/// cherché sous son nom pointé complet. Profondeur limitée à [`MAX_DEPTH`].
 pub fn normalize_patch(patch: &Map<String, Value>, seps: Separators<'_>) -> Result<Map<String, Value>, String> {
-    patch
-        .iter()
-        .map(|(field, v)| {
-            let sep = seps(field);
-            let text = match v {
-                Value::Array(items) => {
-                    if items.iter().any(|i| i.is_array() || i.is_object()) {
-                        return Err(format!(
-                            "champ '{field}' : liste imbriquée non supportée, envoyer des valeurs simples"
-                        ));
-                    }
-                    as_text_sep(v, sep)
+    let mut out = Map::new();
+    normalize_into(&mut out, patch, "", 0, seps)?;
+    Ok(out)
+}
+
+/// Profondeur maximale des conteneurs d'un patch (`option_data.routers` = 2).
+pub const MAX_DEPTH: usize = 4;
+
+fn normalize_into(
+    out: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+    prefix: &str,
+    depth: usize,
+    seps: Separators<'_>,
+) -> Result<(), String> {
+    for (key, v) in patch {
+        let full = format!("{prefix}{key}");
+        let segments: Vec<&str> = key.split('.').collect();
+        if segments.iter().any(|s| s.is_empty()) {
+            return Err(format!("champ '{full}' : nom de champ invalide"));
+        }
+        if depth + segments.len() > MAX_DEPTH {
+            return Err(format!("champ '{full}' : conteneurs trop imbriqués (au plus {MAX_DEPTH} niveaux)"));
+        }
+        let Some((last, parents)) = segments.split_last() else { continue };
+        let mut target = &mut *out;
+        for p in parents {
+            target = target
+                .entry((*p).to_owned())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| format!("champ '{full}' : '{p}' est déjà une valeur simple"))?;
+        }
+        match v {
+            Value::Object(map) if !is_select(map) => {
+                let child = target
+                    .entry((*last).to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .ok_or_else(|| format!("champ '{full}' : donné deux fois"))?;
+                normalize_into(child, map, &format!("{full}."), depth + segments.len(), seps)?;
+            }
+            leaf => {
+                let text = leaf_text(&full, leaf, seps(&full))?;
+                if target.insert((*last).to_owned(), Value::String(text)).is_some() {
+                    return Err(format!("champ '{full}' : donné deux fois"));
                 }
-                Value::Object(map) if is_select(map) => selected_keys(map).join(sep),
-                Value::Object(_) => {
-                    return Err(format!("champ '{field}' : objet non supporté, envoyer une chaîne"));
-                }
-                scalar => as_text_sep(scalar, sep),
-            };
-            Ok((field.clone(), Value::String(text)))
-        })
-        .collect()
+            }
+        }
+    }
+    Ok(())
+}
+
+fn leaf_text(field: &str, v: &Value, sep: &str) -> Result<String, String> {
+    Ok(match v {
+        Value::Array(items) => {
+            if items.iter().any(|i| i.is_array() || i.is_object()) {
+                return Err(format!("champ '{field}' : liste imbriquée non supportée, envoyer des valeurs simples"));
+            }
+            as_text_sep(v, sep)
+        }
+        Value::Object(map) => selected_keys(map).join(sep),
+        scalar => as_text_sep(scalar, sep),
+    })
 }
 
 /// Retire du patch les valeurs « <set> » / « <empty> » recopiées d'une lecture masquée : les renvoyer
-/// écraserait le vrai secret par ce texte. Renvoie les champs ignorés.
+/// écraserait le vrai secret par ce texte. Renvoie les champs ignorés (noms pointés dans les conteneurs).
 pub fn strip_masked(patch: &mut Map<String, Value>) -> Vec<String> {
-    let masked: Vec<String> = patch
-        .iter()
-        .filter(|(_, v)| v.as_str().is_some_and(|s| s == SET || s == EMPTY))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in &masked {
-        patch.remove(k);
+    let mut dropped = Vec::new();
+    strip_masked_in(patch, "", &mut dropped);
+    dropped
+}
+
+fn strip_masked_in(map: &mut Map<String, Value>, prefix: &str, dropped: &mut Vec<String>) {
+    map.retain(|k, v| {
+        let full = format!("{prefix}{k}");
+        if let Value::Object(child) = v {
+            strip_masked_in(child, &format!("{full}."), dropped);
+            return true;
+        }
+        let masked = v.as_str().is_some_and(|s| s == SET || s == EMPTY);
+        if masked {
+            dropped.push(full);
+        }
+        !masked
+    });
+}
+
+/// Un objet d'un patch normalisé doit désigner un conteneur de l'objet courant (`get_*` brut) : sinon
+/// `setNodes` d'OPNsense lève une exception (HTTP 500) au lieu d'une validation.
+pub fn check_containers(current: &Value, patch: &Map<String, Value>) -> Result<(), String> {
+    check_containers_in(current, patch, "")
+}
+
+fn check_containers_in(current: &Value, patch: &Map<String, Value>, prefix: &str) -> Result<(), String> {
+    for (k, v) in patch {
+        let Value::Object(child) = v else { continue };
+        let full = format!("{prefix}{k}");
+        match current.get(k) {
+            Some(c @ Value::Object(m)) if !is_select(m) => check_containers_in(c, child, &format!("{full}."))?,
+            _ => {
+                return Err(format!(
+                    "champ '{full}' : ce n'est pas un conteneur de ce type, envoyer une valeur simple"
+                ));
+            }
+        }
     }
-    masked
+    Ok(())
+}
+
+/// Feuilles d'un patch (noms pointés dans les conteneurs ; un select brut est une feuille).
+fn leaves<'a>(map: &'a Map<String, Value>, prefix: &str, out: &mut Vec<(String, &'a Value)>) {
+    for (k, v) in map {
+        let full = format!("{prefix}{k}");
+        match v {
+            Value::Object(m) if !is_select(m) => leaves(m, &format!("{full}."), out),
+            _ => out.push((full, v)),
+        }
+    }
+}
+
+/// Valeur d'un champ désigné par son nom pointé.
+fn lookup<'a>(v: &'a Value, dotted: &str) -> Option<&'a Value> {
+    v.get(dotted).or_else(|| dotted.split('.').try_fold(v, |v, k| v.get(k)))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,21 +255,24 @@ pub fn diff_with_secrets(
     let flat = flatten_with(current, seps);
     let shown = redactor.redact_fields(&flat, secret_fields);
     let mut changes = Vec::new();
-    for (field, new_value) in patch {
-        let sep = seps(field);
-        let secret = redactor.is_secret_field_in(field, secret_fields);
-        if !secret
-            && flat.get(field).map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str())
-        {
+    let mut fields = Vec::new();
+    leaves(patch, "", &mut fields);
+    for (field, new_value) in fields {
+        let sep = seps(&field);
+        let leaf = field.rsplit('.').next().unwrap_or(&field);
+        let secret =
+            redactor.is_secret_field_in(&field, secret_fields) || redactor.is_secret_field_in(leaf, secret_fields);
+        let old = lookup(&flat, &field);
+        if !secret && old.map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str()) {
             continue;
         }
         let (before, after) = if secret {
-            (flat.get(field).map(|v| mask(v).to_owned()), format!("{} (modifié)", mask(new_value)))
+            (old.map(|v| mask(v).to_owned()), format!("{} (modifié)", mask(new_value)))
         } else {
             // Affichage : valeurs passées par le masquage (secrets imbriqués, PEM sous un nom anodin).
-            (shown.get(field).map(|v| as_text_sep(v, sep)), as_text_sep(&redactor.redact(new_value), sep))
+            (lookup(&shown, &field).map(|v| as_text_sep(v, sep)), as_text_sep(&redactor.redact(new_value), sep))
         };
-        changes.push(FieldChange { field: field.clone(), before, after });
+        changes.push(FieldChange { field, before, after });
     }
     changes
 }
@@ -292,9 +388,21 @@ mod tests {
     }
 
     #[test]
-    fn normalize_patch_rejects_objects_and_nested_lists() {
-        assert!(normalize_patch(json!({"a": {"b": 1}}).as_object().unwrap(), &comma).is_err());
+    fn normalize_patch_nests_containers_and_rejects_nested_lists() {
+        // conteneur du modèle (option_data d'un sous-réseau Kea) : objet ou nom pointé, même résultat
+        let seps = |f: &str| if f == "c.pools" { "\n" } else { "," };
+        let n = normalize_patch(
+            json!({"c": {"routers": ["10.0.0.1", "10.0.0.2"], "on": true}, "c.pools": ["a", "b"]}).as_object().unwrap(),
+            &seps,
+        )
+        .unwrap();
+        assert_eq!(Value::Object(n), json!({"c": {"routers": "10.0.0.1,10.0.0.2", "on": "1", "pools": "a\nb"}}));
+        assert!(normalize_patch(json!({"a.b": 1, "a": {"b": 2}}).as_object().unwrap(), &comma).is_err(), "doublon");
+        assert!(normalize_patch(json!({"a": 1, "a.b": 2}).as_object().unwrap(), &comma).is_err(), "a est une feuille");
+        assert!(normalize_patch(json!({"a..b": 1}).as_object().unwrap(), &comma).is_err());
+        assert!(normalize_patch(json!({"a.b.c.d.e": 1}).as_object().unwrap(), &comma).is_err(), "profondeur");
         assert!(normalize_patch(json!({"a": [[1]]}).as_object().unwrap(), &comma).is_err());
+        assert!(normalize_patch(json!({"a": {"b": [{"x": 1}]}}).as_object().unwrap(), &comma).is_err());
     }
 
     #[test]
@@ -312,5 +420,47 @@ mod tests {
         let changes = diff(&current(), patch.as_object().unwrap(), &Redactor::default());
         assert_eq!(changes.len(), 1, "même valeur : toujours « modifié »");
         assert_eq!(changes[0].before.as_deref(), Some("<set>"));
+    }
+
+    #[test]
+    fn containers_must_exist_in_the_current_object() {
+        let current = json!({"name": "x", "sel": {"a": {"value": "A", "selected": 1}}, "c": {"routers": ""}});
+        let ok = normalize_patch(json!({"c.routers": "1.2.3.4"}).as_object().unwrap(), &comma).unwrap();
+        assert!(check_containers(&current, &ok).is_ok());
+        for bad in [json!({"name": {"x": 1}}), json!({"sel": {"x": 1}}), json!({"missing.x": 1})] {
+            let p = normalize_patch(bad.as_object().unwrap(), &comma).unwrap();
+            assert!(check_containers(&current, &p).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nested_containers_diff_and_strip() {
+        let current = json!({"subnet": "10.0.0.0/24", "option_data": {"routers": "10.0.0.1", "domain_name": "lan"}});
+        let patch = normalize_patch(
+            json!({"option_data.routers": "10.0.0.254", "option_data": {"domain_name": "lan"}}).as_object().unwrap(),
+            &comma,
+        )
+        .unwrap();
+        let changes = diff(&current, &patch, &Redactor::default());
+        assert_eq!(
+            changes,
+            vec![FieldChange {
+                field: "option_data.routers".into(),
+                before: Some("10.0.0.1".into()),
+                after: "10.0.0.254".into()
+            }]
+        );
+        let mut p = json!({"c": {"password": "<set>", "x": "1"}}).as_object().unwrap().clone();
+        assert_eq!(strip_masked(&mut p), vec!["c.password".to_string()]);
+        assert_eq!(Value::Object(p), json!({"c": {"x": "1"}}));
+        // secret dans un conteneur : masqué et toujours signalé
+        let secret = diff(
+            &json!({"c": {"password": "s"}}),
+            json!({"c": {"password": "s"}}).as_object().unwrap(),
+            &Redactor::default(),
+        );
+        assert_eq!(secret.len(), 1);
+        assert_eq!(secret[0].before.as_deref(), Some("<set>"));
+        assert!(secret[0].after.ends_with("(modifié)"));
     }
 }

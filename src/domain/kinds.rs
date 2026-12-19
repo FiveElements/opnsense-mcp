@@ -398,6 +398,11 @@ impl KindSpec {
         {
             t.mode = mode;
         }
+        if let Some(e) = o.apply.and_then(Endpoint3::parse) {
+            self.apply = Apply::Reconfigure(e);
+            self.apply_needs_confirmation = true;
+            self.apply_risk = self.apply_risk.max(Risk::Normal);
+        }
         if o.read_only {
             self.crud = None;
             self.apply = Apply::None;
@@ -438,8 +443,8 @@ impl Registry {
             .filter(|g| !overrides::DENIED_KINDS.contains(&g.id.as_str()))
             .map(KindSpec::from_generated)
             .collect();
-        kinds.extend(overrides::MANUAL.iter().map(KindSpec::from_manual));
-        for o in overrides::OVERRIDES {
+        kinds.extend(overrides::all_manual().map(KindSpec::from_manual));
+        for o in overrides::all_overrides() {
             let spec = kinds
                 .iter_mut()
                 .find(|k| k.id == o.id)

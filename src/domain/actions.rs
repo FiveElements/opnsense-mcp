@@ -16,6 +16,7 @@ use serde::Serialize;
 use super::{
     catalog::Catalog,
     kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, KindId},
+    overrides::DOMAINS,
 };
 use crate::opnsense::ApiPath;
 
@@ -107,6 +108,11 @@ pub const RULES: &[Rule] = &[
     rule("unbound/service/reconfigure_general", Critical, "recharge le DNS et redémarre le DHCP"),
 ];
 
+/// Règles du fichier central puis celles des domaines (`overrides::DOMAINS`).
+pub fn all_rules() -> impl Iterator<Item = &'static Rule> {
+    RULES.iter().chain(DOMAINS.iter().flat_map(|d| d.rules))
+}
+
 /// Décision pour un chemin d'action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActionPolicy {
@@ -169,7 +175,7 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
-    if let Some(r) = RULES.iter().find(|r| matches(r.pattern, path)) {
+    if let Some(r) = all_rules().find(|r| matches(r.pattern, path)) {
         return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method });
     }
     if Catalog::is_denied(path.module(), path.controller(), path.command()) {
@@ -246,12 +252,12 @@ mod tests {
     #[test]
     fn rules_point_to_catalog_endpoints() {
         let c = Catalog::embedded();
-        for r in RULES {
+        for r in all_rules() {
             let segs: Vec<&str> = r.pattern.split('/').collect();
             assert_eq!(segs.len(), 3, "{}", r.pattern);
             let hit = c.find(None, None, usize::MAX).into_iter().any(|e| {
                 [&e.module, &e.controller, &e.command].iter().zip(&segs).all(|(s, p)| *p == "*" || s.as_str() == *p)
-            });
+            }) || c.lookup(segs[0], segs[1], segs[2]).is_some();
             assert!(hit, "règle sans endpoint : {}", r.pattern);
         }
     }

@@ -2,6 +2,9 @@
 use rmcp::schemars;
 use serde::Deserialize;
 
+mod dns_dhcp;
+pub use dns_dhcp::{BlockDomainArgs, DnsOverrideArgs, ReserveIpArgs, block_domain, dns_override, reserve_ip};
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AddDeviceArgs {
     /// Adresse MAC de l'appareil (ou fragment pour le retrouver dans les baux)

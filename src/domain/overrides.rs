@@ -4,7 +4,39 @@
 //! [`OVERRIDES`]. Seuls les champs donnés changent ; un id inconnu fait échouer la construction du registre
 //! (et donc les tests). Pour un type sans contrôleur CRUD généré, ajouter un [`ManualKind`] dans [`MANUAL`].
 //! Pour retirer un type, l'ajouter à [`DENIED_KINDS`] (ou son module à [`DENIED_MODULES`]).
-use super::kinds::{Cascade, Risk, ToggleMode};
+use super::{
+    actions::Rule,
+    kinds::{Cascade, Risk, ToggleMode},
+};
+
+mod dns_dhcp;
+
+/// Surcharges, kinds manuels et règles d'action d'un domaine, chacun dans son fichier `overrides/<domaine>.rs`.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain {
+    pub name: &'static str,
+    /// Appliquées après [`OVERRIDES`] (plusieurs surcharges d'un même kind se cumulent).
+    pub overrides: &'static [Override],
+    pub manual: &'static [ManualKind],
+    /// Consultées après `actions::RULES` (un refus central l'emporte).
+    pub rules: &'static [Rule],
+}
+
+/// Domaines enregistrés : une ligne par fichier de domaine.
+pub const DOMAINS: &[Domain] = &[
+    // une ligne par domaine (overrides/<domaine>.rs)
+    dns_dhcp::DOMAIN,
+];
+
+/// Toutes les surcharges : fichier central puis domaines.
+pub fn all_overrides() -> impl Iterator<Item = &'static Override> {
+    OVERRIDES.iter().chain(DOMAINS.iter().flat_map(|d| d.overrides))
+}
+
+/// Tous les kinds manuels : fichier central puis domaines.
+pub fn all_manual() -> impl Iterator<Item = &'static ManualKind> {
+    MANUAL.iter().chain(DOMAINS.iter().flat_map(|d| d.manual))
+}
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
 pub const DENIED_MODULES: &[&str] = &["auth"];
@@ -37,6 +69,8 @@ pub struct Override {
     pub read_only: bool,
     /// L'écriture est effective sans apply.
     pub apply_none: bool,
+    /// Endpoint d'application `module/controller/command` à la place de celui détecté (confirmé comme tout apply).
+    pub apply: Option<&'static str>,
     pub notes: &'static [&'static str],
 }
 
@@ -56,6 +90,7 @@ impl Override {
             preserve_fields: &[],
             read_only: false,
             apply_none: false,
+            apply: None,
             notes: &[],
         }
     }

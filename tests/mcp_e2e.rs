@@ -112,7 +112,10 @@ async fn tools_are_few_and_correctly_annotated() {
         }
     }
     let prompts = client.list_all_prompts().await.unwrap();
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 7);
+    for name in ["reserve-ip", "dns-override", "block-domain"] {
+        assert!(prompts.iter().any(|p| p.name == name), "prompt {name}");
+    }
     client.cancel().await.unwrap();
 }
 

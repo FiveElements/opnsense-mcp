@@ -718,6 +718,7 @@ impl OpnsenseService {
         // Verrou avant la lecture : l'état lu (diff, servers réinjectés) est celui qui sera écrit.
         let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
         let current = self.fetch_writable(spec, uuid).await?;
+        item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
         let changes = self.diff(spec, &current, &patch);
         let base = WriteOutcome {
             kind: spec.id.as_str(),
