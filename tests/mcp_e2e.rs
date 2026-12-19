@@ -1,6 +1,12 @@
 //! Bout en bout : client MCP ⇄ serveur (duplex mémoire) ⇄ client HTTP ⇄ faux OPNsense.
 #![allow(clippy::unwrap_used)]
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{body::Body, http::Request};
 use opnsense_mcp::{
@@ -11,8 +17,12 @@ use opnsense_mcp::{
     opnsense::{HttpClient, HttpClientOptions},
 };
 use rmcp::{
-    ServiceExt,
-    model::{CallToolRequestParams, ReadResourceRequestParams},
+    ClientLifecycleMode, ClientServiceExt, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+        ElicitRequestParams, GetTaskParams, InputRequiredResult, InputResponses, ProtocolVersion,
+        ReadResourceRequestParams, TaskPayload, TaskStatus, UpdateTaskParams,
+    },
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -55,6 +65,7 @@ async fn connect(server: OpnsenseMcp) -> rmcp::service::RunningService<rmcp::Rol
 }
 
 const UUID: &str = "3f0c6c1e-8a43-4f6b-9b1e-2d6a7c9e0f11";
+const OTHER: &str = "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d";
 
 fn args(v: Value) -> rmcp::model::JsonObject {
     v.as_object().unwrap().clone()
@@ -456,4 +467,385 @@ async fn http_accepts_configured_origin() {
     assert_eq!(ok.status(), 200);
     let other = app.oneshot(init_request(&token, Some("http://localhost:9999"))).await.unwrap();
     assert_eq!(other.status(), 403);
+}
+
+// ---------- MCP 2026-07-28 : négociation, MRTR, Tasks ----------
+
+/// Client 2026-07-28 qui simule l'humain : élicitation et extension Tasks au choix.
+#[derive(Clone)]
+struct Human2026 {
+    confirm: bool,
+    elicitation: bool,
+    tasks: bool,
+    asked: Arc<AtomicUsize>,
+    task_notifications: Arc<AtomicUsize>,
+}
+
+impl Human2026 {
+    fn new(confirm: bool) -> Self {
+        Self { confirm, elicitation: true, tasks: false, asked: Arc::default(), task_notifications: Arc::default() }
+    }
+}
+
+impl rmcp::ClientHandler for Human2026 {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        let mut caps = ClientCapabilities::default();
+        if self.elicitation {
+            caps.elicitation = Some(Default::default());
+        }
+        if self.tasks {
+            caps.extensions = ClientCapabilities::builder().enable_tasks().build().extensions;
+        }
+        rmcp::model::ClientConfig::new(caps, rmcp::model::Implementation::new("humain", "1"))
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _ctx: rmcp::service::RequestContext<rmcp::RoleClient>,
+    ) -> Result<rmcp::model::ElicitResult, rmcp::ErrorData> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let ElicitRequestParams::FormElicitationParams { message, .. } = request else { panic!("formulaire attendu") };
+        assert!(message.contains("Supprimer kea.reservation"), "{message}");
+        Ok(rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
+            .with_content(json!({"confirm": self.confirm})))
+    }
+
+    async fn on_task_status(
+        &self,
+        _params: rmcp::model::TaskStatusNotificationParams,
+        _ctx: rmcp::service::NotificationContext<rmcp::RoleClient>,
+    ) {
+        self.task_notifications.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn discover() -> ClientLifecycleMode {
+    ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] }
+}
+
+async fn connect_2026(
+    server: OpnsenseMcp,
+    human: Human2026,
+) -> rmcp::service::RunningService<rmcp::RoleClient, Human2026> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve(a).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    human.serve_with_lifecycle(b, discover()).await.unwrap()
+}
+
+#[derive(Clone)]
+struct Legacy(ProtocolVersion);
+
+impl rmcp::ClientHandler for Legacy {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::default().with_protocol_version(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn protocol_versions_from_2025_06_18_to_2026_07_28() {
+    for (requested, expected) in [
+        (ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_06_18),
+        (ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2025_11_25),
+        // initialize n'existe plus en 2026-07-28 : la poignée de main redescend à 2025-11-25.
+        (ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25),
+    ] {
+        let (_opn, server, _dir) = setup(false).await;
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let running = server.serve(a).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = Legacy(requested.clone()).serve(b).await.unwrap();
+        assert_eq!(client.peer_info().unwrap().protocol_version, expected, "{requested}");
+        client.cancel().await.unwrap();
+    }
+    // Sans initialize (server/discover) : 2026-07-28, identité et extensions annoncées.
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect_2026(server, Human2026::new(true)).await;
+    let info = client.peer_info().unwrap();
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+    assert!(info.capabilities.supports_tasks(), "extension Tasks annoncée");
+    let server_info = info.server_info.as_ref().unwrap();
+    assert_eq!(server_info.title.as_deref(), Some("OPNsense"));
+    assert!(server_info.icons.as_ref().is_some_and(|i| i[0].src.starts_with("data:image/svg+xml")));
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(tools.iter().all(|t| t.title.is_some()), "chaque outil a un titre lisible");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn mrtr_delete_proceeds_once_when_human_confirms() {
+    let (opn, server, dir) = setup(true).await;
+    mount_delete_fixture(&opn, 1).await;
+    let human = Human2026::new(true);
+    let asked = human.asked.clone();
+    let client = connect_2026(server, human).await;
+    // call_tool de rmcp pilote les tours MRTR : élicitation chez le client, puis nouvel appel avec la réponse.
+    let res = client.call_tool(delete_call()).await.unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "une seule question à l'humain");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "une sauvegarde prise, après l'accord");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn mrtr_delete_stops_when_human_declines() {
+    let (opn, server, dir) = setup(true).await;
+    mount_delete_fixture(&opn, 0).await;
+    let client = connect_2026(server, Human2026::new(false)).await;
+    let res = client.call_tool(delete_call()).await.unwrap();
+    assert_eq!(res.is_error, Some(true));
+    assert!(res.structured_content.unwrap()["error"].as_str().unwrap().contains("pas confirmé"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "aucune sauvegarde");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn mrtr_without_elicitation_is_refused() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_delete_fixture(&opn, 0).await;
+    let human = Human2026 { elicitation: false, ..Human2026::new(true) };
+    let client = connect_2026(server, human).await;
+    let res = client.call_tool(delete_call()).await.unwrap();
+    assert_eq!(res.is_error, Some(true));
+    assert!(res.structured_content.unwrap()["error"].as_str().unwrap().contains("élicitation"));
+    client.cancel().await.unwrap();
+}
+
+fn input_required(response: CallToolResponse) -> InputRequiredResult {
+    match response {
+        CallToolResponse::InputRequired(r) => r,
+        other => panic!("input_required attendu : {other:?}"),
+    }
+}
+
+fn accept(confirm: bool) -> InputResponses {
+    InputResponses::from([("confirm".to_owned(), json!({"action": "accept", "content": {"confirm": confirm}}))])
+}
+
+/// Tours manuels : le requestState est lié aux arguments exacts, signé et à usage unique ; l'agent ne peut pas
+/// fabriquer d'accord.
+#[tokio::test]
+async fn mrtr_request_state_is_bound_signed_and_single_use() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_delete_fixture(&opn, 1).await;
+    Mock::given(path(format!("/api/kea/dhcpv4/get_reservation/{OTHER}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reservation": {"hostname": "nas"}})))
+        .mount(&opn)
+        .await;
+    Mock::given(path(format!("/api/kea/dhcpv4/del_reservation/{OTHER}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result": "deleted"})))
+        .expect(0)
+        .mount(&opn)
+        .await;
+    let client = connect_2026(server, Human2026::new(true)).await;
+
+    // Tour 1 : rien n'est supprimé, une élicitation « confirm » est demandée.
+    let first = input_required(client.call_tool_once(delete_call()).await.unwrap());
+    let state = first.request_state.clone().unwrap();
+    let req = serde_json::to_value(&first.input_requests.as_ref().unwrap()["confirm"]).unwrap();
+    assert_eq!(req["method"], "elicitation/create");
+    assert!(req["params"]["message"].as_str().unwrap().contains("hostname=tv"), "{req}");
+
+    // Accord fabriqué sans requestState, ou avec un requestState falsifié : nouvelle question.
+    let forged = delete_call().with_input_responses(accept(true));
+    input_required(client.call_tool_once(forged).await.unwrap());
+    let tampered = delete_call().with_input_responses(accept(true)).with_request_state(format!("{state}x"));
+    input_required(client.call_tool_once(tampered).await.unwrap());
+
+    // L'accord ne vaut pas pour un autre objet.
+    let other = CallToolRequestParams::new("delete")
+        .with_arguments(args(json!({"kind": "kea.reservation", "uuid": OTHER})))
+        .with_input_responses(accept(true))
+        .with_request_state(state.clone());
+    input_required(client.call_tool_once(other).await.unwrap());
+
+    // Rejeu correct : suppression effectuée.
+    let ok = delete_call().with_input_responses(accept(true)).with_request_state(state.clone());
+    match client.call_tool_once(ok).await.unwrap() {
+        CallToolResponse::Complete(r) => assert_ne!(r.is_error, Some(true), "{r:?}"),
+        other => panic!("résultat attendu : {other:?}"),
+    }
+
+    // Même jeton une seconde fois : refusé (usage unique), la question est reposée.
+    let replay = delete_call().with_input_responses(accept(true)).with_request_state(state);
+    input_required(client.call_tool_once(replay).await.unwrap());
+    client.cancel().await.unwrap();
+}
+
+async fn mount_firewall_apply(opn: &MockServer, expected_applies: u64) {
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><opnsense></opnsense>"))
+        .mount(opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/firewall/filter/apply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK\n"})))
+        .expect(expected_applies)
+        .mount(opn)
+        .await;
+    Mock::given(path("/api/core/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"metadata": {}})))
+        .mount(opn)
+        .await;
+}
+
+async fn wait_for(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, Human2026>,
+    task_id: &str,
+    done: impl Fn(&rmcp::model::DetailedTask) -> bool,
+) -> rmcp::model::DetailedTask {
+    for _ in 0..200 {
+        let task = client.peer().get_task(GetTaskParams::new(task_id.to_owned())).await.unwrap().task;
+        if done(&task) {
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("la tâche {task_id} n'a pas atteint l'état attendu");
+}
+
+fn apply_firewall() -> CallToolRequestParams {
+    CallToolRequestParams::new("apply").with_arguments(args(json!({"kind": "firewall.rule"})))
+}
+
+#[tokio::test]
+async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
+    let (opn, server, dir) = setup(true).await;
+    mount_firewall_apply(&opn, 1).await;
+    let human = Human2026 { tasks: true, ..Human2026::new(true) };
+    let notes = human.task_notifications.clone();
+    let client = connect_2026(server, human).await;
+    let CallToolResponse::Task(created) = client.call_tool_once(apply_firewall()).await.unwrap() else {
+        panic!("tâche attendue")
+    };
+    let id = created.task.task_id.clone();
+    // La tâche attend l'humain : élicitation « confirm-0 » dans tasks/get.
+    let waiting = wait_for(&client, &id, |t| t.status() == TaskStatus::InputRequired).await;
+    let TaskPayload::InputRequired { input_requests } = &waiting.payload else { panic!("{waiting:?}") };
+    let req = serde_json::to_value(&input_requests["confirm-0"]).unwrap();
+    assert!(req["params"]["message"].as_str().unwrap().contains("pare-feu"), "{req}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "rien avant l'accord");
+    client
+        .peer()
+        .update_task(UpdateTaskParams::new(
+            id.clone(),
+            InputResponses::from([("confirm-0".to_owned(), json!({"action": "accept", "content": {"confirm": true}}))]),
+        ))
+        .await
+        .unwrap();
+    let done = wait_for(&client, &id, |t| t.status().is_terminal()).await;
+    let TaskPayload::Completed { result } = done.payload else { panic!("{done:?}") };
+    let result: CallToolResult = serde_json::from_value(Value::Object(result)).unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(result.structured_content.unwrap()["status"], "applied");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "sauvegarde avant rechargement");
+    // notifications/tasks : au moins input_required puis completed (au mieux, sur une session).
+    for _ in 0..50 {
+        if notes.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(notes.load(Ordering::SeqCst) >= 2, "notifications de statut reçues");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_cancelled_before_confirmation_applies_nothing() {
+    let (opn, server, dir) = setup(true).await;
+    mount_firewall_apply(&opn, 0).await;
+    let client = connect_2026(server, Human2026 { tasks: true, ..Human2026::new(true) }).await;
+    let CallToolResponse::Task(created) = client.call_tool_once(apply_firewall()).await.unwrap() else {
+        panic!("tâche attendue")
+    };
+    let id = created.task.task_id.clone();
+    wait_for(&client, &id, |t| t.status() == TaskStatus::InputRequired).await;
+    client.peer().cancel_task(CancelTaskParams::new(id.clone())).await.unwrap();
+    let done = wait_for(&client, &id, |t| t.status().is_terminal()).await;
+    assert_eq!(done.status(), TaskStatus::Cancelled);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn without_tasks_extension_apply_stays_synchronous_with_mrtr() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_firewall_apply(&opn, 0).await;
+    let client = connect_2026(server, Human2026::new(true)).await;
+    // Pas d'extension Tasks : réponse immédiate, ici une demande de confirmation MRTR.
+    input_required(client.call_tool_once(apply_firewall()).await.unwrap());
+    client.cancel().await.unwrap();
+}
+
+/// Même message montré à l'humain, valeurs différentes : l'accord est lié à l'empreinte des arguments.
+#[tokio::test]
+async fn mrtr_approval_does_not_carry_over_to_other_values() {
+    let (opn, server, _dir) = setup(true).await;
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><opnsense></opnsense>"))
+        .mount(&opn)
+        .await;
+    Mock::given(path(format!("/api/kea/dhcpv4/get_subnet/{UUID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subnet4": {"description": "lan"}})))
+        .mount(&opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/kea/dhcpv4/set_subnet/{UUID}")))
+        .and(wiremock::matchers::body_json(json!({"subnet4": {"description": "A"}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result": "saved"})))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    let update = |value: &str| {
+        CallToolRequestParams::new("update")
+            .with_arguments(args(json!({"kind": "kea.subnet", "uuid": UUID, "item": {"description": value}})))
+    };
+    let client = connect_2026(server, Human2026::new(true)).await;
+    let first = input_required(client.call_tool_once(update("A")).await.unwrap());
+    let second = input_required(client.call_tool_once(update("B")).await.unwrap());
+    let message = |r: &InputRequiredResult| {
+        serde_json::to_value(&r.input_requests.as_ref().unwrap()["confirm"]).unwrap()["params"]["message"].clone()
+    };
+    assert_eq!(message(&first), message(&second), "le message ne cite que les champs");
+    let state = first.request_state.unwrap();
+    let swapped = update("B").with_input_responses(accept(true)).with_request_state(state.clone());
+    input_required(client.call_tool_once(swapped).await.unwrap());
+    let ok = update("A").with_input_responses(accept(true)).with_request_state(state);
+    assert!(matches!(client.call_tool_once(ok).await.unwrap(), CallToolResponse::Complete(_)));
+    client.cancel().await.unwrap();
+}
+
+/// Streamable HTTP en 2026-07-28 : pas de session, une instance de serveur par requête ; la clé de signature et le
+/// registre des accords sont partagés, donc le second tour MRTR (autre requête HTTP) est bien reconnu.
+#[tokio::test]
+async fn mrtr_over_sessionless_streamable_http() {
+    let (opn, server, dir) = setup(true).await;
+    mount_delete_fixture(&opn, 1).await;
+    let token = "0123456789abcdef".repeat(3);
+    let ct = tokio_util::sync::CancellationToken::new();
+    let app = http::router(server, SecretString::new(token.clone()), &[], ct.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let shutdown = ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).with_graceful_shutdown(shutdown.cancelled_owned()).await;
+    });
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_config(
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+    );
+    let human = Human2026::new(true);
+    let asked = human.asked.clone();
+    let client = human.serve_with_lifecycle(transport, discover()).await.unwrap();
+    assert_eq!(client.peer_info().unwrap().protocol_version, ProtocolVersion::V_2026_07_28);
+    let res = client.call_tool(delete_call()).await.unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    client.cancel().await.unwrap();
+    ct.cancel();
 }

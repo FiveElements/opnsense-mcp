@@ -1,0 +1,145 @@
+//! Extension Tasks (SEP-2663, `io.modelcontextprotocol/tasks`) pour les opérations longues.
+//!
+//! Quand le client déclare l'extension, `apply` (rechargement + sonde de l'API pour le pare-feu, sauvegarde préalable)
+//! et `service_control` ne bloquent plus l'appel : le serveur répond `CreateTaskResult`, le client suit la tâche par
+//! `tasks/get` (et reçoit au mieux des `notifications/tasks`), puis lit le résultat final.
+//!
+//! La confirmation humaine se fait **dans** la tâche : statut `input_required` avec une élicitation « confirm »,
+//! réponse par `tasks/update`. Un `tasks/cancel` reçu avant l'accord vaut refus et la tâche finit `cancelled` ;
+//! une fois l'accord donné, l'opération va à son terme (on n'interrompt pas un rechargement à mi-chemin).
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use rmcp::{
+    Peer, RoleServer,
+    model::{
+        CallToolResult, CreateTaskResult, ServerNotification, TaskStatusNotification, TaskStatusNotificationParams,
+    },
+    task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions},
+};
+
+use super::mrtr::{CONFIRMATION_TTL, confirmation_request, decision};
+use crate::app::{Confirmation, Confirmer, confirm::AlwaysApprove};
+
+/// Durée de rétention d'une tâche (et délai maximal avant qu'une tâche non terminée soit déclarée en échec).
+const TASK_TTL_MS: u64 = 10 * 60 * 1000;
+/// Intervalle de sondage suggéré au client.
+const POLL_INTERVAL_MS: u64 = 500;
+/// Intervalle d'observation de l'état pour les notifications.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Opération d'outil exécutée en tâche, avec le confirmeur à utiliser.
+pub type TaskOperation =
+    Box<dyn FnOnce(Arc<dyn Confirmer>) -> Pin<Box<dyn Future<Output = CallToolResult> + Send>> + Send>;
+
+/// Confirmation demandée à l'humain dans la tâche (`input_required` → `tasks/update`).
+pub struct TaskConfirmer {
+    ctx: TaskContext,
+    seq: AtomicUsize,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Confirmer for TaskConfirmer {
+    async fn confirm(&self, message: &str) -> Confirmation {
+        if self.ctx.is_cancel_requested() {
+            self.cancelled.store(true, Ordering::SeqCst);
+            return Confirmation::Declined;
+        }
+        let request = match confirmation_request(message) {
+            Ok(r) => r,
+            Err(e) => return Confirmation::Unavailable(format!("formulaire de confirmation invalide ({e})")),
+        };
+        // Clés uniques sur la vie de la tâche (exigence SEP-2663).
+        let key = format!("confirm-{}", self.seq.fetch_add(1, Ordering::SeqCst));
+        self.ctx.set_status_message("en attente de la confirmation de l'utilisateur");
+        let answer = tokio::time::timeout(CONFIRMATION_TTL, self.ctx.request_input(key, request)).await;
+        self.ctx.set_status_message("en cours");
+        match answer {
+            Ok(Ok(response)) => decision(Some(&response)),
+            Ok(Err(_)) => {
+                self.cancelled.store(true, Ordering::SeqCst);
+                Confirmation::Declined
+            }
+            Err(_) => Confirmation::Unavailable("pas de réponse de l'utilisateur dans le délai imparti".into()),
+        }
+    }
+}
+
+/// Client sans élicitation : aucune confirmation possible, l'opération est refusée.
+struct NoElicitation;
+
+#[async_trait]
+impl Confirmer for NoElicitation {
+    async fn confirm(&self, _message: &str) -> Confirmation {
+        Confirmation::Unavailable("le client MCP ne déclare pas l'élicitation".into())
+    }
+}
+
+/// Lance `op` en tâche et renvoie la réponse `CreateTaskResult`.
+pub fn spawn(
+    tasks: &TaskManager,
+    peer: Peer<RoleServer>,
+    skip_confirmation: bool,
+    can_elicit: bool,
+    label: &str,
+    op: TaskOperation,
+) -> CreateTaskResult {
+    let options = TaskOptions::new()
+        .with_ttl_ms(TASK_TTL_MS)
+        .with_poll_interval_ms(POLL_INTERVAL_MS)
+        .with_status_message(format!("{label} : démarrage"));
+    let task = tasks.spawn(options, move |ctx| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let confirmer: Arc<dyn Confirmer> = if skip_confirmation {
+            Arc::new(AlwaysApprove)
+        } else if !can_elicit {
+            Arc::new(NoElicitation)
+        } else {
+            Arc::new(TaskConfirmer { ctx, seq: AtomicUsize::new(0), cancelled: cancelled.clone() })
+        };
+        let fut = op(confirmer);
+        Box::pin(async move {
+            let result = fut.await;
+            if cancelled.load(Ordering::SeqCst) { Err(TaskExit::Cancelled) } else { Ok(result) }
+        })
+    });
+    watch(tasks.clone(), peer, task.task_id.clone());
+    CreateTaskResult::new(task)
+}
+
+/// Notifie (au mieux) chaque changement de statut de la tâche : `notifications/tasks`.
+///
+/// rmcp 3.16 ne route pas ces notifications par `subscriptions/listen` (pas de filtre par tâche) : sur une session
+/// (stdio, HTTP avec session) elles partent sur le flux du pair ; sans session (HTTP 2026-07-28), l'envoi échoue et le
+/// client se contente de `tasks/get`. Le statut initial (`working`) n'est pas notifié : il est dans `CreateTaskResult`.
+fn watch(tasks: TaskManager, peer: Peer<RoleServer>, task_id: String) {
+    tokio::spawn(async move {
+        let mut last = None;
+        loop {
+            let Ok(task) = tasks.get_task(&task_id) else { break };
+            let status = task.status();
+            let terminal = status.is_terminal();
+            if last.is_some_and(|l| l != status) || (last.is_none() && status != rmcp::model::TaskStatus::Working) {
+                let params = TaskStatusNotificationParams::from(task);
+                let notification = ServerNotification::TaskStatusNotification(TaskStatusNotification::new(params));
+                if peer.send_notification(notification).await.is_err() {
+                    break;
+                }
+            }
+            last = Some(status);
+            if terminal {
+                break;
+            }
+            tokio::time::sleep(WATCH_INTERVAL).await;
+        }
+    });
+}

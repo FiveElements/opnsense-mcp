@@ -16,10 +16,11 @@ use opnsense_mcp::{
 use rmcp::{
     ClientHandler, ClientServiceExt, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction, LoggingLevel,
-        LoggingMessageNotificationParam, ProgressNotificationParam, ProtocolVersion, ResourceUpdatedNotificationParam,
-        ServerNotification, SetLevelRequestParams, SubscribeRequestParams, SubscriptionFilter,
-        UnsubscribeRequestParams,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
+        ElicitResult, ElicitationAction, GetTaskParams, InputResponses, LoggingLevel, LoggingMessageNotificationParam,
+        ProgressNotificationParam, ProtocolVersion, RequestParamsMeta, ResourceUpdatedNotificationParam,
+        ServerNotification, SetLevelRequestParams, SubscribeRequestParams, SubscriptionFilter, TaskPayload, TaskStatus,
+        UnsubscribeRequestParams, UpdateTaskParams,
     },
     service::{NotificationContext, RequestContext, RunningService},
 };
@@ -60,12 +61,17 @@ struct Observer {
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
     logs: Arc<Mutex<Vec<LoggingMessageNotificationParam>>>,
     updates: Arc<Mutex<Vec<String>>>,
+    /// Déclare l'extension Tasks (SEP-2663).
+    tasks: bool,
 }
 
 impl ClientHandler for Observer {
     fn get_info(&self) -> ClientConfig {
         let mut info = ClientConfig::default();
         info.capabilities.elicitation = Some(Default::default());
+        if self.tasks {
+            info.capabilities.extensions = ClientCapabilities::builder().enable_tasks().build().extensions;
+        }
         info
     }
 
@@ -289,8 +295,8 @@ async fn non_watchable_resources_are_refused() {
     client.cancel().await.unwrap();
 }
 
-#[tokio::test]
-async fn subscriptions_listen_streams_resource_updates() {
+/// `subscriptions/listen` dans le cycle sans initialize (discover), négocié à `version`.
+async fn listen_streams_resource_updates(version: ProtocolVersion) {
     let (opn, server, _dir) = setup(false).await;
     mount_services(&opn, services(true), 2, services(false)).await;
     let (a, b) = tokio::io::duplex(64 * 1024);
@@ -299,13 +305,11 @@ async fn subscriptions_listen_streams_resource_updates() {
         let _ = running.waiting().await;
     });
     // Cycle de vie sans initialize (discover) : subscriptions/listen au lieu de resources/subscribe.
-    let client = ()
-        .serve_with_lifecycle(
-            b,
-            rmcp::ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2025_11_25] },
-        )
-        .await
-        .unwrap();
+    let client =
+        ().serve_with_lifecycle(b, rmcp::ClientLifecycleMode::Discover { preferred_versions: vec![version.clone()] })
+            .await
+            .unwrap();
+    assert_eq!(client.peer_info().unwrap().protocol_version, version);
     let mut subscription = client
         .listen(
             SubscriptionFilter::builder()
@@ -329,5 +333,108 @@ async fn subscriptions_listen_streams_resource_updates() {
     let reads = service_reads(&opn).await;
     tokio::time::sleep(POLL * 6).await;
     assert_eq!(service_reads(&opn).await, reads, "annulation de listen : sonde arrêtée");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscriptions_listen_streams_resource_updates_2025_11_25() {
+    listen_streams_resource_updates(ProtocolVersion::V_2025_11_25).await;
+}
+
+/// Le serveur annonce désormais 2026-07-28 : `subscriptions/listen` y est joignable.
+#[tokio::test]
+async fn subscriptions_listen_streams_resource_updates_2026_07_28() {
+    listen_streams_resource_updates(ProtocolVersion::V_2026_07_28).await;
+}
+
+async fn connect_2026(server: OpnsenseMcp, observer: Observer) -> RunningService<RoleClient, Observer> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve(a).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let lifecycle = rmcp::ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
+    observer.serve_with_lifecycle(b, lifecycle).await.unwrap()
+}
+
+fn with_log_level(mut params: CallToolRequestParams, level: LoggingLevel) -> CallToolRequestParams {
+    params.meta_or_default().set_log_level(level);
+    params
+}
+
+fn assert_complete(progress: &[ProgressNotificationParam]) {
+    assert!(progress.len() >= 4, "{progress:?}");
+    assert!(progress.windows(2).all(|w| w[0].progress < w[1].progress), "croissante : {progress:?}");
+    let last = progress.last().unwrap();
+    assert_eq!(Some(last.progress), last.total, "terminée");
+}
+
+/// 2026-07-28 : confirmation MRTR (deux tours) et progression ; niveau de journal porté par le `_meta` de la requête.
+#[tokio::test]
+async fn mrtr_apply_streams_progress_and_uses_per_request_log_level() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_firewall(&opn).await;
+    let observer = Observer::default();
+    let client = connect_2026(server, observer.clone()).await;
+    assert_eq!(client.peer_info().unwrap().protocol_version, ProtocolVersion::V_2026_07_28);
+
+    // Sans logLevel dans _meta : progression, aucun message de journal.
+    let res = client.call_tool(apply_firewall()).await.unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    assert_complete(&observer.progress.lock().unwrap());
+    assert!(observer.logs.lock().unwrap().is_empty(), "journal muet sans logLevel");
+
+    // logLevel=info dans _meta : sauvegarde (info) puis application (notice).
+    observer.progress.lock().unwrap().clear();
+    let res = client.call_tool(with_log_level(apply_firewall(), LoggingLevel::Info)).await.unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    assert_complete(&observer.progress.lock().unwrap());
+    let levels: Vec<LoggingLevel> = observer.logs.lock().unwrap().iter().map(|l| l.level).collect();
+    assert_eq!(levels, vec![LoggingLevel::Info, LoggingLevel::Notice]);
+    let all = format!("{:?}{:?}", observer.logs.lock().unwrap(), observer.progress.lock().unwrap());
+    assert!(!all.contains("TOPSECRET") && !all.contains("<opnsense"), "{all}");
+    client.cancel().await.unwrap();
+}
+
+/// `apply` exécuté en tâche (SEP-2663) : la progression et le journal suivent le `progressToken` de l'appel d'origine.
+#[tokio::test]
+async fn apply_as_task_still_streams_progress_and_logs() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_firewall(&opn).await;
+    let observer = Observer { tasks: true, ..Observer::default() };
+    let client = connect_2026(server, observer.clone()).await;
+    let response = client.call_tool_once(with_log_level(apply_firewall(), LoggingLevel::Notice)).await.unwrap();
+    let CallToolResponse::Task(created) = response else { panic!("tâche attendue : {response:?}") };
+    let id = created.task.task_id.clone();
+    let mut confirmed = false;
+    let mut done = None;
+    for _ in 0..250 {
+        let task = client.peer().get_task(GetTaskParams::new(id.clone())).await.unwrap().task;
+        if task.status() == TaskStatus::InputRequired && !confirmed {
+            let ok = json!({"action": "accept", "content": {"confirm": true}});
+            let responses = InputResponses::from([("confirm-0".to_owned(), ok)]);
+            client.peer().update_task(UpdateTaskParams::new(id.clone(), responses)).await.unwrap();
+            confirmed = true;
+        }
+        if task.status().is_terminal() {
+            done = Some(task);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let done = done.expect("tâche terminée");
+    let TaskPayload::Completed { result } = done.payload else { panic!("{done:?}") };
+    let result: CallToolResult = serde_json::from_value(Value::Object(result)).unwrap();
+    assert_eq!(result.structured_content.unwrap()["status"], "applied");
+    // Notifications envoyées pendant la tâche : attendre qu'elles soient toutes arrivées.
+    let (logs, progress) = (observer.logs.clone(), observer.progress.clone());
+    wait_for(|| {
+        let finished = progress.lock().unwrap().last().is_some_and(|p| Some(p.progress) == p.total);
+        finished && !logs.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_complete(&observer.progress.lock().unwrap());
+    let levels: Vec<LoggingLevel> = observer.logs.lock().unwrap().iter().map(|l| l.level).collect();
+    assert_eq!(levels, vec![LoggingLevel::Notice]);
     client.cancel().await.unwrap();
 }

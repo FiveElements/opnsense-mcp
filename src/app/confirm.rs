@@ -7,9 +7,16 @@ pub enum Confirmation {
     Declined,
     /// Le client ne sait pas demander (pas d'élicitation) ou n'a pas répondu à temps.
     Unavailable(String),
+    /// La question est transmise à l'humain hors de cet appel (ex. MCP 2026-07-28 : résultat « input required ») :
+    /// l'opération s'arrête **sans aucun effet** et sera rejouée avec la réponse. Un rejeu ne vaut accord que si
+    /// l'adaptateur peut prouver que l'humain a approuvé exactement ce message.
+    Deferred,
 }
 
 /// Demande une confirmation explicite **à l'utilisateur humain** (jamais à l'agent).
+///
+/// Contrat côté service : toute confirmation est demandée **avant** le moindre effet de bord (sauvegarde,
+/// écriture, rechargement), de sorte qu'une réponse `Deferred` puisse interrompre l'opération sans rien laisser derrière.
 #[async_trait]
 pub trait Confirmer: Send + Sync {
     async fn confirm(&self, message: &str) -> Confirmation;

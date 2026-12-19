@@ -2,9 +2,12 @@
 mod confirm;
 mod events;
 pub mod http;
+mod metadata;
+mod mrtr;
 mod prompts;
 mod resources;
 mod server;
+mod tasks;
 
 pub use confirm::PeerConfirmer;
 pub use server::OpnsenseMcp;

@@ -1,0 +1,59 @@
+//! Métadonnées exposées aux clients (titres lisibles, icône et description du serveur).
+use rmcp::{
+    handler::server::router::tool::ToolRouter,
+    model::{Icon, Implementation},
+};
+
+/// Titres lisibles par un humain (affichés par les clients, notamment dans les demandes de confirmation).
+const TITLES: &[(&str, &str)] = &[
+    ("list_kinds", "Types d'objets gérés"),
+    ("search", "Rechercher des objets"),
+    ("get", "Lire un objet"),
+    ("create", "Créer un objet"),
+    ("update", "Modifier un objet"),
+    ("delete", "Supprimer un objet"),
+    ("toggle", "Activer ou désactiver un objet"),
+    ("apply", "Appliquer les modifications en attente"),
+    ("service_status", "État des services"),
+    ("service_control", "Démarrer, arrêter ou redémarrer un service"),
+    ("wireguard_status", "État des pairs WireGuard"),
+    ("system_status", "État du système"),
+    ("find_endpoints", "Chercher un endpoint de l'API"),
+    ("api_get", "Lecture générique de l'API"),
+];
+
+/// Icône du serveur (SVG embarqué : aucune requête réseau pour l'afficher).
+const ICON: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZD0iTTMyIDQgOCAxM3YxN2MwIDE1IDEwIDI2IDI0IDMwIDE0LTQgMjQtMTUgMjQtMzBWMTNaIiBmaWxsPSIjZDk0ZjAwIi8+PHBhdGggZD0iTTIwIDMyaDI0TTMyIDIwdjI0IiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+";
+
+/// Ajoute les titres aux outils déclarés par `#[tool]`.
+pub fn decorate<S>(router: &mut ToolRouter<S>) {
+    for (name, title) in TITLES {
+        if let Some(route) = router.map.get_mut(*name) {
+            route.attr.title = Some((*title).to_owned());
+        }
+    }
+}
+
+/// Identité du serveur (`serverInfo`).
+pub fn implementation() -> Implementation {
+    Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        .with_title("OPNsense")
+        .with_description(env!("CARGO_PKG_DESCRIPTION"))
+        .with_website_url(env!("CARGO_PKG_REPOSITORY"))
+        .with_icons(vec![Icon::new(ICON).with_mime_type("image/svg+xml").with_sizes(vec!["any".into()])])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_unique_and_icon_is_inline() {
+        let mut names: Vec<&str> = TITLES.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), TITLES.len());
+        assert!(ICON.starts_with("data:image/svg+xml;base64,"));
+        assert_eq!(implementation().title.as_deref(), Some("OPNsense"));
+    }
+}
