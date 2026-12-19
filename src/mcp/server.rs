@@ -212,8 +212,13 @@ impl OpnsenseMcp {
         description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff. dry_run=true pour seulement voir le diff. Sauvegarde automatique avant écriture ; actif après apply.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn update(&self, Parameters(a): Parameters<UpdateArgs>) -> Result<CallToolResult, McpError> {
-        respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run).await)
+    async fn update(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(a): Parameters<UpdateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let confirmer = self.confirmer(&ctx);
+        respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run, confirmer.as_ref()).await)
     }
 
     #[tool(
@@ -230,11 +235,16 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Active, désactive (enabled) ou bascule un objet. Actif après apply.",
+        description = "Active, désactive (enabled) ou bascule un objet. Désactiver ou basculer demande une confirmation utilisateur. Actif après apply.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn toggle(&self, Parameters(a): Parameters<ToggleArgs>) -> Result<CallToolResult, McpError> {
-        respond(self.svc.toggle(a.kind, &a.uuid, a.enabled).await)
+    async fn toggle(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(a): Parameters<ToggleArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let confirmer = self.confirmer(&ctx);
+        respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, confirmer.as_ref()).await)
     }
 
     #[tool(

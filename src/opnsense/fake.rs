@@ -28,6 +28,10 @@ impl FakeApi {
         self.responses.lock().unwrap().insert(path.into(), Ok(response));
         self
     }
+    /// Reprogramme une réponse sur un faux déjà partagé (simule un changement concurrent).
+    pub fn set(&self, path: &str, response: Value) {
+        self.responses.lock().unwrap().insert(path.into(), Ok(response));
+    }
     pub fn on_error(self, path: &str, message: &str) -> Self {
         self.responses.lock().unwrap().insert(path.into(), Err(message.into()));
         self

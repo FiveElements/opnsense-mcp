@@ -90,6 +90,10 @@ pub struct KindSpec {
     pub apply: Apply,
     /// L'application doit être confirmée par l'utilisateur (élicitation).
     pub apply_needs_confirmation: bool,
+    /// update/toggle demandent aussi une confirmation (objet dont dépend tout un service).
+    pub critical_writes: bool,
+    /// Séparateur de liste par champ quand ce n'est pas la virgule (ex. `content` d'un alias : retour ligne).
+    pub list_separators: &'static [(&'static str, &'static str)],
 }
 
 impl KindSpec {
@@ -110,6 +114,11 @@ impl KindSpec {
             Apply::Reconfigure { module, controller, command } => format!("{module}/{controller}/{command}"),
             Apply::FirewallReload => "firewall/filter/apply".into(),
         }
+    }
+
+    /// Séparateur de liste du champ `field` (virgule par défaut).
+    pub fn separator(&self, field: &str) -> &'static str {
+        self.list_separators.iter().find(|(f, _)| *f == field).map_or(",", |(_, s)| s)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -151,7 +160,10 @@ static KEA_SUBNET: KindSpec = KindSpec {
     search_command: "search_subnet",
     crud: Some(Crud { noun: "subnet", body_key: "subnet4", toggle: None }),
     apply: KEA_RECONFIGURE,
-    apply_needs_confirmation: false,
+    // reconfigure de Kea = arrêt/redémarrage complet (reconfigureForceRestart) : coupure DHCP
+    apply_needs_confirmation: true,
+    critical_writes: true,
+    list_separators: &[],
 };
 static KEA_RESERVATION: KindSpec = KindSpec {
     id: "kea.reservation",
@@ -161,7 +173,9 @@ static KEA_RESERVATION: KindSpec = KindSpec {
     search_command: "search_reservation",
     crud: Some(Crud { noun: "reservation", body_key: "reservation", toggle: None }),
     apply: KEA_RECONFIGURE,
-    apply_needs_confirmation: false,
+    apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[],
 };
 static KEA_LEASE: KindSpec = KindSpec {
     id: "kea.lease",
@@ -172,6 +186,8 @@ static KEA_LEASE: KindSpec = KindSpec {
     crud: None,
     apply: Apply::None,
     apply_needs_confirmation: false,
+    critical_writes: false,
+    list_separators: &[],
 };
 static UNBOUND_HOST_OVERRIDE: KindSpec = KindSpec {
     id: "unbound.host_override",
@@ -182,6 +198,8 @@ static UNBOUND_HOST_OVERRIDE: KindSpec = KindSpec {
     crud: Some(Crud { noun: "host_override", body_key: "host", toggle: Some(true) }),
     apply: UNBOUND_RECONFIGURE,
     apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[],
 };
 static UNBOUND_HOST_ALIAS: KindSpec = KindSpec {
     id: "unbound.host_alias",
@@ -192,6 +210,8 @@ static UNBOUND_HOST_ALIAS: KindSpec = KindSpec {
     crud: Some(Crud { noun: "host_alias", body_key: "alias", toggle: Some(true) }),
     apply: UNBOUND_RECONFIGURE,
     apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[],
 };
 static WIREGUARD_CLIENT: KindSpec = KindSpec {
     id: "wireguard.client",
@@ -201,7 +221,9 @@ static WIREGUARD_CLIENT: KindSpec = KindSpec {
     search_command: "search_client",
     crud: Some(Crud { noun: "client", body_key: "client", toggle: Some(true) }),
     apply: WG_RECONFIGURE,
-    apply_needs_confirmation: false,
+    apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[],
 };
 static WIREGUARD_SERVER: KindSpec = KindSpec {
     id: "wireguard.server",
@@ -211,7 +233,9 @@ static WIREGUARD_SERVER: KindSpec = KindSpec {
     search_command: "search_server",
     crud: Some(Crud { noun: "server", body_key: "server", toggle: Some(true) }),
     apply: WG_RECONFIGURE,
-    apply_needs_confirmation: false,
+    apply_needs_confirmation: true,
+    critical_writes: true,
+    list_separators: &[],
 };
 static FIREWALL_ALIAS: KindSpec = KindSpec {
     id: "firewall.alias",
@@ -223,6 +247,8 @@ static FIREWALL_ALIAS: KindSpec = KindSpec {
     apply: Apply::Reconfigure { module: "firewall", controller: "alias", command: "reconfigure" },
     // recharge les tables pf en direct : un alias vidé peut couper l'accès d'administration
     apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[("content", "\n")],
 };
 static FIREWALL_RULE: KindSpec = KindSpec {
     id: "firewall.rule",
@@ -233,6 +259,8 @@ static FIREWALL_RULE: KindSpec = KindSpec {
     crud: Some(Crud { noun: "rule", body_key: "rule", toggle: Some(true) }),
     apply: Apply::FirewallReload,
     apply_needs_confirmation: true,
+    critical_writes: false,
+    list_separators: &[],
 };
 static CORE_SERVICE: KindSpec = KindSpec {
     id: "core.service",
@@ -243,6 +271,8 @@ static CORE_SERVICE: KindSpec = KindSpec {
     crud: None,
     apply: Apply::None,
     apply_needs_confirmation: false,
+    critical_writes: false,
+    list_separators: &[],
 };
 
 #[cfg(test)]
@@ -272,6 +302,24 @@ mod tests {
         let spec = KindId::KeaReservation.spec();
         assert_eq!(spec.crud_path(CrudVerb::Set).unwrap().to_string(), "kea/dhcpv4/set_reservation");
         assert!(KindId::KeaLease.spec().crud_path(CrudVerb::Get).is_none());
+    }
+
+    #[test]
+    fn alias_content_uses_newline_separator() {
+        assert_eq!(KindId::FirewallAlias.spec().separator("content"), "\n");
+        assert_eq!(KindId::FirewallAlias.spec().separator("proto"), ",");
+        assert_eq!(KindId::WireguardClient.spec().separator("servers"), ",");
+    }
+
+    #[test]
+    fn every_reconfigure_needs_confirmation() {
+        for k in KindId::ALL {
+            let spec = k.spec();
+            if spec.apply != Apply::None {
+                assert!(spec.apply_needs_confirmation, "{}", spec.id);
+            }
+        }
+        assert!(KindId::KeaSubnet.spec().critical_writes && KindId::WireguardServer.spec().critical_writes);
     }
 
     /// Chaque endpoint utilisé par le registre doit exister dans le catalogue officiel.
