@@ -21,9 +21,9 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 |---|---|---|
 | `list_kinds` | Types gérés : sans argument, modules et alias ; `module` et/ou `query` (mots) pour les fiches (opérations, toggle, apply, risque) ; aussi en resource `opnsense://kinds` | lecture |
 | `search` | `search_*` paginé, lignes avec `uuid` | lecture |
-| `get` | Objet par uuid (selects aplatis, `raw` possible) | lecture |
+| `get` | Objet par uuid (selects aplatis, `raw` possible) ; sans uuid pour un kind « settings » (réglages globaux en champs pointés) | lecture |
 | `create` | Création (`dry_run`) ; **confirmation utilisateur** pour les types `critical_writes` | écriture |
-| `update` | Patch partiel + **diff** (`dry_run`) | destructif, idempotent |
+| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** | destructif, idempotent |
 | `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
 | `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond. Refus `refused_stale` si la configuration a changé hors MCP (`accept_drift`), rollback des écritures si OPNsense refuse | destructif, non idempotent |
@@ -71,6 +71,25 @@ Unbound, dnsmasq et Kea (v4 et v6), vérifiés contre le source 26.7.11 (`src/do
 | `kea.leases4.lease` (`kea.lease`), `kea.leases6.lease` (`kea.lease6`), `dnsmasq.leases.lease` (`dnsmasq.lease`) | — | — | — | lecture seule | pages de 50 |
 
 Actions (outil `action`) : `unbound/settings/update_blocklist` (ajout immédiat d'un domaine à une politique DNSBL) et `unbound/service/dnsbl` : **confirm** ; `unbound/diagnostics/test_blocklist` : sans confirmation ; `kea/leases{4,6}/del_lease`, imports CSV (`upload_*`), réglages généraux `kea/dhcpv{4,6}/set`, `kea/ddns/set`, `dnsmasq/settings/set`, `unbound/settings/set` : **confirm** ; `kea/ctrl_agent/set` (API Kea sans authentification) et `unbound/service/reconfigure_general` : **critical** ; exports CSV (`download_*`) et vidage du cache (`dumpcache`, `dumpinfra` : historique de résolution de tous les clients, réponse non paginée au-delà de 64 Ko) : **forbidden**. Lectures (`api_get`) : `unbound/diagnostics/stats`, `listlocaldata`, `listlocalzones`, `unbound/overview/totals/<n>`, `rolling`, réglages `kea/dhcpv4/get`, `kea/ctrl_agent/get`, `dnsmasq/settings/get`.
+
+### Domaine système
+
+Vérifié contre le source d'OPNsense 26.7.11 (`src/domain/overrides/system.rs`).
+
+| Famille | Kinds (alias) | Particularités |
+|---|---|---|
+| Interfaces | `interfaces.vlan`, `.lagg`, `.bridge`, `.gif`, `.gre`, `.loopback`, `.vxlan`, `.vip` (ids `interfaces.<x>_settings.item`), `interfaces.assignment.item` ; `interfaces.overview` (lecture seule) | create/update confirmés ; apply **critique** (coupure de l'interface) |
+| Routes et passerelles | `routes.static`, `routing.gateway`, `routing.gateway_group` | apply critique ; passerelles dynamiques (uuid = nom) en lecture seule ; suppression refusée par OPNsense si la passerelle est utilisée ; état : `api_get routes/gateway/status` |
+| Cron, syslog, monit | `cron.job`, `syslog.destination`, `monit.service`, `monit.test`, `monit.alert` | tâches cron d'un service (origin ≠ cron) : command et parameters réinjectés à chaque update, suppression refusée |
+| Trust | `trust.ca`, `trust.cert` | écritures confirmées et effectives sans apply ; clés privées masquées (`prv`, `prv_payload`) ; `generate_file` (export de clé, PKCS#12) **interdit** |
+| Tunables | `core.tunable` | écritures confirmées, apply critique |
+| Services | `dyndns.account`, `wol.host`, `captiveportal.zone`, `ids.policy`, `ids.policy_rule`, `ids.user_rule`, `trafficshaper.pipe` / `.queue` / `.rule` ; `ids.rule` (règles installées) et `ids.alert` en lecture seule | ajustement d'une règle installée : `action ids/settings/set_rule` ou `toggle_rule` (confirmées) |
+| Réglages globaux | `syslog.settings`, `monit.settings`, `interfaces.settings`, `trust.settings`, `ids.settings`, `core.hasync`, `hostdiscovery.settings`, `dyndns.settings` | kinds « settings » : `get` et `update` **sans uuid**, champs pointés (`general.enabled`), collections résumées (gérées par leur kind) ; tout set est confirmé par l'humain avec le diff ; clé inconnue refusée |
+
+- **Firmware** (`action`) : `check`, `status`, `changelog` sans confirmation ; `update`, `upgrade`, `reboot`, `set` (miroir) en **critical** ; `poweroff` interdit. Lectures : `api_get core/firmware/info`, `upgradestatus`.
+- **Sauvegardes** : `api_get core/backup/backups/this` (liste) et `core/backup/diff/this/<a>/<b>` (diff **masqué** ligne par ligne : contenu des éléments XML secrets → `<set>`, PEM et clés base64) ; téléchargement toujours refusé ; `core/backup/revert_backup` en **critical** (sauvegarde locale prise avant).
+- **Diagnostics** (`api_get`) : `diagnostics/activity/get_activity`, `diagnostics/system/{memory,system_disk,system_temperature,system_resources…}`, `interfaces/overview/interfaces_info`.
+- **Interdits** : effacement des journaux (`syslog/service/reset`, `ids/service/drop_alert_log`), historique des graphes, génération de vouchers du portail captif, authentification des clients du portail.
 
 ## Protocole MCP
 

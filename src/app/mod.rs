@@ -20,3 +20,5 @@ mod changeset_tests;
 mod tests;
 #[cfg(test)]
 mod tests_firewall;
+#[cfg(test)]
+mod tests_system;

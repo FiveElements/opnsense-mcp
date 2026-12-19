@@ -76,7 +76,8 @@ async fn rollback_one(api: &dyn OpnsenseApi, redactor: &Redactor, m: &Mutation) 
             }
         }
         (WriteAction::Update | WriteAction::Toggle, Some(uuid), Some(pre)) => {
-            let p = match path(m.spec, CrudVerb::Set).and_then(|p| p.arg(uuid)) {
+            // Kind « settings » : set sans argument, pre-image limitée aux champs modifiés.
+            let p = match path(m.spec, CrudVerb::Set).and_then(|p| if m.spec.singleton { Ok(p) } else { p.arg(uuid) }) {
                 Ok(p) => p,
                 Err(e) => return err("restauration", e),
             };

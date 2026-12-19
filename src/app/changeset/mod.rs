@@ -125,6 +125,14 @@ impl Changeset {
                 continue;
             }
             match (m.action, &m.uuid) {
+                // Réglages : l'empreinte a une ligne par champ ; nos champs sont ceux de la pre-image partielle.
+                (WriteAction::Update, _) if m.spec.singleton => {
+                    if let Some(Value::Object(pre)) = m.preimage.as_ref().map(Preimage::value) {
+                        let mut fields = Vec::new();
+                        crate::domain::item::leaves(pre, "", &mut fields);
+                        exp.updated.extend(fields.into_iter().map(|(f, _)| f));
+                    }
+                }
                 (WriteAction::Create | WriteAction::Delete, Some(u)) if !m.certain => {
                     exp.uncertain.insert(u.clone());
                 }

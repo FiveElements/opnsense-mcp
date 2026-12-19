@@ -4,6 +4,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod settings;
+
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -432,6 +434,9 @@ impl OpnsenseService {
     /// Objet par uuid, champs « select » aplatis (sauf `raw`) et secrets masqués.
     pub async fn get(&self, kind: KindId, uuid: &str, raw: bool) -> Result<Value, ServiceError> {
         let spec = kind.spec();
+        if spec.singleton {
+            return self.settings_get(spec, uuid, raw).await;
+        }
         let current = self.fetch(spec, uuid).await?;
         let shown = if raw { current } else { item::flatten_with(&current, &|f| spec.separator(f)) };
         Ok(self.redactor.redact_fields(&shown, &spec.secret_fields))
@@ -452,7 +457,11 @@ impl OpnsenseService {
         Catalog::embedded()
             .is_safe_read(path.module(), path.controller(), path.command())
             .map_err(ServiceError::InvalidInput)?;
-        Ok(self.redactor.redact(&self.api.get(&path).await?))
+        let resp = self.api.get(&path).await?;
+        if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
+            return Ok(self.redactor.redact_config_diff(&resp));
+        }
+        Ok(self.redactor.redact(&resp))
     }
 
     /// Recherche générique en lecture (POST `search*`/`query*`, lecteur de journaux), paginée côté serveur par 50.
@@ -1119,6 +1128,9 @@ impl OpnsenseService {
         confirmer: &dyn Confirmer,
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
+        if spec.singleton {
+            return self.settings_update(spec, uuid, patch, dry_run, confirmer).await;
+        }
         spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
         let (patch, ignored_fields) = Self::prepare_patch(spec, &patch)?;
         if !dry_run {
@@ -1808,6 +1820,12 @@ impl OpnsenseService {
         for op in &ops {
             let s = op.kind().spec();
             self.ensure_writable(s)?;
+            if s.singleton {
+                return Err(ServiceError::InvalidInput(format!(
+                    "{} : réglages globaux, modifiables par update unitaire seulement (hors lot)",
+                    s.id
+                )));
+            }
             if Self::target(s) != target {
                 return Err(ServiceError::InvalidInput(format!(
                     "un lot ne vise qu'une cible d'apply : {} ({}) et {} ({})",

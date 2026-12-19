@@ -74,9 +74,9 @@ pub struct SearchArgs {
 pub struct GetArgs {
     /// Type d'objet (voir list_kinds)
     pub kind: KindId,
-    /// uuid de l'objet (colonne uuid de search)
+    /// uuid de l'objet (colonne uuid de search) ; omis pour un kind « settings » (réglages globaux)
     #[schemars(regex(pattern = ID_PATTERN))]
-    pub uuid: String,
+    pub uuid: Option<String>,
     /// Renvoie la forme brute OPNsense (options de select détaillées)
     #[serde(default)]
     pub raw: bool,
@@ -99,10 +99,10 @@ pub struct CreateArgs {
 pub struct UpdateArgs {
     /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
-    /// uuid de l'objet à modifier
+    /// uuid de l'objet à modifier ; omis pour un kind « settings » (réglages globaux, champs pointés)
     #[schemars(regex(pattern = UUID_PATTERN))]
-    pub uuid: String,
-    /// Champs à modifier uniquement (patch partiel ; conteneurs : nom pointé ou objet)
+    pub uuid: Option<String>,
+    /// Champs à modifier uniquement (patch partiel ; conteneurs et réglages : nom pointé ou objet)
     pub item: JsonObject,
     /// Calcule le diff sans rien écrire
     #[serde(default)]
@@ -383,11 +383,15 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Lit un objet par uuid. Les selects sont aplatis (clés sélectionnées) sauf raw=true ; secrets masqués.",
+        description = "Lit un objet par uuid (sans uuid pour un kind « settings » : réglages globaux en champs pointés). Les selects sont aplatis (clés sélectionnées) sauf raw=true ; secrets masqués.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn get(&self, Parameters(a): Parameters<GetArgs>) -> Result<CallToolResult, McpError> {
-        respond(self.svc.get(a.kind, &a.uuid, a.raw).await)
+        let uuid = a.uuid.unwrap_or_default();
+        if uuid.is_empty() && !a.kind.spec().singleton {
+            return invalid(format!("uuid requis pour {}", a.kind));
+        }
+        respond(self.svc.get(a.kind, &uuid, a.raw).await)
     }
 
     #[tool(
@@ -409,7 +413,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff. dry_run=true pour seulement voir le diff. Sauvegarde automatique avant écriture ; actif après apply.",
+        description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff. dry_run=true pour seulement voir le diff. Kind « settings » : sans uuid, champs pointés de get, confirmation de l'utilisateur humain. Sauvegarde automatique avant écriture ; actif après apply.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn update(
@@ -417,11 +421,14 @@ impl OpnsenseMcp {
         round: ToolRound,
         Parameters(a): Parameters<UpdateArgs>,
     ) -> Result<CallToolResponse, McpError> {
-        if let Err(r) = check_uuid(&a.uuid) {
+        let uuid = a.uuid.unwrap_or_default();
+        if !(a.kind.spec().singleton && uuid.is_empty())
+            && let Err(r) = check_uuid(&uuid)
+        {
             return r.map(Into::into);
         }
         let gate = self.gate(&round);
-        gate.respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run, gate.confirmer()).await)
+        gate.respond(self.svc.update(a.kind, &uuid, a.item, a.dry_run, gate.confirmer()).await)
     }
 
     #[tool(

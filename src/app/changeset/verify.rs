@@ -33,7 +33,9 @@ pub(crate) async fn fetch_raw(
     let (Some(crud), Some(path)) = (spec.crud.as_ref(), spec.crud_path(CrudVerb::Get)) else {
         return Err(ApiError::InvalidPath(format!("{} est en lecture seule", spec.id)));
     };
-    let resp = api.get(&path.arg(uuid)?).await?;
+    // Kind « settings » : get sans argument (uuid fictif).
+    let path = if spec.singleton { path } else { path.arg(uuid)? };
+    let resp = api.get(&path).await?;
     Ok(match resp.get(crud.body_key.as_str()) {
         Some(v @ Value::Object(m)) if !m.is_empty() => Some(v.clone()),
         _ => None,

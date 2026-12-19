@@ -3,7 +3,10 @@
 //! Ordre de décision de [`classify`] :
 //! 1. lecteur de journaux `diagnostics/log` (effacement interdit, lecture par `api_search`) et flux `stream*` (interdits) ;
 //! 2. endpoint absent du catalogue : refusé ;
-//! 3. première règle de [`RULES`] qui correspond (`*` = n'importe quel segment) ;
+//! 3. lectures autorisées d'un contrôleur exclu (liste des sauvegardes) : renvoyées vers `api_get` ; puis règle
+//!    applicable ([`find_rule`], `*` = n'importe quel segment) : la règle d'un domaine (`overrides::DOMAINS`) précise
+//!    la règle centrale de [`RULES`] sans pouvoir l'assouplir ni ouvrir seule un endpoint exclu (sauf exception
+//!    `relax` documentée) ;
 //! 4. module ou chemin exclus des lectures (auth, sauvegardes, générateurs de clés…) : interdit ;
 //! 5. endpoint CRUD ou d'application d'un kind du registre : renvoi vers search/get/create/update/delete/toggle/apply ;
 //! 6. lecture reconnue : renvoi vers `api_get`/`api_search` ;
@@ -200,6 +203,9 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
+    if Catalog::is_read_exception(path.module(), path.controller(), path.command()) {
+        return Err(format!("{path} est une lecture : utiliser api_get"));
+    }
     if let Some((r, central)) = find_rule(path) {
         // Une règle de domaine seule n'ouvre pas un endpoint exclu (sauf exception explicite).
         if !central && r.relax.is_none() && Catalog::is_denied(path.module(), path.controller(), path.command()) {

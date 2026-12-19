@@ -25,9 +25,10 @@ use crate::opnsense::ApiPath;
 
 mod dns_dhcp;
 mod firewall;
+pub mod system;
 
 /// Domaines enregistrés : une ligne par fichier `overrides/<domaine>.rs`.
-pub const DOMAINS: &[Domain] = &[firewall::DOMAIN, dns_dhcp::DOMAIN];
+pub const DOMAINS: &[Domain] = &[firewall::DOMAIN, dns_dhcp::DOMAIN, system::DOMAIN];
 
 /// Contrôle des paramètres d'une action : `None` = action hors du domaine, `Some(Err)` = refus avant confirmation.
 pub type BodyCheck = fn(&ApiPath, Option<&Map<String, Value>>) -> Option<Result<(), String>>;
@@ -40,6 +41,8 @@ pub struct Domain {
     pub overrides: &'static [Override],
     /// Kinds écrits à la main, ajoutés après [`MANUAL`].
     pub manual: &'static [ManualKind],
+    /// Kinds « settings » (modèle unique d'un contrôleur, get/update sans uuid).
+    pub settings: &'static [SettingsKind],
     /// Règles d'actions : précisent `actions::RULES` sans pouvoir l'assouplir (voir `actions::find_rule`).
     pub rules: &'static [Rule],
     /// Contrôle des paramètres des actions du domaine, avant toute confirmation.
@@ -48,7 +51,7 @@ pub struct Domain {
 
 impl Domain {
     pub const fn new(name: &'static str) -> Self {
-        Self { name, overrides: &[], manual: &[], rules: &[], check_body: None }
+        Self { name, overrides: &[], manual: &[], settings: &[], rules: &[], check_body: None }
     }
 }
 
@@ -62,6 +65,11 @@ pub fn all_manual() -> impl Iterator<Item = &'static ManualKind> {
     MANUAL.iter().chain(DOMAINS.iter().flat_map(|d| d.manual))
 }
 
+/// Kinds « settings » de tous les domaines.
+pub fn all_settings() -> impl Iterator<Item = &'static SettingsKind> {
+    DOMAINS.iter().flat_map(|d| d.settings)
+}
+
 /// Règles d'action des domaines, dans l'ordre de [`DOMAINS`].
 pub fn domain_rules() -> impl Iterator<Item = &'static Rule> {
     DOMAINS.iter().flat_map(|d| d.rules)
@@ -70,6 +78,26 @@ pub fn domain_rules() -> impl Iterator<Item = &'static Rule> {
 /// Contrôles de paramètres d'actions des domaines.
 pub fn body_checks() -> impl Iterator<Item = BodyCheck> {
     DOMAINS.iter().filter_map(|d| d.check_body)
+}
+
+/// Kind « settings » : le modèle unique d'un contrôleur (`module/controller/get` et `set` hérités
+/// d'ApiMutableModelControllerBase, enveloppe `internalModelName`). Lu par `get` sans uuid (champs pointés,
+/// collections résumées), modifié par `update` sans uuid : set partiel, diff, confirmation de l'humain.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsKind {
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub description: &'static str,
+    pub module: &'static str,
+    pub controller: &'static str,
+    /// `internalModelName` du contrôleur (clé d'enveloppe de get/set).
+    pub body_key: &'static str,
+    /// `module/controller/command` ou vide.
+    pub apply: &'static str,
+    /// Risque de l'apply imposé (sinon dérivé du module).
+    pub apply_risk: Option<Risk>,
+    pub secret_fields: &'static [&'static str],
+    pub notes: &'static [&'static str],
 }
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).

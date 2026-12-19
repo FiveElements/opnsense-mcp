@@ -1,0 +1,525 @@
+//! Domaine système de bout en bout sur un faux OPNsense : chaque kind (search, get, create en dry_run avec diff,
+//! update, delete confirmé, toggle, apply), kinds « settings », sauvegardes, firmware et diagnostics.
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use pretty_assertions::assert_eq;
+use serde_json::{Map, Value, json};
+
+use super::*;
+use crate::{
+    backup::memory::MemoryBackupStore,
+    domain::{
+        actions::ActionRisk,
+        kinds::{Apply, KindId, Risk, ToggleMode},
+        overrides,
+    },
+    opnsense::fake::FakeApi,
+};
+
+const XML: &str = "<?xml version=\"1.0\"?><opnsense></opnsense>";
+const UUID: &str = "11111111-2222-3333-4444-555555555555";
+const SYSTEM_MODULES: &[&str] = &[
+    "interfaces",
+    "routes",
+    "routing",
+    "cron",
+    "syslog",
+    "monit",
+    "trust",
+    "core",
+    "dyndns",
+    "wol",
+    "captiveportal",
+    "ids",
+    "trafficshaper",
+    "diagnostics",
+    "hostdiscovery",
+];
+
+struct Human {
+    answer: Confirmation,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Human {
+    fn says(answer: Confirmation) -> Self {
+        Self { answer, asked: Mutex::new(vec![]) }
+    }
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Confirmer for Human {
+    async fn confirm(&self, message: &str) -> Confirmation {
+        self.asked.lock().unwrap().push(message.into());
+        self.answer.clone()
+    }
+}
+
+fn service(api: FakeApi) -> (OpnsenseService, Arc<FakeApi>, Arc<MemoryBackupStore>) {
+    let api = Arc::new(api.with_defaults().on("core/backup/download/this", json!(XML)));
+    let backups = Arc::new(MemoryBackupStore::default());
+    let svc =
+        OpnsenseService::new(api.clone(), backups.clone(), ServicePolicy { allow_writes: true, redact_pubkeys: false });
+    (svc, api, backups)
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn system_kinds() -> Vec<KindId> {
+    KindId::all().filter(|k| SYSTEM_MODULES.contains(&k.spec().module.as_str())).collect()
+}
+
+fn posts(api: &FakeApi) -> Vec<String> {
+    api.paths().into_iter().filter(|p| p.starts_with("POST")).collect()
+}
+
+/// Faux OPNsense pour un kind CRUD : recherche, lecture (avec un secret), set, del, toggle, apply.
+fn crud_api(k: KindId) -> FakeApi {
+    let s = k.spec();
+    let crud = s.crud.as_ref().unwrap();
+    let base = format!("{}/{}", s.module, s.controller);
+    let mut api = FakeApi::new().on(
+        &format!("{base}/{}/{UUID}", crud.get),
+        json!({ crud.body_key.as_str(): {"description": "old", "enabled": "1", "password": "hunter2"} }),
+    );
+    if let Some(search) = &s.search_command {
+        api = api.on(
+            &format!("{base}/{search}"),
+            json!({"rows": [{"uuid": UUID, "description": "old", "password": "hunter2"}], "total": 1}),
+        );
+    }
+    for (cmd, resp) in [(&crud.set, json!({"result": "saved"})), (&crud.del, json!({"result": "deleted"}))] {
+        if let Some(c) = cmd {
+            api = api.on(&format!("{base}/{c}/{UUID}"), resp);
+        }
+    }
+    if let Some(t) = &crud.toggle {
+        api = api.on(&format!("{base}/{}/{UUID}/0", t.command), json!({"result": "Disabled", "changed": true}));
+    }
+    if let Some(add) = &crud.add {
+        api = api.on(&format!("{base}/{add}"), json!({"result": "saved", "uuid": UUID}));
+    }
+    if let Apply::Reconfigure(e) = &s.apply {
+        api = api.on(&e.to_string(), json!({"status": "ok"}));
+    }
+    api
+}
+
+#[tokio::test]
+async fn every_system_kind_round_trips() {
+    let kinds: Vec<KindId> =
+        system_kinds().into_iter().filter(|k| k.spec().crud.is_some() && !k.spec().singleton).collect();
+    assert!(kinds.len() >= 30, "{}", kinds.len());
+    for k in kinds {
+        let s = k.spec();
+        let crud = s.crud.as_ref().unwrap();
+        let (svc, api, backups) = service(crud_api(k));
+        let human = Human::says(Confirmation::Approved);
+
+        // search : secrets masqués
+        if s.search_command.is_some() {
+            let page = svc.search(k, &SearchOptions::default()).await.unwrap();
+            assert_eq!(page.rows[0]["password"], "<set>", "{k}");
+            assert_eq!(api.calls().last().unwrap().body.as_ref().unwrap()["rowCount"], 50, "{k}");
+        }
+        // get : secrets masqués
+        let item = svc.get(k, UUID, false).await.unwrap();
+        assert_eq!(item["description"], "old", "{k}");
+        assert_eq!(item["password"], "<set>", "{k}");
+        assert!(!item.to_string().contains("hunter2"), "{k}");
+
+        // create en dry_run : diff, aucun appel
+        if crud.add.is_some() {
+            let before = api.calls().len();
+            let out = svc.create(k, obj(json!({"description": "new", "password": "pw"})), true, &human).await.unwrap();
+            assert!(out.dry_run, "{k}");
+            assert_eq!(out.changes.len(), 2, "{k}");
+            assert!(out.changes.iter().any(|c| c.field == "password" && !c.after.contains("pw")), "{k}");
+            assert_eq!(api.calls().len(), before, "{k} : dry_run sans appel");
+        }
+
+        // update : diff, confirmation si critical_writes, sauvegarde puis set enveloppé
+        let asked = human.asked().len();
+        let out = svc.update(k, UUID, obj(json!({"description": "new"})), false, &human).await.unwrap();
+        assert_eq!(out.changes.len(), 1, "{k}");
+        assert_eq!(human.asked().len(), asked + usize::from(s.critical_writes), "{k}");
+        let set = api
+            .calls()
+            .into_iter()
+            .rev()
+            .find(|c| c.path.ends_with(&format!("{}/{UUID}", crud.set.as_deref().unwrap())))
+            .unwrap();
+        assert_eq!(set.body.as_ref().unwrap()[crud.body_key.as_str()]["description"], "new", "{k}");
+        assert!(out.backup.is_some(), "{k}");
+
+        // toggle : désactiver demande toujours une confirmation
+        if let Some(t) = &crud.toggle {
+            assert_eq!(t.mode, ToggleMode::Target, "{k}");
+            let asked = human.asked().len();
+            svc.toggle(k, UUID, Some(false), &human).await.unwrap();
+            assert_eq!(human.asked().len(), asked + 1, "{k}");
+        }
+
+        // delete : toujours confirmé
+        let asked = human.asked().len();
+        let out = svc.delete(k, UUID, &human).await.unwrap();
+        assert_eq!(out.action, "delete", "{k}");
+        assert_eq!(human.asked().len(), asked + 1, "{k}");
+        assert!(human.asked().last().unwrap().contains("Supprimer"), "{k}");
+        // la collection relue avant l'apply ne contient plus l'objet supprimé (sinon refus pour dérive)
+        if let Some(search) = &s.search_command {
+            api.set(&format!("{}/{}/{search}", s.module, s.controller), json!({"rows": [], "total": 0}));
+        }
+
+        // apply : confirmé (renforcé pour les modules critiques) ; rien à appliquer pour trust et wol
+        let asked = human.asked().len();
+        match &s.apply {
+            Apply::Reconfigure(e) => {
+                let out = svc.apply(k, &human).await.unwrap();
+                assert_eq!(out.status, "applied", "{k}");
+                assert_eq!(posts(&api).last().unwrap(), &format!("POST {e}"), "{k}");
+                let msg = human.asked().last().unwrap().clone();
+                assert_eq!(human.asked().len(), asked + 1, "{k}");
+                assert_eq!(msg.contains("OPÉRATION CRITIQUE"), s.apply_risk == Risk::Critical, "{k} : {msg}");
+            }
+            _ => assert!(matches!(svc.apply(k, &human).await, Err(ServiceError::InvalidInput(_))), "{k}"),
+        }
+        assert!(!backups.stored.lock().unwrap().is_empty(), "{k}");
+        assert!(!format!("{:?}", api.calls()).contains("<set>"), "{k} : jamais de masque renvoyé à OPNsense");
+    }
+}
+
+#[tokio::test]
+async fn critical_writes_declined_touch_nothing() {
+    for k in ["interfaces.vlan", "routes.static", "routing.gateway", "trust.cert", "core.tunable"] {
+        let k = KindId::of(k);
+        let (svc, api, backups) = service(crud_api(k));
+        let no = Human::says(Confirmation::Declined);
+        let err = svc.update(k, UUID, obj(json!({"description": "x"})), false, &no).await.unwrap_err();
+        assert!(matches!(err, ServiceError::Declined), "{k}");
+        assert!(matches!(svc.delete(k, UUID, &no).await, Err(ServiceError::Declined)), "{k}");
+        assert!(posts(&api).is_empty(), "{k}");
+        assert!(backups.stored.lock().unwrap().is_empty(), "{k}");
+        // MRTR : premier tour différé, rien n'est modifié
+        let later = Human::says(Confirmation::Deferred);
+        assert!(matches!(
+            svc.apply(k, &later).await,
+            Err(ServiceError::ConfirmationPending) | Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(posts(&api).is_empty(), "{k}");
+    }
+}
+
+#[tokio::test]
+async fn cron_update_keeps_command_and_parameters() {
+    let api = FakeApi::new()
+        .on(
+            &format!("cron/settings/get_job/{UUID}"),
+            json!({"job": {"origin": "IDS", "command": {"ids.update": {"value": "Update IDS", "selected": 1}}, "parameters": "", "description": "ids"}}),
+        )
+        .on(&format!("cron/settings/set_job/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api);
+    svc.update(KindId::of("cron.job"), UUID, obj(json!({"hours": "3"})), false, &Human::says(Confirmation::Approved))
+        .await
+        .unwrap();
+    assert_eq!(
+        api.calls().last().unwrap().body,
+        Some(json!({"job": {"hours": "3", "command": "ids.update", "parameters": ""}}))
+    );
+}
+
+#[tokio::test]
+async fn read_only_system_kinds_search_and_refuse_writes() {
+    for (k, path) in [
+        ("interfaces.overview", "interfaces/overview/interfaces_info"),
+        ("ids.rule", "ids/settings/search_installed_rules"),
+        ("ids.alert", "ids/service/query_alerts"),
+    ] {
+        let api = FakeApi::new().on(path, json!({"rows": [{"sid": 1, "msg": "m"}], "total": 1}));
+        let (svc, api, _) = service(api);
+        let k = KindId::of(k);
+        let page = svc.search(k, &SearchOptions::default()).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(api.calls()[0].body.as_ref().unwrap()["rowCount"], 50);
+        assert!(matches!(svc.get(k, UUID, false).await, Err(ServiceError::ReadOnlyKind(_))));
+        let human = Human::says(Confirmation::Approved);
+        assert!(svc.create(k, obj(json!({"a": "b"})), false, &human).await.is_err());
+        assert!(svc.delete(k, UUID, &human).await.is_err());
+        assert!(human.asked().is_empty());
+        assert_eq!(api.calls().len(), 1);
+    }
+}
+
+// ---------- kinds « settings » ----------
+
+fn settings_api(k: KindId) -> FakeApi {
+    let s = k.spec();
+    let crud = s.crud.as_ref().unwrap();
+    let base = format!("{}/{}", s.module, s.controller);
+    let mut api = FakeApi::new()
+        .on(
+            &format!("{base}/get"),
+            json!({ crud.body_key.as_str(): {
+                "general": {
+                    "enabled": "1",
+                    "password": "hunter2",
+                    "mode": {"a": {"value": "A", "selected": 1}, "b": {"value": "B", "selected": 0}}
+                },
+                "items": {"item": {UUID: {"name": "x"}}}
+            }, "duids": {"x": "y"}}),
+        )
+        .on(&format!("{base}/set"), json!({"result": "saved"}));
+    if let Apply::Reconfigure(e) = &s.apply {
+        api = api.on(&e.to_string(), json!({"status": "ok"}));
+    }
+    api
+}
+
+#[tokio::test]
+async fn every_settings_kind_reads_diffs_confirms_and_applies() {
+    let kinds: Vec<KindId> = overrides::all_settings().map(|s| KindId::of(s.id)).collect();
+    assert!(kinds.len() >= 8);
+    for k in kinds {
+        let s = k.spec();
+        let crud = s.crud.as_ref().unwrap();
+        let (svc, api, backups) = service(settings_api(k));
+        let human = Human::says(Confirmation::Approved);
+
+        // lecture : champs pointés, selects aplatis, secrets masqués, collections résumées
+        let got = svc.get(k, "", false).await.unwrap();
+        assert_eq!(got["fields"]["general.enabled"], "1", "{k}");
+        assert_eq!(got["fields"]["general.mode"], "a", "{k}");
+        assert_eq!(got["fields"]["general.password"], "<set>", "{k}");
+        assert_eq!(got["collections"]["items.item"], 1, "{k}");
+        assert!(!got.to_string().contains("hunter2"), "{k}");
+        let raw = svc.get(k, "", true).await.unwrap();
+        assert!(raw["fields"]["items"].get("item").is_none(), "{k} : collections hors forme brute");
+        assert!(matches!(svc.get(k, UUID, false).await, Err(ServiceError::InvalidInput(_))), "{k}");
+
+        // dry_run : diff sans écriture ni confirmation
+        let before = api.calls().len();
+        let out =
+            svc.update(k, "", obj(json!({"general.enabled": false, "general.mode": "a"})), true, &human).await.unwrap();
+        assert_eq!(out.changes.len(), 1, "{k}");
+        assert_eq!(out.changes[0].before.as_deref(), Some("1"), "{k}");
+        assert_eq!(out.changes[0].after, "0", "{k}");
+        assert!(human.asked().is_empty(), "{k}");
+        assert!(posts(&api).is_empty(), "{k}");
+        assert_eq!(api.calls().len(), before + 1, "{k}");
+
+        // clé inconnue ou dans une collection : refus (setNodes créerait un élément)
+        for bad in ["general.nope", "items.item.x", "items"] {
+            let err = svc.update(k, "", obj(json!({ bad: "1" })), false, &human).await.unwrap_err();
+            assert!(matches!(err, ServiceError::InvalidInput(_)), "{k} {bad}");
+        }
+        assert!(posts(&api).is_empty() && human.asked().is_empty(), "{k}");
+
+        // refus de l'humain : rien d'écrit
+        let no = Human::says(Confirmation::Declined);
+        let err = svc.update(k, "", obj(json!({"general.enabled": "0"})), false, &no).await.unwrap_err();
+        assert!(matches!(err, ServiceError::Declined), "{k}");
+        assert!(posts(&api).is_empty() && backups.stored.lock().unwrap().is_empty(), "{k}");
+
+        // accord : confirmation avec le diff, sauvegarde, set partiel imbriqué
+        let out = svc
+            .update(k, "", obj(json!({"general.enabled": "0", "general.password": "n3wpass"})), false, &human)
+            .await
+            .unwrap();
+        let msg = human.asked()[0].clone();
+        assert!(msg.contains("general.enabled : 1 → 0"), "{k} : {msg}");
+        assert!(!msg.contains("n3wpass") && !msg.contains("hunter2"), "{k} : {msg}");
+        assert!(out.backup.is_some() && out.next_step.contains("apply"), "{k}");
+        assert_eq!(
+            api.calls().last().unwrap().body,
+            Some(json!({ crud.body_key.as_str(): {"general": {"enabled": "0", "password": "n3wpass"}} })),
+            "{k}"
+        );
+        assert!(!serde_json::to_string(&out).unwrap().contains("n3wpass"), "{k}");
+
+        // apply confirmé
+        let out = svc.apply(k, &human).await.unwrap();
+        assert_eq!(out.status, "applied", "{k}");
+        assert_eq!(human.asked().len(), 2, "{k}");
+
+        // pas de recherche, création, suppression ni toggle
+        assert!(svc.search(k, &SearchOptions::default()).await.is_err(), "{k}");
+        assert!(svc.create(k, obj(json!({"a": "b"})), false, &human).await.is_err(), "{k}");
+        assert!(svc.delete(k, "", &human).await.is_err(), "{k}");
+        assert!(svc.toggle(k, UUID, None, &human).await.is_err(), "{k}");
+        assert_eq!(human.asked().len(), 2, "{k}");
+    }
+}
+
+#[tokio::test]
+async fn settings_require_write_permission_but_not_for_dry_run() {
+    let k = KindId::of("syslog.settings");
+    let api = Arc::new(settings_api(k).on("core/backup/download/this", json!(XML)));
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: false, redact_pubkeys: false },
+    );
+    let human = Human::says(Confirmation::Approved);
+    assert!(svc.update(k, "", obj(json!({"general.enabled": "0"})), true, &human).await.is_ok());
+    let err = svc.update(k, "", obj(json!({"general.enabled": "0"})), false, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::WritesDisabled));
+    assert!(human.asked().is_empty());
+}
+
+/// Réglages et changeset : empreinte des champs avant l'écriture, pre-image limitée aux champs modifiés,
+/// restaurée par rollback_pending (set partiel sans uuid) ; une modification extérieure refuse l'apply.
+#[tokio::test]
+async fn settings_update_is_journaled_and_can_be_restored() {
+    let k = KindId::of("syslog.settings");
+    let s = k.spec();
+    let key = s.crud.as_ref().unwrap().body_key.clone();
+    let (svc, api, backups) = service(settings_api(k));
+    let human = Human::says(Confirmation::Approved);
+    svc.update(k, "", obj(json!({"general.enabled": "0"})), false, &human).await.unwrap();
+    assert_eq!(backups.pinned.lock().unwrap().len(), 1, "sauvegarde de référence protégée");
+    let out = svc.rollback_pending(k, &human).await.unwrap();
+    assert_eq!(out.status, "not_loaded", "{out:?}");
+    let restore = api.calls().into_iter().filter(|c| c.path == format!("{}/{}/set", s.module, s.controller)).last();
+    assert_eq!(
+        restore.unwrap().body,
+        Some(json!({ key.as_str(): {"general": {"enabled": "1"}} })),
+        "seuls les champs modifiés sont restaurés"
+    );
+    assert!(backups.pinned.lock().unwrap().is_empty(), "changeset fermé");
+
+    // dérive : un autre compte change un autre champ entre l'écriture et l'apply
+    let (svc, api, _) = service(settings_api(k));
+    svc.update(k, "", obj(json!({"general.enabled": "0"})), false, &human).await.unwrap();
+    api.set(
+        &format!("{}/{}/get", s.module, s.controller),
+        json!({ key.as_str(): {"general": {"enabled": "0", "password": "autre", "mode": "b"}} }),
+    );
+    let err = svc.apply(k, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Stale { .. }), "{err}");
+}
+
+// ---------- sauvegardes, firmware, diagnostics, trust ----------
+
+#[tokio::test]
+async fn backups_list_and_masked_diff_are_readable_but_not_downloads() {
+    let api = FakeApi::new()
+        .on(
+            "core/backup/backups/this",
+            json!({"items": [{"time": "1797673979.33", "description": "/api/x made changes", "username": "root", "filesize": 1, "id": "config-1.xml"}]}),
+        )
+        .on(
+            "core/backup/diff/this/config-1.xml/config-2.xml",
+            json!({"items": ["-  &lt;password&gt;hunter2&lt;/password&gt;", "+  &lt;password&gt;s3cret&lt;/password&gt;", " &lt;hostname&gt;fw&lt;/hostname&gt;"]}),
+        );
+    let (svc, api, _) = service(api);
+    let list = svc.api_get("core/backup/backups/this").await.unwrap();
+    assert_eq!(list["items"][0]["id"], "config-1.xml");
+    let diff = svc.api_get("core/backup/diff/this/config-1.xml/config-2.xml").await.unwrap();
+    assert_eq!(
+        diff["items"],
+        json!(["-  <password><set></password>", "+  <password><set></password>", " <hostname>fw</hostname>"])
+    );
+    assert!(!diff.to_string().contains("hunter2") && !diff.to_string().contains("s3cret"));
+    for refused in ["core/backup/download/this", "core/backup/delete_backup/config-1.xml"] {
+        assert!(svc.api_get(refused).await.is_err(), "{refused}");
+    }
+    assert_eq!(api.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn backup_restore_is_critical_and_needs_the_human() {
+    let api = FakeApi::new().on("core/backup/revert_backup/config-1.xml", json!({"status": "reverted"}));
+    let (svc, api, _) = service(api);
+    let no = Human::says(Confirmation::Declined);
+    let err = svc.action("core/backup/revert_backup/config-1.xml", None, false, &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined));
+    assert!(no.asked()[0].starts_with("ACTION CRITIQUE"), "{}", no.asked()[0]);
+    assert!(api.calls().is_empty());
+    let out = svc
+        .action("core/backup/revert_backup/config-1.xml", None, false, &Human::says(Confirmation::Approved))
+        .await
+        .unwrap();
+    assert_eq!(out.risk, ActionRisk::Critical);
+    assert!(out.backup.is_some(), "sauvegarde avant restauration");
+}
+
+#[tokio::test]
+async fn firmware_reads_are_free_updates_and_reboot_are_critical() {
+    let api = FakeApi::new()
+        .on("core/firmware/check", json!({"status": "ok", "msg_uuid": "m"}))
+        .on("core/firmware/status", json!({"status": "none", "updates": []}))
+        .on("core/firmware/changelog/26.7.11", json!({"html": "x"}))
+        .on("core/firmware/info", json!({"product": {"product_version": "26.7.11"}}))
+        .on("core/firmware/upgradestatus", json!({"status": "done"}));
+    let (svc, api, _) = service(api);
+    let nobody = Human::says(Confirmation::Declined);
+    for p in ["core/firmware/check", "core/firmware/status", "core/firmware/changelog/26.7.11"] {
+        let out = svc.action(p, None, false, &nobody).await.unwrap();
+        assert_eq!(out.risk, ActionRisk::None, "{p}");
+    }
+    assert!(nobody.asked().is_empty());
+    svc.api_get("core/firmware/info").await.unwrap();
+    svc.api_get("core/firmware/upgradestatus").await.unwrap();
+    for p in ["core/firmware/update", "core/firmware/upgrade", "core/firmware/reboot", "core/system/reboot"] {
+        let err = svc.action(p, None, false, &nobody).await.unwrap_err();
+        assert!(matches!(err, ServiceError::Declined), "{p}");
+        assert!(nobody.asked().last().unwrap().starts_with("ACTION CRITIQUE"), "{p}");
+    }
+    assert!(svc.action("core/firmware/poweroff", None, false, &nobody).await.is_err());
+    assert!(posts(&api).iter().all(|p| !p.contains("update") && !p.contains("upgrade") && !p.contains("reboot")));
+}
+
+#[tokio::test]
+async fn system_diagnostics_are_plain_reads() {
+    let paths = [
+        "diagnostics/activity/get_activity",
+        "diagnostics/system/memory",
+        "diagnostics/system/system_disk",
+        "diagnostics/system/system_temperature",
+        "diagnostics/system/system_resources",
+        "routes/gateway/status",
+        "interfaces/overview/interfaces_info",
+        "syslog/service/stats",
+        "monit/status/get",
+        "trust/ca/ca_list",
+    ];
+    let api = paths.iter().fold(FakeApi::new(), |a, p| a.on(p, json!({"ok": 1, "secret": "x"})));
+    let (svc, api, _) = service(api);
+    for p in paths {
+        let v = svc.api_get(p).await.unwrap();
+        assert_eq!(v["secret"], "<set>", "{p}");
+    }
+    assert_eq!(api.calls().len(), paths.len());
+}
+
+#[tokio::test]
+async fn private_keys_are_never_exported() {
+    let api = FakeApi::new().on(
+        &format!("trust/cert/get/{UUID}"),
+        json!({"cert": {
+            "descr": "webgui",
+            "crt_payload": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            "prv_payload": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----",
+            "prv": "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t"
+        }}),
+    );
+    let (svc, api, _) = service(api);
+    let cert = svc.get(KindId::of("trust.cert"), UUID, false).await.unwrap();
+    assert_eq!(cert["prv_payload"], "<set>");
+    assert_eq!(cert["prv"], "<set>");
+    assert!(!cert.to_string().contains("MIIE"));
+    let yes = Human::says(Confirmation::Approved);
+    for p in [format!("trust/cert/generate_file/{UUID}/prv"), format!("trust/ca/generate_file/{UUID}/pkcs12")] {
+        let err = svc.action(&p, None, false, &yes).await.unwrap_err();
+        assert!(err.to_string().contains("jamais"), "{p}: {err}");
+        assert!(svc.api_get(&p).await.is_err());
+    }
+    assert!(yes.asked().is_empty());
+    assert_eq!(api.calls().len(), 1);
+}

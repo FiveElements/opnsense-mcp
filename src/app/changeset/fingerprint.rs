@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     app::ServiceError,
-    domain::kinds::KindSpec,
+    domain::kinds::{CrudVerb, KindSpec},
     opnsense::{ApiPath, OpnsenseApi},
 };
 
@@ -38,12 +38,30 @@ pub fn read_total(resp: &Value) -> Option<u64> {
 
 /// Toutes les lignes d'une collection, par pages de [`FETCH_CHUNK`] ; refuse une lecture incomplète.
 pub async fn fetch_collection(api: &dyn OpnsenseApi, spec: &'static KindSpec) -> Result<Vec<Value>, ServiceError> {
+    if spec.singleton {
+        return fetch_settings(api, spec).await;
+    }
     // Sans commande de recherche, la collection ne peut pas être relue : pas d'empreinte possible.
     let path = spec.search_path().ok_or_else(|| ServiceError::IncompleteListing {
         kind: spec.id.as_str(),
         detail: "pas de commande de recherche : collection illisible".into(),
     })?;
     fetch_all(api, spec.id.as_str(), &path).await
+}
+
+/// Kind « settings » : une ligne par champ feuille pointé (`{"uuid": "general.enabled", "value": "1"}`), pour qu'une
+/// modification extérieure d'un autre champ que les nôtres soit une dérive ; les collections du modèle ont leur
+/// propre kind et leur propre empreinte.
+async fn fetch_settings(api: &dyn OpnsenseApi, spec: &'static KindSpec) -> Result<Vec<Value>, ServiceError> {
+    let unreadable = |detail: &str| ServiceError::IncompleteListing { kind: spec.id.as_str(), detail: detail.into() };
+    let (Some(crud), Some(path)) = (spec.crud.as_ref(), spec.crud_path(CrudVerb::Get)) else {
+        return Err(unreadable("réglages sans commande get"));
+    };
+    let resp = api.get(&path).await?;
+    let model = resp.get(crud.body_key.as_str()).filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
+    let model = model.ok_or_else(|| unreadable("réponse sans modèle"))?;
+    let (fields, _) = crate::app::service::settings::split_settings(model, &|f| spec.separator(f));
+    Ok(fields.into_iter().map(|(field, value)| json!({"uuid": field, "value": value})).collect())
 }
 
 pub(crate) async fn fetch_all(
