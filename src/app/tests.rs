@@ -3,10 +3,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pretty_assertions::assert_eq;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::{backup::memory::MemoryBackupStore, domain::kinds::KindId, opnsense::fake::FakeApi};
+use crate::{
+    backup::memory::MemoryBackupStore,
+    domain::{actions::ActionRisk, kinds::KindId},
+    opnsense::fake::FakeApi,
+};
 
 const XML: &str = "<?xml version=\"1.0\"?><opnsense></opnsense>";
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
@@ -58,7 +62,7 @@ async fn search_posts_paging_and_redacts_rows() {
     );
     let (svc, api, _) = service(api, false);
     let opts = SearchOptions { phrase: Some("pho".into()), rows: Some(10_000), ..Default::default() };
-    let page = svc.search(KindId::WireguardClient, &opts).await.unwrap();
+    let page = svc.search(KindId::of("wireguard.client"), &opts).await.unwrap();
     assert_eq!(page.rows, vec![json!({"uuid": "u", "name": "phone", "psk": "<set>"})]);
     assert_eq!(page.total, 1);
     assert_eq!(page.rows_per_page, 500, "borné");
@@ -77,7 +81,8 @@ async fn search_fetches_large_pages_in_chunks_of_50() {
         (0..50).map(|i| json!({"uuid": format!("u{i}"), "sort_address": 1, "eval_match": 0, "action": "pass", "%action": "Pass", "%orphan": "x"})).collect();
     let api = FakeApi::new().on("kea/leases4/search", json!({"rows": rows, "total": 120}));
     let (svc, api, _) = service(api, false);
-    let page = svc.search(KindId::KeaLease, &SearchOptions { rows: Some(120), ..Default::default() }).await.unwrap();
+    let page =
+        svc.search(KindId::of("kea.lease"), &SearchOptions { rows: Some(120), ..Default::default() }).await.unwrap();
     let pages: Vec<Value> = api.calls().iter().map(|c| c.body.clone().unwrap()["current"].clone()).collect();
     assert_eq!(pages, vec![json!(1), json!(2), json!(3)]);
     assert!(api.calls().iter().all(|c| c.body.as_ref().unwrap()["rowCount"] == 50));
@@ -93,7 +98,7 @@ async fn search_fetches_large_pages_in_chunks_of_50() {
 async fn get_flattens_selects() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, _, _) = service(api, false);
-    let item = svc.get(KindId::KeaReservation, UUID, false).await.unwrap();
+    let item = svc.get(KindId::of("kea.reservation"), UUID, false).await.unwrap();
     assert_eq!(item["subnet"], "s1");
 }
 
@@ -101,14 +106,14 @@ async fn get_flattens_selects() {
 async fn get_unknown_uuid_is_not_found() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), json!([]));
     let (svc, _, _) = service(api, false);
-    let err = svc.get(KindId::KeaReservation, UUID, false).await.unwrap_err();
+    let err = svc.get(KindId::of("kea.reservation"), UUID, false).await.unwrap_err();
     assert!(matches!(err, ServiceError::NotFound { .. }), "{err}");
 }
 
 #[tokio::test]
 async fn get_rejects_path_injection() {
     let (svc, api, _) = service(FakeApi::new(), false);
-    assert!(svc.get(KindId::KeaReservation, "../../core/backup", false).await.is_err());
+    assert!(svc.get(KindId::of("kea.reservation"), "../../core/backup", false).await.is_err());
     assert!(api.calls().is_empty());
 }
 
@@ -117,7 +122,7 @@ async fn writes_are_refused_in_read_only_mode() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, backups) = service(api, false);
     let patch = json!({"description": "TV"}).as_object().unwrap().clone();
-    let err = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap_err();
+    let err = svc.update(KindId::of("kea.reservation"), UUID, patch, false, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::WritesDisabled));
     assert!(backups.stored.lock().unwrap().is_empty());
     assert!(api.paths().iter().all(|p| p.starts_with("GET")));
@@ -128,7 +133,7 @@ async fn dry_run_update_shows_diff_without_writing() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, _) = service(api, false);
     let patch = json!({"description": "TV salon", "hostname": "tv"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, true, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("kea.reservation"), UUID, patch, true, &yes()).await.unwrap();
     assert!(out.dry_run);
     assert_eq!(out.changes.len(), 1);
     assert_eq!(out.changes[0].field, "description");
@@ -142,7 +147,7 @@ async fn update_backs_up_then_posts_wrapped_body() {
         .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}));
     let (svc, api, backups) = service(api, true);
     let patch = json!({"description": "TV"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("kea.reservation"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(
         api.paths(),
         vec![
@@ -162,7 +167,7 @@ async fn update_without_changes_is_a_no_op() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, _) = service(api, true);
     let patch = json!({"hostname": "tv"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("kea.reservation"), UUID, patch, false, &yes()).await.unwrap();
     assert!(out.changes.is_empty());
     assert_eq!(api.calls().len(), 1);
 }
@@ -175,7 +180,7 @@ async fn create_surfaces_validations() {
     );
     let (svc, _, _) = service(api, true);
     let item = json!({"hw_address": "aa:bb:cc:dd:ee:ff", "ip_address": "10.0.3.10"}).as_object().unwrap().clone();
-    let err = svc.create(KindId::KeaReservation, item, false).await.unwrap_err();
+    let err = svc.create(KindId::of("kea.reservation"), item, false, &yes()).await.unwrap_err();
     let json = err.to_json();
     assert_eq!(json["validations"]["reservation.ip_address"], "Address in use");
     assert!(err.to_string().contains("Address in use"));
@@ -186,7 +191,7 @@ async fn create_returns_uuid() {
     let api = FakeApi::new().on("unbound/settings/add_host_override", json!({"result": "saved", "uuid": "new"}));
     let (svc, api, _) = service(api, true);
     let item = json!({"hostname": "nas", "domain": "lan", "server": "10.0.0.5"}).as_object().unwrap().clone();
-    let out = svc.create(KindId::UnboundHostOverride, item, false).await.unwrap();
+    let out = svc.create(KindId::of("unbound.host_override"), item, false, &yes()).await.unwrap();
     assert_eq!(out.uuid.as_deref(), Some("new"));
     assert_eq!(api.calls().last().unwrap().body.as_ref().unwrap()["host"]["hostname"], "nas");
 }
@@ -195,7 +200,7 @@ async fn create_returns_uuid() {
 async fn create_dry_run_needs_no_write_permission() {
     let (svc, api, _) = service(FakeApi::new(), false);
     let item = json!({"name": "x"}).as_object().unwrap().clone();
-    let out = svc.create(KindId::FirewallAlias, item, true).await.unwrap();
+    let out = svc.create(KindId::of("firewall.alias"), item, true, &yes()).await.unwrap();
     assert!(out.dry_run);
     assert!(api.calls().is_empty());
 }
@@ -205,7 +210,7 @@ async fn delete_requires_user_confirmation() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, _) = service(api, true);
     let confirmer = ScriptedConfirmer::new(Confirmation::Declined);
-    let err = svc.delete(KindId::KeaReservation, UUID, &confirmer).await.unwrap_err();
+    let err = svc.delete(KindId::of("kea.reservation"), UUID, &confirmer).await.unwrap_err();
     assert!(matches!(err, ServiceError::Declined));
     assert!(confirmer.asked.lock().unwrap()[0].contains("hostname=tv"));
     assert!(api.paths().iter().all(|p| !p.contains("del_")));
@@ -216,7 +221,7 @@ async fn delete_refused_without_elicitation() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, _, _) = service(api, true);
     let confirmer = ScriptedConfirmer::new(Confirmation::Unavailable("pas d'élicitation".into()));
-    let err = svc.delete(KindId::KeaReservation, UUID, &confirmer).await.unwrap_err();
+    let err = svc.delete(KindId::of("kea.reservation"), UUID, &confirmer).await.unwrap_err();
     assert!(matches!(err, ServiceError::ConfirmationUnavailable(_)));
 }
 
@@ -226,7 +231,8 @@ async fn delete_confirmed() {
         .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
         .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
     let (svc, _, backups) = service(api, true);
-    let out = svc.delete(KindId::KeaReservation, UUID, &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap();
+    let out =
+        svc.delete(KindId::of("kea.reservation"), UUID, &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap();
     assert_eq!(out.action, "delete");
     assert_eq!(backups.stored.lock().unwrap().len(), 1);
 }
@@ -240,9 +246,9 @@ async fn toggle_with_state_and_without() {
         .on(&format!("wireguard/client/toggle_client/{UUID}"), json!({"result": "Enabled"}))
         .on(&format!("wireguard/client/toggle_client/{UUID}/1"), json!({"result": "Enabled"}));
     let (svc, api, _) = service(api, true);
-    svc.toggle(KindId::FirewallRule, UUID, Some(false), &yes()).await.unwrap();
-    svc.toggle(KindId::WireguardClient, UUID, None, &yes()).await.unwrap();
-    svc.toggle(KindId::WireguardClient, UUID, Some(true), &yes()).await.unwrap();
+    svc.toggle(KindId::of("firewall.rule"), UUID, Some(false), &yes()).await.unwrap();
+    svc.toggle(KindId::of("wireguard.client"), UUID, None, &yes()).await.unwrap();
+    svc.toggle(KindId::of("wireguard.client"), UUID, Some(true), &yes()).await.unwrap();
     let posts: Vec<String> = api.paths().into_iter().filter(|p| p.starts_with("POST")).collect();
     assert_eq!(
         posts,
@@ -257,7 +263,7 @@ async fn toggle_with_state_and_without() {
 #[tokio::test]
 async fn toggle_refused_for_kinds_without_toggle_before_backup() {
     let (svc, api, backups) = service(FakeApi::new(), true);
-    let err = svc.toggle(KindId::KeaReservation, UUID, None, &yes()).await.unwrap_err();
+    let err = svc.toggle(KindId::of("kea.reservation"), UUID, None, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::InvalidInput(_)));
     assert!(api.calls().is_empty());
     assert!(backups.stored.lock().unwrap().is_empty());
@@ -267,7 +273,7 @@ async fn toggle_refused_for_kinds_without_toggle_before_backup() {
 async fn toggle_on_automatic_rule_is_not_found_before_backup() {
     let api = FakeApi::new().on("firewall/filter/get_rule/lockout_1", json!([]));
     let (svc, api, backups) = service(api, true);
-    let err = svc.toggle(KindId::FirewallRule, "lockout_1", Some(false), &yes()).await.unwrap_err();
+    let err = svc.toggle(KindId::of("firewall.rule"), "lockout_1", Some(false), &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::NotFound { .. }));
     assert!(backups.stored.lock().unwrap().is_empty());
     assert!(api.paths().iter().all(|p| !p.contains("toggle_rule") && !p.contains("backup")));
@@ -277,7 +283,10 @@ async fn toggle_on_automatic_rule_is_not_found_before_backup() {
 async fn read_only_kinds_reject_writes() {
     let (svc, _, _) = service(FakeApi::new(), true);
     let item = json!({"a": 1}).as_object().unwrap().clone();
-    assert!(matches!(svc.create(KindId::KeaLease, item, false).await, Err(ServiceError::ReadOnlyKind("kea.lease"))));
+    assert!(matches!(
+        svc.create(KindId::of("kea.lease"), item, false, &yes()).await,
+        Err(ServiceError::ReadOnlyKind("kea.leases4.lease"))
+    ));
 }
 
 #[tokio::test]
@@ -288,7 +297,12 @@ async fn apply_reconfigure_requires_confirmation_for_every_service() {
         .on("unbound/service/reconfigure", json!({"status": "ok"}));
     let (svc, api, _) = service(api, true);
     let never = ScriptedConfirmer::new(Confirmation::Declined);
-    for k in [KindId::KeaReservation, KindId::KeaSubnet, KindId::WireguardClient, KindId::UnboundHostOverride] {
+    for k in [
+        KindId::of("kea.reservation"),
+        KindId::of("kea.subnet"),
+        KindId::of("wireguard.client"),
+        KindId::of("unbound.host_override"),
+    ] {
         assert!(matches!(svc.apply(k, &never).await, Err(ServiceError::Declined)), "{k:?}");
     }
     assert!(api.calls().is_empty(), "rien d'envoyé sans accord");
@@ -296,7 +310,7 @@ async fn apply_reconfigure_requires_confirmation_for_every_service() {
     assert!(asked[0].contains("DHCP"), "{}", asked[0]);
     assert!(asked[2].contains("WireGuard"), "{}", asked[2]);
     let yes = yes();
-    let out = svc.apply(KindId::KeaReservation, &yes).await.unwrap();
+    let out = svc.apply(KindId::of("kea.reservation"), &yes).await.unwrap();
     assert_eq!(out.status, "applied");
 }
 
@@ -309,7 +323,7 @@ fn firewall_api() -> FakeApi {
 #[tokio::test]
 async fn firewall_apply_confirmed_backs_up_then_reloads() {
     let (svc, api, backups) = service(firewall_api(), true);
-    let out = svc.apply(KindId::FirewallRule, &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap();
+    let out = svc.apply(KindId::of("firewall.rule"), &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap();
     assert_eq!(out.status, "applied");
     assert_eq!(
         api.paths(),
@@ -321,7 +335,8 @@ async fn firewall_apply_confirmed_backs_up_then_reloads() {
 #[tokio::test]
 async fn firewall_apply_declined_touches_nothing() {
     let (svc, api, _) = service(firewall_api(), true);
-    let err = svc.apply(KindId::FirewallRule, &ScriptedConfirmer::new(Confirmation::Declined)).await.unwrap_err();
+    let err =
+        svc.apply(KindId::of("firewall.rule"), &ScriptedConfirmer::new(Confirmation::Declined)).await.unwrap_err();
     assert!(matches!(err, ServiceError::Declined));
     assert!(api.calls().is_empty());
 }
@@ -334,9 +349,9 @@ async fn firewall_apply_lost_api_points_to_reference_backup() {
         .on(&format!("firewall/filter/set_rule/{UUID}"), json!({"result": "saved"}));
     let (svc, api, _) = service(api, true);
     let patch = json!({"description": "r2"}).as_object().unwrap().clone();
-    let w = svc.update(KindId::FirewallRule, UUID, patch, false, &yes()).await.unwrap();
+    let w = svc.update(KindId::of("firewall.rule"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(w.reference_backup.as_ref().unwrap().file, "mem-1");
-    let out = svc.apply(KindId::FirewallRule, &yes()).await.unwrap();
+    let out = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap();
     assert_eq!(out.status, "api_unreachable");
     assert!(out.detail.contains("de référence mem-1"), "{}", out.detail);
     assert!(out.detail.contains("mem-2"), "la sauvegarde d'apply contient déjà le changement");
@@ -350,7 +365,7 @@ async fn firewall_apply_requires_ok_status() {
     for status in ["error", "", "pending"] {
         let api = firewall_api().on("firewall/filter/apply", json!({"status": status}));
         let (svc, _, _) = service(api, true);
-        let err = svc.apply(KindId::FirewallRule, &yes()).await.unwrap_err();
+        let err = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
         assert!(matches!(err, ServiceError::ApplyFailed { .. }), "{status}: {err}");
     }
 }
@@ -362,8 +377,8 @@ async fn firewall_apply_post_failure_still_probes_and_cites_reference() {
         .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "r"}}))
         .on(&format!("firewall/filter/toggle_rule/{UUID}/1"), json!({"result": "Enabled"}));
     let (svc, api, _) = service(api, true);
-    svc.toggle(KindId::FirewallRule, UUID, Some(true), &yes()).await.unwrap();
-    let err = svc.apply(KindId::FirewallRule, &yes()).await.unwrap_err();
+    svc.toggle(KindId::of("firewall.rule"), UUID, Some(true), &yes()).await.unwrap();
+    let err = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
     assert!(api.paths().last().unwrap().ends_with("core/system/status"), "sonde malgré l'échec du POST");
     let ServiceError::ApplyFailed { reference, .. } = &err else { panic!("{err}") };
     assert_eq!(reference.as_deref(), Some("mem-1"));
@@ -371,7 +386,7 @@ async fn firewall_apply_post_failure_still_probes_and_cites_reference() {
     // POST en échec et API muette : api_unreachable
     let api = firewall_api().on_error("firewall/filter/apply", "x").on_error("core/system/status", "timeout");
     let (svc, _, _) = service(api, true);
-    assert_eq!(svc.apply(KindId::FirewallRule, &yes()).await.unwrap().status, "api_unreachable");
+    assert_eq!(svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap().status, "api_unreachable");
 }
 
 #[tokio::test]
@@ -383,7 +398,7 @@ async fn backup_failure_aborts_write() {
         ServicePolicy { allow_writes: true, redact_pubkeys: false },
     );
     let item = json!({"name": "x"}).as_object().unwrap().clone();
-    let err = svc.create(KindId::FirewallAlias, item, false).await.unwrap_err();
+    let err = svc.create(KindId::of("firewall.alias"), item, false, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::Backup(_)));
     assert!(!api.paths().iter().any(|p| p.contains("add_item")));
 }
@@ -448,18 +463,18 @@ async fn search_compacts_and_scopes_firewall_rules() {
         ], "total": 2}),
     );
     let (svc, _, _) = service(api, false);
-    let user = svc.search(KindId::FirewallRule, &SearchOptions::default()).await.unwrap();
+    let user = svc.search(KindId::of("firewall.rule"), &SearchOptions::default()).await.unwrap();
     assert_eq!(user.rows.len(), 1);
     assert_eq!(user.hidden_rows, 1);
     assert!(user.rows[0].get("option_data.x").is_none(), "champs vides omis");
     let auto = svc
-        .search(KindId::FirewallRule, &SearchOptions { scope: RuleScope::Automatic, ..Default::default() })
+        .search(KindId::of("firewall.rule"), &SearchOptions { scope: RuleScope::Automatic, ..Default::default() })
         .await
         .unwrap();
     assert_eq!(auto.rows[0]["uuid"], "lockout");
     assert_eq!(auto.rows[0]["read_only"], true);
     let all = svc
-        .search(KindId::FirewallRule, &SearchOptions { scope: RuleScope::All, full: true, ..Default::default() })
+        .search(KindId::of("firewall.rule"), &SearchOptions { scope: RuleScope::All, full: true, ..Default::default() })
         .await
         .unwrap();
     assert_eq!(all.rows.len(), 2);
@@ -493,8 +508,10 @@ async fn delete_not_found_result() {
         .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
         .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "not found"}));
     let (svc, _, _) = service(api, true);
-    let err =
-        svc.delete(KindId::KeaReservation, UUID, &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap_err();
+    let err = svc
+        .delete(KindId::of("kea.reservation"), UUID, &ScriptedConfirmer::new(Confirmation::Approved))
+        .await
+        .unwrap_err();
     assert!(matches!(err, ServiceError::NotFound { .. }));
 }
 
@@ -557,13 +574,13 @@ async fn wireguard_client_update_keeps_servers() {
         .on(&format!("wireguard/client/set_client/{UUID}"), json!({"result": "saved"}));
     let (svc, api, _) = service(api, true);
     let patch = json!({"psk": "NEW"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(out.changes.len(), 1, "servers inchangé : absent du diff");
     let body = api.calls().last().unwrap().body.clone().unwrap();
     assert_eq!(body, json!({"client": {"psk": "NEW", "servers": "s1,s2"}}));
     // servers explicite (tableau) : normalisé en chaîne, non écrasé
     let patch = json!({"servers": ["s3"]}).as_object().unwrap().clone();
-    svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(api.calls().last().unwrap().body.clone().unwrap(), json!({"client": {"servers": "s3"}}));
 }
 
@@ -577,7 +594,7 @@ async fn update_normalizes_values_before_sending() {
         .as_object()
         .unwrap()
         .clone();
-    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     let body = api.calls().last().unwrap().body.clone().unwrap();
     assert_eq!(body["client"]["enabled"], "0");
     assert_eq!(body["client"]["keepalive"], "25");
@@ -586,7 +603,7 @@ async fn update_normalizes_values_before_sending() {
     assert_eq!(enabled.after, "0", "le diff montre exactement ce qui est envoyé");
     let bad = json!({"name": {"nested": 1}}).as_object().unwrap().clone();
     assert!(matches!(
-        svc.update(KindId::WireguardClient, UUID, bad, true, &yes()).await,
+        svc.update(KindId::of("wireguard.client"), UUID, bad, true, &yes()).await,
         Err(ServiceError::InvalidInput(_))
     ));
 }
@@ -596,7 +613,7 @@ async fn create_normalizes_values() {
     let api = FakeApi::new().on("wireguard/client/add_client", json!({"result": "saved", "uuid": "n"}));
     let (svc, api, _) = service(api, true);
     let item = json!({"name": "p", "enabled": true, "servers": ["s1", "s2"]}).as_object().unwrap().clone();
-    svc.create(KindId::WireguardClient, item, false).await.unwrap();
+    svc.create(KindId::of("wireguard.client"), item, false, &yes()).await.unwrap();
     assert_eq!(
         api.calls().last().unwrap().body.clone().unwrap(),
         json!({"client": {"name": "p", "enabled": "1", "servers": "s1,s2"}})
@@ -617,14 +634,14 @@ async fn firewall_alias_content_uses_newlines() {
         .on(&format!("firewall/alias/get_item/{UUID}"), alias())
         .on(&format!("firewall/alias/set_item/{UUID}"), json!({"result": "saved"}));
     let (svc, api, _) = service(api, true);
-    let shown = svc.get(KindId::FirewallAlias, UUID, false).await.unwrap();
+    let shown = svc.get(KindId::of("firewall.alias"), UUID, false).await.unwrap();
     assert_eq!(shown["content"], "10.0.0.1\n10.0.0.2");
     // Renvoyer la valeur lue : aucun changement.
     let same = json!({"content": shown["content"]}).as_object().unwrap().clone();
-    assert!(svc.update(KindId::FirewallAlias, UUID, same, false, &yes()).await.unwrap().changes.is_empty());
+    assert!(svc.update(KindId::of("firewall.alias"), UUID, same, false, &yes()).await.unwrap().changes.is_empty());
     // Liste : jointe par retour ligne.
     let patch = json!({"content": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]}).as_object().unwrap().clone();
-    svc.update(KindId::FirewallAlias, UUID, patch, false, &yes()).await.unwrap();
+    svc.update(KindId::of("firewall.alias"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(api.calls().last().unwrap().body.clone().unwrap()["alias"]["content"], "10.0.0.1\n10.0.0.2\n10.0.0.3");
 }
 
@@ -635,7 +652,7 @@ async fn masked_placeholders_are_not_written_back() {
         .on(&format!("wireguard/client/set_client/{UUID}"), json!({"result": "saved"}));
     let (svc, api, _) = service(api, true);
     let patch = json!({"psk": "<set>", "name": "phone2"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(out.ignored_fields, vec!["psk"]);
     let body = api.calls().last().unwrap().body.clone().unwrap();
     assert!(body["client"].get("psk").is_none());
@@ -647,8 +664,8 @@ async fn dry_run_secret_always_reported_changed() {
     let (svc, _, _) = service(api, false);
     let same = json!({"psk": "OLD"}).as_object().unwrap().clone();
     let other = json!({"psk": "NEW"}).as_object().unwrap().clone();
-    let a = svc.update(KindId::WireguardClient, UUID, same, true, &yes()).await.unwrap();
-    let b = svc.update(KindId::WireguardClient, UUID, other, true, &yes()).await.unwrap();
+    let a = svc.update(KindId::of("wireguard.client"), UUID, same, true, &yes()).await.unwrap();
+    let b = svc.update(KindId::of("wireguard.client"), UUID, other, true, &yes()).await.unwrap();
     assert_eq!(a.changes, b.changes, "pas d'oracle d'égalité");
     assert_eq!(a.changes.len(), 1);
 }
@@ -662,16 +679,16 @@ async fn reference_backup_spans_pending_writes_and_resets_after_apply() {
         .on("kea/service/reconfigure", json!({"status": "ok"}));
     let (svc, _, _) = service(api, true);
     let patch = || json!({"description": "x"}).as_object().unwrap().clone();
-    let w1 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
-    let w2 = svc.create(KindId::KeaSubnet, patch(), false).await;
+    let w1 = svc.update(KindId::of("kea.reservation"), UUID, patch(), false, &yes()).await.unwrap();
+    let w2 = svc.create(KindId::of("kea.subnet"), patch(), false, &yes()).await;
     assert!(w2.is_err(), "pas de réponse programmée pour add_subnet");
-    let w3 = svc.create(KindId::KeaReservation, patch(), false).await.unwrap();
+    let w3 = svc.create(KindId::of("kea.reservation"), patch(), false, &yes()).await.unwrap();
     assert_eq!(w1.reference_backup.as_ref().unwrap().file, "mem-1");
     assert_eq!(w3.backup.as_ref().unwrap().file, "mem-3");
     assert_eq!(w3.reference_backup.as_ref().unwrap().file, "mem-1", "même service Kea : même référence");
-    let applied = svc.apply(KindId::KeaReservation, &yes()).await.unwrap();
+    let applied = svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap();
     assert_eq!(applied.reference_backup.unwrap().file, "mem-1");
-    let w4 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
+    let w4 = svc.update(KindId::of("kea.reservation"), UUID, patch(), false, &yes()).await.unwrap();
     assert_eq!(w4.reference_backup.unwrap().file, w4.backup.unwrap().file, "nouvelle référence après apply");
 }
 
@@ -683,12 +700,12 @@ async fn failed_reconfigure_cites_reference_backup() {
         .on("kea/service/reconfigure", json!({"result": "failed"}));
     let (svc, _, _) = service(api, true);
     let patch = json!({"description": "x"}).as_object().unwrap().clone();
-    svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
-    let err = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
+    svc.update(KindId::of("kea.reservation"), UUID, patch, false, &yes()).await.unwrap();
+    let err = svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap_err();
     assert!(err.to_string().contains("mem-1"), "{err}");
     assert_eq!(err.to_json()["reference_backup"], "mem-1");
     // la référence reste valable tant que l'apply n'a pas réussi
-    let err2 = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
+    let err2 = svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap_err();
     assert!(err2.to_string().contains("mem-1"));
 }
 
@@ -704,7 +721,7 @@ impl Confirmer for RacingConfirmer {
         let item = json!({"name": "x"}).as_object().unwrap().clone();
         let race = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            self.svc.create(KindId::FirewallAlias, item, false),
+            self.svc.create(KindId::of("firewall.alias"), item, false, &yes()),
         )
         .await;
         *self.blocked.lock().unwrap() = Some(race.is_err());
@@ -725,7 +742,7 @@ async fn write_lock_is_held_during_confirmation() {
         ServicePolicy { allow_writes: true, redact_pubkeys: false },
     ));
     let racer = RacingConfirmer { svc: svc.clone(), blocked: Mutex::new(None) };
-    assert!(matches!(svc.apply(KindId::FirewallRule, &racer).await, Err(ServiceError::Declined)));
+    assert!(matches!(svc.apply(KindId::of("firewall.rule"), &racer).await, Err(ServiceError::Declined)));
     assert_eq!(*racer.blocked.lock().unwrap(), Some(true), "l'écriture concurrente attend la décision");
     assert!(api.calls().is_empty());
 }
@@ -740,9 +757,9 @@ async fn delete_host_override_warns_about_cascading_aliases() {
         );
     let (svc, _, _) = service(api, true);
     let no = ScriptedConfirmer::new(Confirmation::Declined);
-    let _ = svc.delete(KindId::UnboundHostOverride, UUID, &no).await;
+    let _ = svc.delete(KindId::of("unbound.host_override"), UUID, &no).await;
     let msg = no.asked.lock().unwrap()[0].clone();
-    assert!(msg.contains("2 alias") && msg.contains("cascade"), "{msg}");
+    assert!(msg.contains("2 objet(s) unbound.settings.host_alias") && msg.contains("cascade"), "{msg}");
 }
 
 #[tokio::test]
@@ -759,7 +776,7 @@ async fn delete_aborts_when_object_changed_during_confirmation() {
         .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
         .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
     let (svc, api, backups) = service(api, true);
-    let err = svc.delete(KindId::KeaReservation, UUID, &Mutating(api.clone())).await.unwrap_err();
+    let err = svc.delete(KindId::of("kea.reservation"), UUID, &Mutating(api.clone())).await.unwrap_err();
     assert!(matches!(err, ServiceError::Unexpected(_)), "{err}");
     assert!(!api.paths().iter().any(|p| p.contains("del_")));
     assert!(backups.stored.lock().unwrap().is_empty());
@@ -774,10 +791,16 @@ async fn critical_updates_and_disabling_toggles_need_confirmation() {
     let (svc, api, _) = service(api, true);
     let no = ScriptedConfirmer::new(Confirmation::Declined);
     let patch = json!({"description": "LAN"}).as_object().unwrap().clone();
-    assert!(matches!(svc.update(KindId::KeaSubnet, UUID, patch, false, &no).await, Err(ServiceError::Declined)));
-    assert!(matches!(svc.toggle(KindId::WireguardClient, UUID, Some(false), &no).await, Err(ServiceError::Declined)));
-    assert!(matches!(svc.toggle(KindId::WireguardClient, UUID, None, &no).await, Err(ServiceError::Declined)));
-    assert!(matches!(svc.toggle(KindId::WireguardServer, UUID, Some(true), &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(svc.update(KindId::of("kea.subnet"), UUID, patch, false, &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(
+        svc.toggle(KindId::of("wireguard.client"), UUID, Some(false), &no).await,
+        Err(ServiceError::Declined)
+    ));
+    assert!(matches!(svc.toggle(KindId::of("wireguard.client"), UUID, None, &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(
+        svc.toggle(KindId::of("wireguard.server"), UUID, Some(true), &no).await,
+        Err(ServiceError::Declined)
+    ));
     assert_eq!(no.asked.lock().unwrap().len(), 4);
     assert!(api.paths().iter().all(|p| p.starts_with("GET") && !p.contains("backup")));
     // Activer un pair ordinaire : pas de question.
@@ -785,7 +808,7 @@ async fn critical_updates_and_disabling_toggles_need_confirmation() {
         .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
         .on(&format!("wireguard/client/toggle_client/{UUID}/1"), json!({"result": "Enabled"}));
     let (svc, _, _) = service(api, true);
-    svc.toggle(KindId::WireguardClient, UUID, Some(true), &no).await.unwrap();
+    svc.toggle(KindId::of("wireguard.client"), UUID, Some(true), &no).await.unwrap();
 }
 
 #[tokio::test]
@@ -798,12 +821,12 @@ async fn system_rules_are_refused_explicitly() {
         )
         .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "x", "legacy": "1"}}));
     let (svc, api, backups) = service(api, true);
-    let err = svc.toggle(KindId::FirewallRule, "lockout_1", Some(false), &yes()).await.unwrap_err();
+    let err = svc.toggle(KindId::of("firewall.rule"), "lockout_1", Some(false), &yes()).await.unwrap_err();
     assert!(err.to_string().contains("lecture seule"), "{err}");
     let patch = json!({"description": "y"}).as_object().unwrap().clone();
-    let err = svc.update(KindId::FirewallRule, UUID, patch, true, &yes()).await.unwrap_err();
+    let err = svc.update(KindId::of("firewall.rule"), UUID, patch, true, &yes()).await.unwrap_err();
     assert!(err.to_string().contains("lecture seule"), "{err}");
-    let err = svc.delete(KindId::FirewallRule, UUID, &yes()).await.unwrap_err();
+    let err = svc.delete(KindId::of("firewall.rule"), UUID, &yes()).await.unwrap_err();
     assert!(err.to_string().contains("lecture seule"), "{err}");
     assert!(backups.stored.lock().unwrap().is_empty());
     assert!(!api.paths().iter().any(|p| p.contains("toggle_rule") || p.contains("set_rule") || p.contains("del_rule")));
@@ -818,7 +841,7 @@ async fn firewall_rule_scope_filters_then_paginates_locally() {
     let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": rows, "total": "6"}));
     let (svc, api, _) = service(api, false);
     let opts = SearchOptions { page: Some(2), rows: Some(2), ..Default::default() };
-    let page = svc.search(KindId::FirewallRule, &opts).await.unwrap();
+    let page = svc.search(KindId::of("firewall.rule"), &opts).await.unwrap();
     assert_eq!(page.total, 5);
     assert_eq!(page.rows.iter().map(|r| r["uuid"].clone()).collect::<Vec<_>>(), vec![json!("u3"), json!("u4")]);
     assert_eq!(page.hidden_rows, 1);
@@ -828,7 +851,7 @@ async fn firewall_rule_scope_filters_then_paginates_locally() {
     // total serveur au-delà de ce qui a été chargé : signalé
     let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": [], "total": 900}));
     let (svc, _, _) = service(api, false);
-    assert!(svc.search(KindId::FirewallRule, &SearchOptions::default()).await.unwrap().truncated);
+    assert!(svc.search(KindId::of("firewall.rule"), &SearchOptions::default()).await.unwrap().truncated);
 }
 
 /// Observateur qui enregistre progression et événements.
@@ -867,7 +890,7 @@ impl Recorder {
 async fn firewall_apply_reports_steps_and_probes() {
     let (svc, _, _) = service(firewall_api(), true);
     let rec = Recorder::default();
-    let out = svc.apply_observed(KindId::FirewallRule, &yes(), &rec).await.unwrap();
+    let out = svc.apply_observed(KindId::of("firewall.rule"), &yes(), &rec).await.unwrap();
     assert_eq!(out.status, "applied");
     rec.assert_monotonic_and_complete();
     let p = rec.progress.lock().unwrap().clone();
@@ -883,7 +906,7 @@ async fn firewall_apply_reports_steps_and_probes() {
 async fn firewall_apply_lost_api_reports_each_probe_and_warns() {
     let (svc, _, _) = service(firewall_api().on_error("core/system/status", "timeout"), true);
     let rec = Recorder::default();
-    let out = svc.apply_observed(KindId::FirewallRule, &yes(), &rec).await.unwrap();
+    let out = svc.apply_observed(KindId::of("firewall.rule"), &yes(), &rec).await.unwrap();
     assert_eq!(out.status, "api_unreachable");
     rec.assert_monotonic_and_complete();
     let p = rec.progress.lock().unwrap().clone();
@@ -896,7 +919,7 @@ async fn declined_apply_reports_nothing() {
     let (svc, _, _) = service(firewall_api(), true);
     let rec = Recorder::default();
     let never = ScriptedConfirmer::new(Confirmation::Declined);
-    assert!(svc.apply_observed(KindId::FirewallRule, &never, &rec).await.is_err());
+    assert!(svc.apply_observed(KindId::of("firewall.rule"), &never, &rec).await.is_err());
     assert!(rec.progress.lock().unwrap().is_empty());
     assert!(rec.events.lock().unwrap().is_empty());
 }
@@ -905,7 +928,7 @@ async fn declined_apply_reports_nothing() {
 async fn reconfigure_apply_reports_confirmation_backup_and_apply() {
     let (svc, _, _) = service(FakeApi::new().on("kea/service/reconfigure", json!({"status": "ok"})), true);
     let rec = Recorder::default();
-    svc.apply_observed(KindId::KeaReservation, &yes(), &rec).await.unwrap();
+    svc.apply_observed(KindId::of("kea.reservation"), &yes(), &rec).await.unwrap();
     rec.assert_monotonic_and_complete();
     let p = rec.progress.lock().unwrap().clone();
     assert_eq!(p.iter().map(|(d, t, _)| (*d, *t)).collect::<Vec<_>>(), vec![(1, 3), (2, 3), (3, 3)]);
@@ -916,7 +939,7 @@ async fn reconfigure_apply_failure_is_reported_as_error_event() {
     let api = FakeApi::new().on_error("kea/service/reconfigure", "connexion coupée");
     let (svc, _, _) = service(api, true);
     let rec = Recorder::default();
-    assert!(svc.apply_observed(KindId::KeaReservation, &yes(), &rec).await.is_err());
+    assert!(svc.apply_observed(KindId::of("kea.reservation"), &yes(), &rec).await.is_err());
     assert_eq!(rec.events.lock().unwrap().last().unwrap().0, EventLevel::Error);
 }
 
@@ -927,7 +950,7 @@ async fn delete_reports_four_steps() {
         .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
     let (svc, _, _) = service(api, true);
     let rec = Recorder::default();
-    svc.delete_observed(KindId::KeaReservation, UUID, &yes(), &rec).await.unwrap();
+    svc.delete_observed(KindId::of("kea.reservation"), UUID, &yes(), &rec).await.unwrap();
     rec.assert_monotonic_and_complete();
     assert_eq!(rec.progress.lock().unwrap().len(), 4);
     let events = rec.events.lock().unwrap().clone();
@@ -946,12 +969,182 @@ async fn deferred_confirmation_stops_every_operation_without_side_effects() {
     let (svc, api, backups) = service(api, true);
     let later = ScriptedConfirmer::new(Confirmation::Deferred);
     let pending = |r: Result<(), ServiceError>| assert!(matches!(r, Err(ServiceError::ConfirmationPending)), "{r:?}");
-    pending(svc.delete(KindId::KeaReservation, UUID, &later).await.map(drop));
-    pending(svc.toggle(KindId::WireguardClient, UUID, Some(false), &later).await.map(drop));
-    pending(svc.apply(KindId::FirewallRule, &later).await.map(drop));
-    pending(svc.apply(KindId::KeaReservation, &later).await.map(drop));
+    pending(svc.delete(KindId::of("kea.reservation"), UUID, &later).await.map(drop));
+    pending(svc.toggle(KindId::of("wireguard.client"), UUID, Some(false), &later).await.map(drop));
+    pending(svc.apply(KindId::of("firewall.rule"), &later).await.map(drop));
+    pending(svc.apply(KindId::of("kea.reservation"), &later).await.map(drop));
     pending(svc.service_control("unbound", None, ServiceAction::Stop, &later).await.map(drop));
     assert_eq!(later.asked.lock().unwrap().len(), 5, "une question par opération");
     assert!(backups.stored.lock().unwrap().is_empty(), "aucune sauvegarde");
     assert!(api.paths().iter().all(|p| p.starts_with("GET")), "aucune écriture : {:?}", api.paths());
+}
+
+// ---------- registre générique (kinds générés), api_search, action ----------
+
+#[tokio::test]
+async fn dnat_toggle_is_inverted() {
+    let path = format!("firewall/d_nat/get_rule/{UUID}");
+    let api = FakeApi::new()
+        .on(&path, json!({"rule": {"descr": "ssh", "disabled": "0"}}))
+        .on(&format!("firewall/d_nat/toggle_rule/{UUID}/1"), json!({"result": "Disabled"}))
+        .on(&format!("firewall/d_nat/toggle_rule/{UUID}/0"), json!({"result": "Enabled"}));
+    let (svc, api, _) = service(api, true);
+    let kind = KindId::of("firewall.d_nat");
+    svc.toggle(kind, UUID, Some(false), &yes()).await.unwrap();
+    svc.toggle(kind, UUID, Some(true), &yes()).await.unwrap();
+    let posts: Vec<String> = api.paths().into_iter().filter(|p| p.contains("toggle_rule")).collect();
+    // désactiver = disabled=1 ; activer = disabled=0
+    assert_eq!(
+        posts,
+        vec![format!("POST firewall/d_nat/toggle_rule/{UUID}/1"), format!("POST firewall/d_nat/toggle_rule/{UUID}/0")]
+    );
+}
+
+#[tokio::test]
+async fn critical_kind_creation_needs_confirmation() {
+    let api = FakeApi::new().on("firewall/d_nat/add_rule", json!({"result": "saved", "uuid": UUID}));
+    let (svc, api, backups) = service(api, true);
+    let mut item = Map::new();
+    item.insert("descr".into(), json!("web"));
+    let no = ScriptedConfirmer::new(Confirmation::Declined);
+    let err = svc.create(KindId::of("firewall.d_nat.rule"), item.clone(), false, &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined));
+    assert!(api.calls().is_empty() && backups.stored.lock().unwrap().is_empty(), "rien avant l'accord");
+    assert!(no.asked.lock().unwrap()[0].contains("OPÉRATION SENSIBLE"));
+    // dry_run : jamais de confirmation
+    svc.create(KindId::of("firewall.d_nat.rule"), item.clone(), true, &no).await.unwrap();
+    let out = svc.create(KindId::of("firewall.d_nat.rule"), item, false, &yes()).await.unwrap();
+    assert_eq!(out.kind, "firewall.d_nat.rule");
+    assert!(out.next_step.contains("recharge tout le pare-feu"));
+    // non critique : pas de question
+    let api = FakeApi::new().on("kea/dhcpv4/add_reservation", json!({"result": "saved", "uuid": UUID}));
+    let (svc, _, _) = service(api, true);
+    let never = ScriptedConfirmer::new(Confirmation::Declined);
+    let mut r = Map::new();
+    r.insert("hostname".into(), json!("tv"));
+    svc.create(KindId::of("kea.reservation"), r, false, &never).await.unwrap();
+    assert!(never.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn generated_plugin_kind_masks_model_secrets() {
+    // nut : champ « password » ; haproxy user : PasswordField
+    let kind = KindId::all().find(|k| k.spec().group == "plugins" && !k.spec().secret_fields.is_empty()).unwrap();
+    let spec = kind.spec();
+    let secret = spec.secret_fields[0].rsplit('.').next().unwrap().to_owned();
+    let search = spec.search_path().unwrap().to_string();
+    let api = FakeApi::new().on(&search, json!({"rows": [{"uuid": "u", secret.as_str(): "hunter2"}], "total": 1}));
+    let (svc, _, _) = service(api, false);
+    let page = svc.search(kind, &SearchOptions::default()).await.unwrap();
+    assert_eq!(page.rows[0][secret.as_str()], json!("<set>"), "{}", spec.id);
+}
+
+#[tokio::test]
+async fn kind_without_action_is_explicit() {
+    let api = FakeApi::new();
+    let (svc, _, _) = service(api, true);
+    // dnsmasq : pas de toggle
+    let err = svc.toggle(KindId::of("dnsmasq.host"), UUID, Some(true), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("toggle"), "{err}");
+    // pas d'apply : erreur explicite, aucun appel
+    let err = svc.apply(KindId::of("firewall.category"), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("rien à appliquer"), "{err}");
+}
+
+#[tokio::test]
+async fn api_search_pages_by_fifty_with_filters_and_redaction() {
+    let rows: Vec<Value> = (0..50).map(|i| json!({"id": i, "secret": "s"})).collect();
+    let api = FakeApi::new().on("diagnostics/log/core/system", json!({"rows": rows, "total": 120}));
+    let (svc, api, _) = service(api, false);
+    let mut filters = Map::new();
+    filters.insert("severity".into(), json!(["error", "warning"]));
+    let opts = SearchOptions { rows: Some(60), ..Default::default() };
+    let page = svc.api_search("diagnostics/log/core/system", &opts, &filters).await.unwrap();
+    assert_eq!(page.total, 120);
+    assert_eq!(page.rows.len(), 60);
+    assert_eq!(page.rows[0]["secret"], json!("<set>"));
+    let calls = api.calls();
+    assert_eq!(calls.len(), 2, "deux pages serveur de 50");
+    let body = calls[0].body.clone().unwrap();
+    assert_eq!(body["rowCount"], json!(50));
+    assert_eq!(body["severity"], json!(["error", "warning"]));
+}
+
+#[tokio::test]
+async fn api_search_refuses_writes_and_bad_filters() {
+    let (svc, api, _) = service(FakeApi::new(), true);
+    let opts = SearchOptions::default();
+    for p in
+        ["kea/dhcpv4/add_reservation", "auth/user/search", "diagnostics/log/core/system/clear", "core/system/reboot"]
+    {
+        assert!(svc.api_search(p, &opts, &Map::new()).await.is_err(), "{p}");
+    }
+    let mut bad = Map::new();
+    bad.insert("rowCount".into(), json!(5000));
+    assert!(svc.api_search("unbound/settings/search_forward", &opts, &bad).await.is_err());
+    let mut nested = Map::new();
+    nested.insert("x".into(), json!({"a": 1}));
+    assert!(svc.api_search("unbound/settings/search_forward", &opts, &nested).await.is_err());
+    assert!(api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn action_forbidden_and_dry_run_never_call_opnsense() {
+    let (svc, api, backups) = service(FakeApi::new(), true);
+    for p in ["core/system/halt", "core/defaults/reset", "diagnostics/log/core/system/clear", "core/service/stop/sshd"]
+    {
+        let err = svc.action(p, None, false, &yes()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{p}: {err}");
+    }
+    let out = svc.action("diagnostics/firewall/flush_states", None, true, &yes()).await.unwrap();
+    assert_eq!(out.risk, ActionRisk::Critical);
+    assert!(out.dry_run);
+    // CRUD d'un kind : renvoi vers l'outil dédié
+    let err = svc.action("kea/dhcpv4/del_reservation/x", None, false, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("delete"), "{err}");
+    assert!(api.calls().is_empty() && backups.stored.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn action_confirmed_takes_backup_then_posts_body() {
+    let api = FakeApi::new().on("diagnostics/firewall/kill_states", json!({"result": "ok", "dropped_states": 3}));
+    let (svc, api, backups) = service(api, true);
+    let no = ScriptedConfirmer::new(Confirmation::Declined);
+    let mut body = Map::new();
+    body.insert("filter".into(), json!("192.168.1.10"));
+    assert!(matches!(
+        svc.action("diagnostics/firewall/kill_states", Some(body.clone()), false, &no).await,
+        Err(ServiceError::Declined)
+    ));
+    assert!(api.calls().is_empty(), "rien avant l'accord");
+    let out = svc.action("diagnostics/firewall/kill_states", Some(body), false, &yes()).await.unwrap();
+    assert_eq!(out.risk, ActionRisk::Confirm);
+    assert!(out.backup.is_some());
+    assert_eq!(backups.stored.lock().unwrap().len(), 1);
+    let post = api.calls().into_iter().find(|c| c.path == "diagnostics/firewall/kill_states").unwrap();
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.body.unwrap()["filter"], json!("192.168.1.10"));
+}
+
+#[tokio::test]
+async fn action_without_risk_skips_confirmation_but_needs_writes() {
+    let api = FakeApi::new().on("core/firmware/check", json!({"status": "ok"}));
+    let (svc, _, _) = service(api, false);
+    assert!(matches!(svc.action("core/firmware/check", None, false, &yes()).await, Err(ServiceError::WritesDisabled)));
+    let api = FakeApi::new().on("core/firmware/check", json!({"status": "ok"}));
+    let (svc, _, backups) = service(api, true);
+    let never = ScriptedConfirmer::new(Confirmation::Declined);
+    let out = svc.action("core/firmware/check", None, false, &never).await.unwrap();
+    assert_eq!(out.risk, ActionRisk::None);
+    assert!(never.asked.lock().unwrap().is_empty());
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn critical_apply_uses_reinforced_message() {
+    let api = FakeApi::new().on("routes/routes/reconfigure", json!({"status": "ok"}));
+    let (svc, _, _) = service(api, true);
+    let no = ScriptedConfirmer::new(Confirmation::Declined);
+    let _ = svc.apply(KindId::of("routes.static"), &no).await;
+    assert!(no.asked.lock().unwrap()[0].starts_with("OPÉRATION CRITIQUE"));
 }

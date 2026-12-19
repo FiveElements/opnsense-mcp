@@ -11,9 +11,10 @@ use super::{
 use crate::{
     backup::{BackupRecord, BackupStore},
     domain::{
+        actions::{self, ActionPolicy, ActionRisk},
         catalog::Catalog,
         item::{self, FieldChange},
-        kinds::{Apply, Crud, CrudVerb, KindId, KindSpec},
+        kinds::{Apply, Crud, CrudVerb, KindId, KindSpec, Risk, ToggleMode},
         redact::Redactor,
     },
     opnsense::{ApiPath, OpnsenseApi},
@@ -121,6 +122,60 @@ impl ServiceAction {
     }
 }
 
+/// Page d'une recherche générique (`api_search`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ApiSearchPage {
+    pub path: String,
+    pub rows: Vec<Value>,
+    pub total: u64,
+    pub page: u64,
+    pub rows_per_page: u64,
+}
+
+/// Résultat de l'outil `action`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ActionOutcome {
+    pub path: String,
+    pub risk: ActionRisk,
+    pub reason: String,
+    pub method: &'static str,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupRecord>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub response: Value,
+    pub next_step: String,
+}
+
+/// Filtres de recherche au plus.
+const MAX_FILTERS: usize = 16;
+/// Paramètres réservés à la pagination (fixés par le serveur).
+const RESERVED_FILTERS: &[&str] = &["current", "rowCount", "searchPhrase", "sort"];
+
+/// Filtres d'`api_search` : noms simples, valeurs scalaires ou listes de scalaires, sans écraser la pagination.
+fn check_filters(filters: &Map<String, Value>) -> Result<(), ServiceError> {
+    if filters.len() > MAX_FILTERS {
+        return Err(ServiceError::InvalidInput(format!("{MAX_FILTERS} filtres au plus")));
+    }
+    for (k, v) in filters {
+        let name_ok = !k.is_empty()
+            && k.len() <= 64
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if !name_ok || RESERVED_FILTERS.contains(&k.as_str()) {
+            return Err(ServiceError::InvalidInput(format!("filtre refusé : {}", sanitize(k))));
+        }
+        let scalar = |v: &Value| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_));
+        let ok = scalar(v) || v.as_array().is_some_and(|a| a.len() <= 32 && a.iter().all(scalar));
+        if !ok {
+            return Err(ServiceError::InvalidInput(format!(
+                "filtre {} : valeur scalaire ou liste de scalaires attendue",
+                sanitize(k)
+            )));
+        }
+    }
+    Ok(())
+}
+
 const MAX_ROWS: u64 = 500;
 /// Lignes demandées par requête de recherche : OPNsense 26.7 sert un corps chunked corrompu au-delà
 /// d'environ 64 Ko (constaté sur filter/search_rule avec rowCount=500), donc on pagine côté serveur par 50.
@@ -175,16 +230,20 @@ impl OpnsenseService {
 
     pub async fn search(&self, kind: KindId, opts: &SearchOptions) -> Result<SearchPage, ServiceError> {
         let spec = kind.spec();
+        let search_path = spec
+            .search_path()
+            .ok_or_else(|| ServiceError::InvalidInput(format!("{} n'a pas d'action de recherche", spec.id)))?;
         let page = opts.page.unwrap_or(1).max(1);
         let rows_per_page = opts.rows.unwrap_or(50).clamp(1, MAX_ROWS);
-        let scope = if kind == KindId::FirewallRule { opts.scope } else { RuleScope::All };
+        let scope = if spec.system_rows { opts.scope } else { RuleScope::All };
         // Filtrage par scope : on charge jusqu'à 500 lignes, on filtre, puis on pagine localement
         // (filtrer une page serveur fausserait total et pagination).
         let scoped = scope != RuleScope::All;
         let (offset, count) =
             if scoped { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
-        let (all, server_total) =
-            self.fetch_rows(&spec.search_path(), opts.phrase.as_deref().unwrap_or_default(), offset, count).await?;
+        let (all, server_total) = self
+            .fetch_rows(&search_path, opts.phrase.as_deref().unwrap_or_default(), &Map::new(), offset, count)
+            .await?;
         let kept: Vec<&Value> = all
             .iter()
             .filter(|r| match scope {
@@ -204,8 +263,8 @@ impl OpnsenseService {
         let rows = page_rows
             .into_iter()
             .map(|r| {
-                let mut r = self.redactor.redact(r);
-                if kind == KindId::FirewallRule
+                let mut r = self.redactor.redact_fields(r, &spec.secret_fields);
+                if spec.system_rows
                     && is_system_rule(&r)
                     && let Some(o) = r.as_object_mut()
                 {
@@ -231,7 +290,7 @@ impl OpnsenseService {
                 }
             })
             .collect();
-        Ok(SearchPage { kind: spec.id, rows, total, page, rows_per_page, hidden_rows: hidden, truncated })
+        Ok(SearchPage { kind: spec.id.as_str(), rows, total, page, rows_per_page, hidden_rows: hidden, truncated })
     }
 
     /// Lignes `[offset, offset + count)` d'une recherche, chargées par pages serveur de `FETCH_CHUNK`.
@@ -240,6 +299,7 @@ impl OpnsenseService {
         &self,
         path: &ApiPath,
         phrase: &str,
+        filters: &Map<String, Value>,
         offset: u64,
         count: u64,
     ) -> Result<(Vec<Value>, u64), ServiceError> {
@@ -249,12 +309,17 @@ impl OpnsenseService {
         let last = (offset + count.max(1) - 1) / FETCH_CHUNK;
         let mut fetched = first * FETCH_CHUNK;
         for server_page in first..=last {
-            let body = json!({
+            let mut body = json!({
                 "current": server_page + 1,
                 "rowCount": FETCH_CHUNK,
                 "searchPhrase": phrase,
                 "sort": {},
             });
+            if let Some(o) = body.as_object_mut() {
+                for (k, v) in filters {
+                    o.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
             let resp = self.api.post(path, Some(&body)).await?;
             let chunk: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
             let n = chunk.len() as u64;
@@ -273,18 +338,19 @@ impl OpnsenseService {
 
     /// Objet par uuid, champs « select » aplatis (sauf `raw`) et secrets masqués.
     pub async fn get(&self, kind: KindId, uuid: &str, raw: bool) -> Result<Value, ServiceError> {
-        let current = self.fetch(kind.spec(), uuid).await?;
-        let shown = if raw { current } else { item::flatten_with(&current, &|f| kind.spec().separator(f)) };
-        Ok(self.redactor.redact(&shown))
+        let spec = kind.spec();
+        let current = self.fetch(spec, uuid).await?;
+        let shown = if raw { current } else { item::flatten_with(&current, &|f| spec.separator(f)) };
+        Ok(self.redactor.redact_fields(&shown, &spec.secret_fields))
     }
 
     async fn fetch(&self, spec: &'static KindSpec, uuid: &str) -> Result<Value, ServiceError> {
-        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id))?;
+        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
         let path = crud_path(spec, CrudVerb::Get)?.arg(uuid)?;
         let resp = self.api.get(&path).await?;
-        match resp.get(crud.body_key) {
+        match resp.get(crud.body_key.as_str()) {
             Some(v @ Value::Object(m)) if !m.is_empty() => Ok(v.clone()),
-            _ => Err(ServiceError::NotFound { kind: spec.id, uuid: uuid.into() }),
+            _ => Err(ServiceError::NotFound { kind: spec.id.as_str(), uuid: uuid.into() }),
         }
     }
 
@@ -296,13 +362,106 @@ impl OpnsenseService {
         Ok(self.redactor.redact(&self.api.get(&path).await?))
     }
 
+    /// Recherche générique en lecture (POST `search*`/`query*`, lecteur de journaux), paginée côté serveur par 50.
+    /// `filters` : paramètres de recherche propres à l'endpoint (`severity`, `category`…), valeurs scalaires.
+    pub async fn api_search(
+        &self,
+        raw_path: &str,
+        opts: &SearchOptions,
+        filters: &Map<String, Value>,
+    ) -> Result<ApiSearchPage, ServiceError> {
+        let path = ApiPath::parse(raw_path)?;
+        Catalog::embedded().is_safe_search(&path).map_err(ServiceError::InvalidInput)?;
+        check_filters(filters)?;
+        let page = opts.page.unwrap_or(1).max(1);
+        let rows_per_page = opts.rows.unwrap_or(50).clamp(1, MAX_ROWS);
+        let offset = (page - 1).saturating_mul(rows_per_page);
+        let (rows, total) =
+            self.fetch_rows(&path, opts.phrase.as_deref().unwrap_or_default(), filters, offset, rows_per_page).await?;
+        let rows = rows
+            .iter()
+            .map(|r| {
+                let r = self.redactor.redact(r);
+                if opts.full { r } else { item::compact(&r) }
+            })
+            .collect();
+        Ok(ApiSearchPage { path: path.to_string(), rows, total, page, rows_per_page })
+    }
+
+    /// Action non CRUD (redémarrage, vidage d'états, mise à jour…) classée par risque (`domain::actions`).
+    /// Interdite : refus. Sans risque : exécutée. Sinon : confirmation de l'humain (renforcée si critique), puis
+    /// sauvegarde de la configuration, puis appel.
+    pub async fn action(
+        &self,
+        raw_path: &str,
+        body: Option<Map<String, Value>>,
+        dry_run: bool,
+        confirmer: &dyn Confirmer,
+    ) -> Result<ActionOutcome, ServiceError> {
+        let path = ApiPath::parse(raw_path)?;
+        let policy = actions::classify(&path).map_err(ServiceError::InvalidInput)?;
+        if policy.risk == ActionRisk::Forbidden {
+            return Err(ServiceError::InvalidInput(format!("{path} n'est jamais exposé : {}", policy.reason)));
+        }
+        if policy.method == "GET" && body.as_ref().is_some_and(|b| !b.is_empty()) {
+            return Err(ServiceError::InvalidInput(format!("{path} n'accepte que GET : pas de corps")));
+        }
+        let ActionPolicy { risk, reason, method } = policy;
+        let base = ActionOutcome {
+            path: path.to_string(),
+            risk,
+            reason,
+            method,
+            dry_run,
+            backup: None,
+            response: Value::Null,
+            next_step: String::new(),
+        };
+        if dry_run {
+            let next_step = match risk {
+                ActionRisk::None => "relancer avec dry_run=false pour exécuter".into(),
+                _ => "relancer avec dry_run=false : l'utilisateur devra confirmer".into(),
+            };
+            return Ok(ActionOutcome { next_step, ..base });
+        }
+        if !self.policy.allow_writes {
+            return Err(ServiceError::WritesDisabled);
+        }
+        let _guard = self.write_lock.lock().await;
+        if risk >= ActionRisk::Confirm {
+            let level = if risk == ActionRisk::Critical { "ACTION CRITIQUE. " } else { "" };
+            let keys = body.as_ref().map(|b| b.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let shown_body =
+                if keys.is_empty() { String::new() } else { format!(" Paramètres : {}.", sanitize(&keys)) };
+            self.require_confirmation(
+                confirmer,
+                &format!("{level}Exécuter {} ({}) ?{shown_body}", sanitize(&base.path), base.reason),
+            )
+            .await?;
+        }
+        let backup = if risk >= ActionRisk::Confirm { Some(self.backup().await?) } else { None };
+        let resp = match method {
+            "GET" => self.api.get(&path).await?,
+            _ => {
+                let body = body.map(Value::Object);
+                self.api.post(&path, body.as_ref()).await?
+            }
+        };
+        Ok(ActionOutcome {
+            backup,
+            response: self.redactor.redact(&resp),
+            next_step: "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
+            ..base
+        })
+    }
+
     pub async fn system_status(&self) -> Result<Value, ServiceError> {
         self.read(ApiPath::new("core", "system", "status")).await
     }
 
     pub async fn services(&self) -> Result<Value, ServiceError> {
         let opts = SearchOptions { rows: Some(MAX_ROWS), full: true, ..Default::default() };
-        let page = self.search(KindId::CoreService, &opts).await?;
+        let page = self.search(KindId::of("core.service"), &opts).await?;
         let rows: Vec<Value> = page
             .rows
             .iter()
@@ -357,7 +516,7 @@ impl OpnsenseService {
     // ---------- écriture ----------
 
     fn ensure_writable(&self, spec: &'static KindSpec) -> Result<&'static Crud, ServiceError> {
-        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id))?;
+        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
         if !self.policy.allow_writes {
             return Err(ServiceError::WritesDisabled);
         }
@@ -413,9 +572,13 @@ impl OpnsenseService {
     fn next_step(spec: &KindSpec) -> String {
         match spec.apply {
             Apply::None => "aucune application nécessaire".into(),
-            Apply::Reconfigure { .. } | Apply::FirewallReload => {
+            Apply::Reconfigure(_) => {
                 format!("modification enregistrée mais pas encore active : appeler apply(kind=\"{}\")", spec.id)
             }
+            Apply::FirewallReload => format!(
+                "modification enregistrée mais pas encore active : appeler apply(kind=\"{}\") (recharge tout le pare-feu : règles, NAT et autres modifications en attente)",
+                spec.id
+            ),
         }
     }
 
@@ -431,12 +594,12 @@ impl OpnsenseService {
 
     /// Objet à modifier : refuse explicitement les règles automatiques/legacy du pare-feu.
     async fn fetch_writable(&self, spec: &'static KindSpec, uuid: &str) -> Result<Value, ServiceError> {
-        let is_rule = std::ptr::eq(spec, KindId::FirewallRule.spec());
+        let is_rule = spec.system_rows;
         match self.fetch(spec, uuid).await {
             Ok(v) if is_rule && is_system_rule(&v) => Err(system_rule_error(uuid)),
             Err(ServiceError::NotFound { kind, uuid: u }) => {
                 // Les règles automatiques/legacy n'ont pas d'objet MVC : get_rule renvoie un objet vide.
-                if is_rule && self.is_listed_system_rule(uuid).await {
+                if is_rule && self.is_listed_system_rule(spec, uuid).await {
                     Err(system_rule_error(uuid))
                 } else {
                     Err(ServiceError::NotFound { kind, uuid: u })
@@ -446,18 +609,32 @@ impl OpnsenseService {
         }
     }
 
-    async fn is_listed_system_rule(&self, uuid: &str) -> bool {
-        let body = json!({"current": 1, "rowCount": MAX_ROWS, "searchPhrase": "", "sort": {}});
-        let Ok(resp) = self.api.post(&KindId::FirewallRule.spec().search_path(), Some(&body)).await else {
+    async fn is_listed_system_rule(&self, spec: &KindSpec, uuid: &str) -> bool {
+        let Some(path) = spec.search_path() else { return false };
+        // uuid recherché comme phrase : une page suffit, sans dépasser la limite de taille des réponses.
+        let Ok((rows, _)) = self.fetch_rows(&path, uuid, &Map::new(), 0, FETCH_CHUNK).await else {
             return false;
         };
-        resp.get("rows").and_then(Value::as_array).is_some_and(|rows| {
-            rows.iter().any(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid) && is_system_rule(r))
-        })
+        rows.iter().any(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid) && is_system_rule(r))
     }
 
     fn summary(&self, spec: &'static KindSpec, current: &Value) -> String {
-        summarize(&self.redactor.redact(&item::flatten_with(current, &|f| spec.separator(f))))
+        summarize(
+            &self.redactor.redact_fields(&item::flatten_with(current, &|f| spec.separator(f)), &spec.secret_fields),
+        )
+    }
+
+    fn diff(&self, spec: &'static KindSpec, current: &Value, patch: &Map<String, Value>) -> Vec<FieldChange> {
+        item::diff_with_secrets(current, patch, &self.redactor, &|f| spec.separator(f), &spec.secret_fields)
+    }
+
+    /// Préfixe des confirmations d'écriture selon le risque du type.
+    fn write_warning(spec: &KindSpec) -> &'static str {
+        if spec.apply_risk == Risk::Critical {
+            " OPÉRATION SENSIBLE : une fois appliquée, une erreur peut couper le réseau ou l'accès d'administration."
+        } else {
+            " Tout le service en dépend."
+        }
     }
 
     pub async fn create(
@@ -465,17 +642,19 @@ impl OpnsenseService {
         kind: KindId,
         item: Map<String, Value>,
         dry_run: bool,
+        confirmer: &dyn Confirmer,
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
-        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id))?;
+        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
+        let add = crud_path(spec, CrudVerb::Add)?;
         let (item, ignored_fields) = Self::prepare_patch(spec, &item)?;
         if item.is_empty() {
             return Err(ServiceError::InvalidInput("item vide".into()));
         }
-        let changes = item::diff_with(&Value::Object(Map::new()), &item, &self.redactor, &|f| spec.separator(f));
+        let changes = self.diff(spec, &Value::Object(Map::new()), &item);
         if dry_run {
             return Ok(WriteOutcome {
-                kind: spec.id,
+                kind: spec.id.as_str(),
                 action: "create",
                 uuid: None,
                 dry_run: true,
@@ -489,12 +668,26 @@ impl OpnsenseService {
         }
         self.ensure_writable(spec)?;
         let _guard = self.write_lock.lock().await;
+        if spec.critical_writes {
+            let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+            self.require_confirmation(
+                confirmer,
+                &format!(
+                    "Créer {} ({}) ? Champs : {}.{}",
+                    spec.id,
+                    summarize(&self.redactor.redact_fields(&Value::Object(item.clone()), &spec.secret_fields)),
+                    sanitize(&fields.join(", ")),
+                    Self::write_warning(spec)
+                ),
+            )
+            .await?;
+        }
         let (backup, reference) = self.pre_write_backup(spec).await?;
-        let body = json!({ crud.body_key: item });
-        let resp = self.api.post(&crud_path(spec, CrudVerb::Add)?, Some(&body)).await?;
+        let body = json!({ crud.body_key.as_str(): item });
+        let resp = self.api.post(&add, Some(&body)).await?;
         let uuid = resp.get("uuid").and_then(Value::as_str).map(str::to_owned);
         Ok(WriteOutcome {
-            kind: spec.id,
+            kind: spec.id.as_str(),
             action: "create",
             uuid,
             dry_run: false,
@@ -516,7 +709,8 @@ impl OpnsenseService {
         confirmer: &dyn Confirmer,
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
-        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id))?;
+        let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
+        let set = crud_path(spec, CrudVerb::Set)?;
         let (patch, ignored_fields) = Self::prepare_patch(spec, &patch)?;
         if !dry_run {
             self.ensure_writable(spec)?;
@@ -524,9 +718,9 @@ impl OpnsenseService {
         // Verrou avant la lecture : l'état lu (diff, servers réinjectés) est celui qui sera écrit.
         let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
         let current = self.fetch_writable(spec, uuid).await?;
-        let changes = item::diff_with(&current, &patch, &self.redactor, &|f| spec.separator(f));
+        let changes = self.diff(spec, &current, &patch);
         let base = WriteOutcome {
-            kind: spec.id,
+            kind: spec.id.as_str(),
             action: "update",
             uuid: Some(uuid.into()),
             dry_run,
@@ -548,19 +742,20 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 &format!(
-                    "Modifier {} {uuid} ({}) ? Champs : {}. Tout le service en dépend.",
+                    "Modifier {} {uuid} ({}) ? Champs : {}.{}",
                     spec.id,
                     self.summary(spec, &current),
-                    sanitize(&fields.join(", "))
+                    sanitize(&fields.join(", ")),
+                    Self::write_warning(spec)
                 ),
             )
             .await?;
         }
         let mut body_patch = patch;
-        preserve_implicit_fields(kind, &current, &mut body_patch);
+        preserve_implicit_fields(spec, &current, &mut body_patch);
         let (backup, reference) = self.pre_write_backup(spec).await?;
-        let body = json!({ crud.body_key: body_patch });
-        let path = crud_path(spec, CrudVerb::Set)?.arg(uuid)?;
+        let body = json!({ crud.body_key.as_str(): body_patch });
+        let path = set.arg(uuid)?;
         let resp = self.api.post(&path, Some(&body)).await?;
         Ok(WriteOutcome {
             backup: Some(backup),
@@ -596,12 +791,17 @@ impl OpnsenseService {
         // Les règles automatiques/legacy n'ont pas d'objet MVC : refus ici, avant toute sauvegarde.
         let current = self.fetch_writable(spec, uuid).await?;
         let mut message = format!("Supprimer {} {uuid} ? {}", spec.id, self.summary(spec, &current));
-        if kind == KindId::UnboundHostOverride {
-            message.push_str(&match self.count_host_aliases(uuid).await {
-                Some(0) => " (aucun alias rattaché)".to_owned(),
-                Some(n) => format!(" ATTENTION : ses {n} alias (unbound.host_alias) seront supprimés en cascade."),
-                None => " ATTENTION : ses alias éventuels (unbound.host_alias) seront supprimés en cascade.".to_owned(),
+        if let Some(cascade) = spec.cascade {
+            message.push_str(&match self.count_cascade(cascade, uuid).await {
+                Some(0) => format!(" (aucun objet {} rattaché)", cascade.kind),
+                Some(n) => {
+                    format!(" ATTENTION : {n} objet(s) {} rattaché(s) seront supprimés en cascade.", cascade.kind)
+                }
+                None => format!(" ATTENTION : les objets {} rattachés seront supprimés en cascade.", cascade.kind),
             });
+        }
+        if spec.critical_writes {
+            message.push_str(Self::write_warning(spec));
         }
         self.require_confirmation(confirmer, &message).await?;
         steps.step("suppression confirmée par l'utilisateur").await;
@@ -621,12 +821,12 @@ impl OpnsenseService {
             .await;
         let resp = self.api.post(&path, None).await?;
         if resp.get("result").and_then(Value::as_str) == Some("not found") {
-            return Err(ServiceError::NotFound { kind: spec.id, uuid: uuid.into() });
+            return Err(ServiceError::NotFound { kind: spec.id.as_str(), uuid: uuid.into() });
         }
         steps.step("objet supprimé (actif après apply)").await;
         steps.event(EventLevel::Notice, &format!("{} {uuid} supprimé ; actif après apply", spec.id)).await;
         Ok(WriteOutcome {
-            kind: spec.id,
+            kind: spec.id.as_str(),
             action: "delete",
             uuid: Some(uuid.into()),
             dry_run: false,
@@ -639,12 +839,14 @@ impl OpnsenseService {
         })
     }
 
-    /// Nombre d'alias Unbound rattachés à une surcharge d'hôte (supprimés en cascade avec elle).
-    async fn count_host_aliases(&self, host_uuid: &str) -> Option<usize> {
-        let body = json!({"current": 1, "rowCount": MAX_ROWS, "searchPhrase": "", "sort": {}});
-        let resp = self.api.post(&KindId::UnboundHostAlias.spec().search_path(), Some(&body)).await.ok()?;
-        let rows = resp.get("rows")?.as_array()?;
-        Some(rows.iter().filter(|r| r.get("host").and_then(Value::as_str) == Some(host_uuid)).count())
+    /// Nombre d'objets rattachés (supprimés en cascade) : lignes du kind dépendant dont le champ vaut l'uuid.
+    async fn count_cascade(&self, cascade: crate::domain::kinds::Cascade, uuid: &str) -> Option<usize> {
+        let path = KindId::parse(cascade.kind)?.spec().search_path()?;
+        let (rows, total) = self.fetch_rows(&path, "", &Map::new(), 0, MAX_ROWS).await.ok()?;
+        if total > rows.len() as u64 {
+            return None;
+        }
+        Some(rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)).count())
     }
 
     pub async fn toggle(
@@ -656,12 +858,16 @@ impl OpnsenseService {
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
         let crud = self.ensure_writable(spec)?;
-        let takes_state =
-            crud.toggle.ok_or_else(|| ServiceError::InvalidInput(format!("{} n'a pas d'action toggle", spec.id)))?;
+        let toggle = crud
+            .toggle
+            .as_ref()
+            .ok_or_else(|| ServiceError::InvalidInput(format!("{} n'a pas d'action toggle", spec.id)))?;
         let mut path = crud_path(spec, CrudVerb::Toggle)?.arg(uuid)?;
-        match (enabled, takes_state) {
-            (Some(e), true) => path = path.arg(if e { "1" } else { "0" })?,
-            (Some(_), false) => {
+        match (enabled, toggle.mode) {
+            (Some(e), ToggleMode::Target) => path = path.arg(if e { "1" } else { "0" })?,
+            // firewall/d_nat : le paramètre est « disabled » (1 = désactiver).
+            (Some(e), ToggleMode::Inverted) => path = path.arg(if e { "0" } else { "1" })?,
+            (Some(_), ToggleMode::Flip) => {
                 return Err(ServiceError::InvalidInput(format!(
                     "{} ne permet qu'une bascule : omettre 'enabled'",
                     spec.id
@@ -687,7 +893,7 @@ impl OpnsenseService {
         let (backup, reference) = self.pre_write_backup(spec).await?;
         let resp = self.api.post(&path, None).await?;
         Ok(WriteOutcome {
-            kind: spec.id,
+            kind: spec.id.as_str(),
             action: "toggle",
             uuid: Some(uuid.into()),
             dry_run: false,
@@ -714,9 +920,14 @@ impl OpnsenseService {
     ) -> Result<ApplyOutcome, ServiceError> {
         let spec = kind.spec();
         self.ensure_writable(spec)?;
-        match spec.apply {
-            Apply::None => Err(ServiceError::ReadOnlyKind(spec.id)),
-            Apply::Reconfigure { module, controller, command } => {
+        match &spec.apply {
+            Apply::None => Err(ServiceError::InvalidInput(format!(
+                "{} n'a rien à appliquer (lecture seule ou écriture effective immédiatement)",
+                spec.id
+            ))),
+            Apply::Reconfigure(target) => {
+                let (module, controller, command) =
+                    (target.module.as_str(), target.controller.as_str(), target.command.as_str());
                 let mut steps = Steps::new(progress, if spec.apply_needs_confirmation { 3 } else { 2 });
                 // Verrou avant l'élicitation : aucune écriture ne peut s'intercaler entre l'accord et l'apply.
                 let _guard = self.write_lock.lock().await;
@@ -726,13 +937,19 @@ impl OpnsenseService {
                         "kea" => " Kea est arrêté puis redémarré : courte coupure DHCP.",
                         "wireguard" => " Les tunnels WireGuard sont reconfigurés : coupure possible des pairs.",
                         "unbound" => " Unbound est rechargé : courte coupure DNS.",
+                        "dnsmasq" => " dnsmasq est redémarré : courte coupure DNS et DHCP.",
                         "firewall" => " Les tables pf sont rechargées : un alias vidé peut couper l'accès.",
+                        "interfaces" => " Les interfaces sont reconfigurées : coupure réseau, perte d'accès possible.",
+                        "routes" | "routing" => {
+                            " Les routes et passerelles sont rechargées : perte d'accès ou d'Internet possible."
+                        }
                         _ => "",
                     };
+                    let level = if spec.apply_risk == Risk::Critical { "OPÉRATION CRITIQUE. " } else { "" };
                     self.require_confirmation(
                         confirmer,
                         &format!(
-                            "Appliquer TOUTES les modifications en attente de {} ({module}/{controller}/{command}) ?{warning}{}",
+                            "{level}Appliquer TOUTES les modifications en attente de {} ({module}/{controller}/{command}) ?{warning}{}",
                             spec.id,
                             reference_note(reference.as_ref())
                         ),
@@ -755,7 +972,7 @@ impl OpnsenseService {
                             )
                             .await;
                         return Err(ServiceError::ApplyFailed {
-                            kind: spec.id,
+                            kind: spec.id.as_str(),
                             message: e.to_string(),
                             api: Some(e.to_json()),
                             reference: reference.map(|r| r.file),
@@ -773,7 +990,7 @@ impl OpnsenseService {
                 steps.finish(&format!("{module}/{controller}/{command} appliqué")).await;
                 steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
                 Ok(ApplyOutcome {
-                    kind: spec.id,
+                    kind: spec.id.as_str(),
                     status: "applied",
                     backup: Some(backup),
                     reference_backup: reference,
@@ -799,7 +1016,7 @@ impl OpnsenseService {
         self.require_confirmation(
             confirmer,
             &format!(
-                "Recharger les règles de pare-feu (TOUTES les modifications en attente) ? OPNsense 26.x n'a plus de retour arrière automatique.{}",
+                "OPÉRATION CRITIQUE. Recharger le pare-feu (règles, NAT : TOUTES les modifications en attente) ? OPNsense 26.x n'a plus de retour arrière automatique.{}",
                 reference_note(reference.as_ref())
             ),
         )
@@ -837,7 +1054,7 @@ impl OpnsenseService {
                 steps.event(EventLevel::Notice, "règles de pare-feu rechargées ; API toujours joignable").await;
                 let reference = self.clear_reference(spec);
                 Ok(ApplyOutcome {
-                    kind: spec.id,
+                    kind: spec.id.as_str(),
                     status: "applied",
                     backup: Some(backup),
                     reference_backup: reference,
@@ -853,7 +1070,7 @@ impl OpnsenseService {
                     )
                     .await;
                 Ok(ApplyOutcome {
-                    kind: spec.id,
+                    kind: spec.id.as_str(),
                     status: "api_unreachable",
                     detail: format!(
                         "API injoignable après rechargement ({e}){}. {restore}",
@@ -866,7 +1083,12 @@ impl OpnsenseService {
             (Some((message, api)), Ok(())) => {
                 steps.finish("rechargement en échec ; API joignable").await;
                 steps.event(EventLevel::Error, "firewall/filter/apply en échec (API toujours joignable)").await;
-                Err(ServiceError::ApplyFailed { kind: spec.id, message, api, reference: reference.map(|r| r.file) })
+                Err(ServiceError::ApplyFailed {
+                    kind: spec.id.as_str(),
+                    message,
+                    api,
+                    reference: reference.map(|r| r.file),
+                })
             }
         }
     }
@@ -934,13 +1156,18 @@ impl OpnsenseService {
     }
 }
 
-/// wireguard.client : `setClientAction` repart de `servers=[]` quand le champ est absent, ce qui détache le
-/// pair de toutes les instances. On réinjecte la valeur courante, en chaîne « u1,u2 » (un tableau provoque un HTTP 500).
-fn preserve_implicit_fields(kind: KindId, current: &Value, patch: &mut Map<String, Value>) {
-    if kind == KindId::WireguardClient && !patch.contains_key("servers") {
-        let servers = current.get("servers").map(|v| item::as_text(&item::flatten(&json!({"servers": v}))["servers"]));
-        if let Some(s) = servers {
-            patch.insert("servers".into(), Value::String(s));
+/// Champs que le contrôleur remet à vide quand ils manquent au patch (`preserve_fields` du kind ; ex. wireguard.client :
+/// `setClientAction` repart de `servers=[]`, ce qui détacherait le pair de toutes ses instances). On réinjecte la
+/// valeur courante, en chaîne « u1,u2 » (un tableau provoque un HTTP 500).
+fn preserve_implicit_fields(spec: &KindSpec, current: &Value, patch: &mut Map<String, Value>) {
+    for field in &spec.preserve_fields {
+        if patch.contains_key(field) {
+            continue;
+        }
+        let value =
+            current.get(field).map(|v| item::as_text(&item::flatten(&json!({ field.as_str(): v }))[field.as_str()]));
+        if let Some(s) = value {
+            patch.insert(field.clone(), Value::String(s));
         }
     }
 }
@@ -971,7 +1198,12 @@ fn read_total(resp: &Value) -> Option<u64> {
 }
 
 fn crud_path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ServiceError> {
-    spec.crud_path(verb).ok_or(ServiceError::ReadOnlyKind(spec.id))
+    match &spec.crud {
+        None => Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
+        Some(_) => spec.crud_path(verb).ok_or_else(|| {
+            ServiceError::InvalidInput(format!("{} n'a pas d'action {} dans OPNsense", spec.id, verb.as_str()))
+        }),
+    }
 }
 
 /// Règle générée par OPNsense (automatique ou legacy) : visible mais non modifiable via l'API MVC.
@@ -1048,13 +1280,14 @@ mod unit {
     fn wireguard_servers_are_preserved_as_string() {
         let current = json!({"servers": {"u1": {"value": "wg0", "selected": 1}, "u2": {"value": "wg1", "selected": 1}, "u3": {"value": "wg2", "selected": 0}}});
         let mut patch = Map::new();
-        preserve_implicit_fields(KindId::WireguardClient, &current, &mut patch);
+        let wg = KindId::of("wireguard.client").spec();
+        preserve_implicit_fields(wg, &current, &mut patch);
         assert_eq!(patch["servers"], json!("u1,u2"));
         let mut explicit = json!({"servers": "u3"}).as_object().unwrap().clone();
-        preserve_implicit_fields(KindId::WireguardClient, &current, &mut explicit);
+        preserve_implicit_fields(wg, &current, &mut explicit);
         assert_eq!(explicit["servers"], json!("u3"));
         let mut other = Map::new();
-        preserve_implicit_fields(KindId::KeaReservation, &current, &mut other);
+        preserve_implicit_fields(KindId::of("kea.reservation").spec(), &current, &mut other);
         assert!(other.is_empty());
     }
 

@@ -22,7 +22,13 @@ use super::{
 };
 use crate::{
     app::{OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError},
-    domain::{catalog::Catalog, kinds::KindId, redact::Redactor},
+    domain::{
+        actions,
+        catalog::{Catalog, Endpoint},
+        kinds::KindId,
+        redact::Redactor,
+    },
+    opnsense::ApiPath,
 };
 
 // ---------- paramètres des outils ----------
@@ -35,6 +41,8 @@ use crate::{
 const MAX_ROWS: u64 = 500;
 /// Résultats maximaux de find_endpoints.
 const MAX_ENDPOINTS: usize = 500;
+/// Fiches maximales de list_kinds.
+const MAX_KINDS: usize = 200;
 /// uuid OPNsense (objets modifiables).
 const UUID_PATTERN: &str = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 /// Identifiant en lecture (uuid, ou identifiant d'une règle automatique).
@@ -159,6 +167,55 @@ pub struct FindEndpointsArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ListKindsArgs {
+    /// Module exact (ex. firewall, unbound, kea, haproxy). Sans module ni query : liste des modules.
+    #[schemars(length(max = 64))]
+    pub module: Option<String>,
+    /// Mots cherchés dans l'id, les alias et la description (tous doivent apparaître), ex. "nat", "dhcpv6 reservation"
+    #[schemars(length(max = 128))]
+    pub query: Option<String>,
+    /// Nombre maximal de fiches, de 1 à 200 (50 par défaut)
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSearchArgs {
+    /// Chemin d'une recherche (search*/query*) ou d'un journal diagnostics/log/<module>/<scope>, ex. "diagnostics/firewall/query_states"
+    #[schemars(length(min = 1, max = 512))]
+    pub path: String,
+    /// Filtre texte (searchPhrase)
+    #[schemars(length(max = 200))]
+    pub phrase: Option<String>,
+    /// Page, à partir de 1
+    #[schemars(range(min = 1))]
+    pub page: Option<u64>,
+    /// Lignes par page, de 1 à 500 (50 par défaut ; chargées par pages serveur de 50)
+    #[schemars(range(min = 1, max = 500))]
+    pub rows: Option<u64>,
+    /// Garde les champs vides
+    #[serde(default)]
+    pub full: bool,
+    /// Paramètres de recherche propres à l'endpoint (ex. {"severity": ["error"]}, {"category": "uuid"}) : scalaires ou listes
+    pub filters: Option<JsonObject>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActionArgs {
+    /// Chemin module/controller/command[/args], ex. "diagnostics/firewall/kill_states" ou "core/firmware/check"
+    #[schemars(length(min = 1, max = 512))]
+    pub path: String,
+    /// Corps JSON envoyé en POST (paramètres de l'action)
+    pub body: Option<JsonObject>,
+    /// Montre le niveau de risque et la confirmation qui sera demandée, sans rien exécuter
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApiGetArgs {
     /// Chemin module/controller/command[/args], ex. "routes/gateway/status"
     #[schemars(length(min = 1, max = 512))]
@@ -196,6 +253,27 @@ struct EndpointView<'a> {
     verb: &'a str,
     path: String,
     params: &'a str,
+    /// Outil qui sait appeler l'endpoint : kind (search/get/create…), api_get, api_search, action, ou refused.
+    usable_with: String,
+}
+
+/// Outil adapté à un endpoint du catalogue.
+fn usable_with(e: &Endpoint) -> String {
+    let c = Catalog::embedded();
+    let path = ApiPath::new(&e.module, &e.controller, &e.command);
+    match actions::classify(&path) {
+        Ok(p) if p.risk == actions::ActionRisk::Forbidden => "refused".into(),
+        Ok(p) => format!(
+            "action ({})",
+            serde_json::to_value(p.risk).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+        ),
+        Err(_) if c.is_safe_read(&e.module, &e.controller, &e.command).is_ok() => "api_get".into(),
+        Err(_) if c.is_safe_search(&path).is_ok() => "api_search".into(),
+        Err(msg) => match msg.split_once("relève du kind ") {
+            Some((_, rest)) => rest.split(" : ").next().map_or_else(|| "kind".into(), |k| format!("kind {k}")),
+            None => "refused".into(),
+        },
+    }
 }
 
 // ---------- serveur ----------
@@ -269,11 +347,17 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Liste les types d'objets gérables (kind) : Kea, Unbound, WireGuard, alias et règles de pare-feu, services.",
+        description = "Types d'objets gérables (kind) : tous les contrôleurs CRUD d'OPNsense et des plugins (~200 : pare-feu, NAT, DNS, DHCP, VPN, routes, interfaces, HAProxy…). Sans argument : modules et alias ; filtrer par module et/ou texte pour les fiches (opérations, apply, niveau de confirmation).",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn list_kinds(&self) -> Result<CallToolResult, McpError> {
-        respond::<Value>(Ok(resources::kinds_overview()))
+    async fn list_kinds(&self, Parameters(a): Parameters<ListKindsArgs>) -> Result<CallToolResult, McpError> {
+        let limit = a.limit.unwrap_or(50);
+        if !(1..=MAX_KINDS).contains(&limit) {
+            return invalid(format!("limit doit être entre 1 et {MAX_KINDS} (reçu {limit})"));
+        }
+        let (module, query) =
+            (a.module.as_deref().filter(|s| !s.is_empty()), a.query.as_deref().filter(|s| !s.is_empty()));
+        respond::<Value>(Ok(resources::kinds_list(module, query, limit)))
     }
 
     #[tool(
@@ -303,7 +387,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Crée un objet. Sauvegarde automatique de la configuration avant écriture. dry_run=true pour prévisualiser. Les modifications ne sont actives qu'après apply.",
+        description = "Crée un objet. Sauvegarde automatique de la configuration avant écriture. dry_run=true pour prévisualiser. Types critical_writes (interfaces, routes, NAT, sous-réseaux DHCP…) : confirmation de l'utilisateur humain. Les modifications ne sont actives qu'après apply.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -311,8 +395,13 @@ impl OpnsenseMcp {
             open_world_hint = false
         )
     )]
-    async fn create(&self, Parameters(a): Parameters<CreateArgs>) -> Result<CallToolResult, McpError> {
-        respond(self.svc.create(a.kind, a.item, a.dry_run).await)
+    async fn create(
+        &self,
+        round: ToolRound,
+        Parameters(a): Parameters<CreateArgs>,
+    ) -> Result<CallToolResponse, McpError> {
+        let gate = self.gate(&round);
+        gate.respond(self.svc.create(a.kind, a.item, a.dry_run, gate.confirmer()).await)
     }
 
     #[tool(
@@ -364,7 +453,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain pour les types marqués apply_needs_confirmation dans list_kinds : règles et alias du pare-feu, Unbound, Kea (redémarrage complet du DHCP) et WireGuard (tunnels renégociés). Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x).",
+        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain (apply_needs_confirmation dans list_kinds), renforcée quand apply_risk=critical : pare-feu et NAT, interfaces, routes et passerelles, VPN. Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x).",
         // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -375,7 +464,7 @@ impl OpnsenseMcp {
         let op: tasks::TaskOperation = Box::new(move |c| {
             Box::pin(async move { tool_result(svc.apply_observed(a.kind, c.as_ref(), &observer).await) })
         });
-        if let Some(task) = self.as_task(&round, &format!("apply {}", a.kind.spec().id), op) {
+        if let Some(task) = self.as_task(&round, &format!("apply {}", a.kind), op) {
             return Ok(task);
         }
         let gate = self.gate(&round);
@@ -429,7 +518,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Cherche dans le catalogue des ~2500 endpoints de l'API OPNsense (core + plugins) pour trouver un chemin utilisable avec api_get.",
+        description = "Cherche dans le catalogue des ~2500 endpoints de l'API OPNsense 26.7 (core + plugins) par module et mots-clés ; chaque résultat indique l'outil qui sait l'appeler (usable_with : kind, api_get, api_search, action, refused).",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn find_endpoints(&self, Parameters(a): Parameters<FindEndpointsArgs>) -> Result<CallToolResult, McpError> {
@@ -440,7 +529,7 @@ impl OpnsenseMcp {
         let hits: Vec<EndpointView> = Catalog::embedded()
             .find(a.module.as_deref(), a.query.as_deref(), limit)
             .into_iter()
-            .map(|e| EndpointView { verb: &e.verb, path: e.path(), params: &e.params })
+            .map(|e| EndpointView { verb: &e.verb, path: e.path(), params: &e.params, usable_with: usable_with(e) })
             .collect();
         respond::<Value>(Ok(json!({ "count": hits.len(), "endpoints": hits })))
     }
@@ -451,6 +540,43 @@ impl OpnsenseMcp {
     )]
     async fn api_get(&self, Parameters(a): Parameters<ApiGetArgs>) -> Result<CallToolResult, McpError> {
         respond(self.svc.api_get(&a.path).await)
+    }
+
+    #[tool(
+        description = "Recherche générique en lecture (POST paginé par 50 côté serveur) sur un endpoint search*/query* du catalogue (ex. unbound/settings/search_forward, diagnostics/firewall/query_states) ou un journal diagnostics/log/<module>/<scope> (ex. core/system, core/firewall). Comptes et sauvegardes exclus ; secrets masqués.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn api_search(&self, Parameters(a): Parameters<ApiSearchArgs>) -> Result<CallToolResult, McpError> {
+        if a.page == Some(0) {
+            return invalid("page commence à 1");
+        }
+        if let Some(r) = a.rows.filter(|r| !(1..=MAX_ROWS).contains(r)) {
+            return invalid(format!("rows doit être entre 1 et {MAX_ROWS} (reçu {r})"));
+        }
+        let opts = SearchOptions { phrase: a.phrase, page: a.page, rows: a.rows, full: a.full, ..Default::default() };
+        respond(self.svc.api_search(&a.path, &opts, &a.filters.unwrap_or_default()).await)
+    }
+
+    #[tool(
+        description = "Action OPNsense hors CRUD (vider des états pf, rafraîchir la DNSBL, vérifier ou appliquer les mises à jour, redémarrer, écrire des réglages généraux module/controller/set…), classée par risque : none (exécutée), confirm (confirmation de l'utilisateur humain), critical (confirmation renforcée), forbidden (arrêt, réglages d'usine, effacement de journaux, sauvegardes : jamais). Sauvegarde de la configuration avant toute action confirmée. dry_run=true donne le niveau sans rien exécuter. Les objets d'un kind passent par create/update/delete/toggle/apply.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn action(
+        &self,
+        round: ToolRound,
+        Parameters(a): Parameters<ActionArgs>,
+    ) -> Result<CallToolResponse, McpError> {
+        if !a.dry_run {
+            let (svc, path, body) = (self.svc.clone(), a.path.clone(), a.body.clone());
+            let op: tasks::TaskOperation = Box::new(move |c| {
+                Box::pin(async move { tool_result(svc.action(&path, body, false, c.as_ref()).await) })
+            });
+            if let Some(task) = self.as_task(&round, &format!("action {}", a.path), op) {
+                return Ok(task);
+            }
+        }
+        let gate = self.gate(&round);
+        gate.respond(self.svc.action(&a.path, a.body, a.dry_run, gate.confirmer()).await)
     }
 }
 
@@ -493,12 +619,15 @@ impl OpnsenseMcp {
     }
 }
 
-const INSTRUCTIONS: &str = "Administration d'OPNsense. Flux type : search(kind) → get(kind, uuid) → create/update (dry_run d'abord) → apply(kind). \
+const INSTRUCTIONS: &str = "Administration d'OPNsense. Trouver le type : list_kinds(module=…) ou list_kinds(query=…) ; un endpoint : find_endpoints. \
+Flux type : search(kind) → get(kind, uuid) → create/update (dry_run d'abord) → apply(kind). \
+Lectures hors kinds : api_get (GET) et api_search (recherches et journaux paginés) ; actions hors CRUD : action (dry_run donne le risque). \
 Les écritures ne sont actives qu'après apply ; une sauvegarde de configuration est prise localement avant chaque écriture. \
 apply(kind) applique tout ce qui est en attente dans le module, pas seulement la dernière écriture. \
 Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés. Demandent une confirmation à l'utilisateur humain, \
-que l'agent ne peut pas donner à sa place : les suppressions, l'apply des règles et alias du pare-feu, d'Unbound, de Kea et de WireGuard \
-(voir apply_needs_confirmation dans list_kinds), ainsi que l'arrêt et le redémarrage de services. \
+que l'agent ne peut pas donner à sa place : les suppressions, tout apply (règles, NAT et alias du pare-feu, Unbound, Kea avec redémarrage \
+complet du DHCP, WireGuard… ; confirmation renforcée pour pare-feu, NAT, interfaces, routes et VPN), \
+les écritures des types critical_writes, les actions confirm/critical, ainsi que l'arrêt et le redémarrage de services. \
 En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un argument invalide est signalé en erreur d'outil.";
 
 #[tool_handler(router = self.tool_router)]

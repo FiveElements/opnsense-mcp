@@ -77,7 +77,8 @@ async fn tools_are_few_and_correctly_annotated() {
     let client = connect(server).await;
     let tools = client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert!(tools.len() <= 15, "surface d'outils compacte: {names:?}");
+    // 16 outils génériques pour ~2500 endpoints : kinds (7), lectures (api_get, api_search), actions, état.
+    assert!(tools.len() <= 16, "surface d'outils compacte: {names:?}");
     for t in &tools {
         let ann = t.annotations.as_ref().unwrap_or_else(|| panic!("{} sans annotations", t.name));
         let read_only = ann.read_only_hint == Some(true);
@@ -91,9 +92,10 @@ async fn tools_are_few_and_correctly_annotated() {
                 | "system_status"
                 | "find_endpoints"
                 | "api_get"
+                | "api_search"
         );
         assert_eq!(read_only, expected_ro, "{}", t.name);
-        if matches!(t.name.as_ref(), "delete" | "apply" | "update" | "service_control") {
+        if matches!(t.name.as_ref(), "delete" | "apply" | "update" | "service_control" | "action") {
             assert_eq!(ann.destructive_hint, Some(true), "{}", t.name);
         }
         // Chaque apply recharge le service : jamais idempotent.
@@ -506,7 +508,7 @@ impl rmcp::ClientHandler for Human2026 {
     ) -> Result<rmcp::model::ElicitResult, rmcp::ErrorData> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let ElicitRequestParams::FormElicitationParams { message, .. } = request else { panic!("formulaire attendu") };
-        assert!(message.contains("Supprimer kea.reservation"), "{message}");
+        assert!(message.contains("Supprimer kea.dhcpv4.reservation"), "{message}");
         Ok(rmcp::model::ElicitResult::new(rmcp::model::ElicitationAction::Accept)
             .with_content(json!({"confirm": self.confirm})))
     }
@@ -848,4 +850,100 @@ async fn mrtr_over_sessionless_streamable_http() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     client.cancel().await.unwrap();
     ct.cancel();
+}
+
+// ---------- registre générique, api_search, action ----------
+
+#[tokio::test]
+async fn list_kinds_is_filterable_and_find_endpoints_names_the_tool() {
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect(server).await;
+    let all = call(&client, "list_kinds", json!({})).await;
+    let s = all.structured_content.unwrap();
+    assert!(s["count"].as_u64().unwrap() > 150);
+    assert!(s["modules"]["haproxy"].as_u64().unwrap() > 5, "plugins couverts");
+    assert!(s.get("kinds").is_none(), "sans filtre : résumé par module seulement");
+    let nat =
+        call(&client, "list_kinds", json!({"module": "firewall", "query": "nat"})).await.structured_content.unwrap();
+    let ids: Vec<&str> = nat["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"firewall.d_nat.rule"), "{ids:?}");
+    let dnat = nat["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == "firewall.d_nat.rule").unwrap();
+    assert_eq!(dnat["toggle"], "inverted");
+    assert_eq!(dnat["apply_risk"], "critical");
+    let eps =
+        call(&client, "find_endpoints", json!({"query": "firewall flush_states"})).await.structured_content.unwrap();
+    assert_eq!(eps["endpoints"][0]["usable_with"], "action (critical)");
+    let eps = call(&client, "find_endpoints", json!({"query": "kea dhcpv4 add_reservation"}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(eps["endpoints"][0]["usable_with"], "kind kea.dhcpv4.reservation");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn api_search_reads_paged_and_masked() {
+    let (opn, server, _dir) = setup(false).await;
+    Mock::given(method("POST"))
+        .and(path("/api/diagnostics/firewall/query_states"))
+        .and(wiremock::matchers::body_partial_json(json!({"rowCount": 50, "current": 1, "searchPhrase": "10.0.0.5"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rows": [{"label": "x", "src_addr": "10.0.0.5", "password": "p4ss"}],
+            "total": 1
+        })))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    let client = connect(server).await;
+    let res =
+        call(&client, "api_search", json!({"path": "diagnostics/firewall/query_states", "phrase": "10.0.0.5"})).await;
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    let s = res.structured_content.unwrap();
+    assert_eq!(s["rows"][0]["password"], "<set>");
+    let refused = call(&client, "api_search", json!({"path": "auth/user/search"})).await;
+    assert_eq!(refused.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn forbidden_action_never_reaches_opnsense() {
+    let (opn, server, _dir) = setup_with(true, true).await;
+    Mock::given(path("/api/core/system/halt")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&opn).await;
+    let client = connect(server).await;
+    let res = call(&client, "action", json!({"path": "core/system/halt"})).await;
+    assert_eq!(res.is_error, Some(true));
+    assert!(res.structured_content.unwrap()["error"].as_str().unwrap().contains("jamais"));
+    client.cancel().await.unwrap();
+}
+
+/// L'outil action suit les mêmes confirmations MRTR que delete : accord lié au chemin et au corps exacts.
+#[tokio::test]
+async fn mrtr_action_requires_the_human_and_binds_the_body() {
+    let (opn, server, dir) = setup(true).await;
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><opnsense></opnsense>"))
+        .mount(&opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/diagnostics/firewall/kill_states"))
+        .and(wiremock::matchers::body_json(json!({"filter": "10.0.0.5"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result": "ok"})))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    let kill = |ip: &str| {
+        CallToolRequestParams::new("action")
+            .with_arguments(args(json!({"path": "diagnostics/firewall/kill_states", "body": {"filter": ip}})))
+    };
+    let client = connect_2026(server, Human2026::new(true)).await;
+    let first = input_required(client.call_tool_once(kill("10.0.0.5")).await.unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "rien avant l'accord");
+    let state = first.request_state.unwrap();
+    // accord rejoué sur un autre corps : la question est reposée
+    let swapped = kill("0.0.0.0/0").with_input_responses(accept(true)).with_request_state(state.clone());
+    input_required(client.call_tool_once(swapped).await.unwrap());
+    let ok = kill("10.0.0.5").with_input_responses(accept(true)).with_request_state(state);
+    assert!(matches!(client.call_tool_once(ok).await.unwrap(), CallToolResponse::Complete(_)));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "sauvegarde après l'accord");
+    client.cancel().await.unwrap();
 }

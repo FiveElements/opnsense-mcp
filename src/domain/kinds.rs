@@ -1,129 +1,211 @@
-//! Types d'objets gérés en CRUD (P1) : un registre déclaratif plutôt qu'un outil par endpoint.
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+//! Registre des types d'objets (kinds) : les contrôleurs CRUD d'OPNsense deviennent des données.
+//!
+//! Trois sources, dans cet ordre :
+//! 1. `data/opnsense_models.json`, généré depuis les sources d'OPNsense (`examples/gen_models.rs`) : un kind par
+//!    collection d'un contrôleur ApiMutableModelControllerBase, id `module.controller.noun` ;
+//! 2. les surcharges écrites à la main (`super::overrides`) : alias d'ids historiques, confirmations,
+//!    séparateurs, lignes système en lecture seule, cascade, toggle inversé… ;
+//! 3. les kinds sans contrôleur CRUD (baux, services, `*_dot` routés par `__call`), dans `super::overrides::MANUAL`.
+//!
+//! Le niveau de confirmation est dérivé du risque (voir [`Risk`]) puis ajustable par surcharge.
+use std::{borrow::Cow, collections::BTreeMap, collections::HashMap, fmt, sync::OnceLock};
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::overrides::{self, ManualKind, Override};
 use crate::opnsense::ApiPath;
 
-/// Identifiant d'un type d'objet OPNsense.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum KindId {
-    #[serde(rename = "kea.subnet")]
-    KeaSubnet,
-    #[serde(rename = "kea.reservation")]
-    KeaReservation,
-    #[serde(rename = "kea.lease")]
-    KeaLease,
-    #[serde(rename = "unbound.host_override")]
-    UnboundHostOverride,
-    #[serde(rename = "unbound.host_alias")]
-    UnboundHostAlias,
-    #[serde(rename = "wireguard.client")]
-    WireguardClient,
-    #[serde(rename = "wireguard.server")]
-    WireguardServer,
-    #[serde(rename = "firewall.alias")]
-    FirewallAlias,
-    #[serde(rename = "firewall.rule")]
-    FirewallRule,
-    #[serde(rename = "core.service")]
-    CoreService,
+static MODELS: &str = include_str!("../../data/opnsense_models.json");
+
+/// Modules dont l'application peut couper l'accès d'administration ou le réseau : pare-feu et NAT, interfaces,
+/// routes et passerelles, VPN, routage dynamique.
+pub const CRITICAL_APPLY_MODULES: &[&str] = &[
+    "firewall",
+    "interfaces",
+    "routes",
+    "routing",
+    "ipsec",
+    "openvpn",
+    "wireguard",
+    "quagga",
+    "tinc",
+    "tailscale",
+    "netbird",
+    "zerotier",
+    "openconnect",
+];
+
+/// Modules dont chaque modification (update, toggle, create) demande une confirmation : un objet y porte
+/// l'accès réseau (VLAN, VIP, route, passerelle) ou du matériel cryptographique (autorités, certificats).
+pub const CRITICAL_WRITE_MODULES: &[&str] = &["interfaces", "routes", "routing", "trust"];
+
+// ---------- forme générée ----------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GeneratedKind {
+    pub id: String,
+    pub group: String,
+    pub module: String,
+    pub controller: String,
+    #[serde(default)]
+    pub noun: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub model_path: Option<String>,
+    pub body_key: String,
+    #[serde(default)]
+    pub search: Option<String>,
+    pub get: String,
+    #[serde(default)]
+    pub add: Option<String>,
+    #[serde(default)]
+    pub set: Option<String>,
+    #[serde(default)]
+    pub del: Option<String>,
+    #[serde(default)]
+    pub toggle: Option<String>,
+    #[serde(default)]
+    pub toggle_mode: Option<String>,
+    #[serde(default)]
+    pub apply: Option<String>,
+    #[serde(default)]
+    pub apply_kind: Option<String>,
+    #[serde(default)]
+    pub secret_fields: Vec<String>,
+    #[serde(default)]
+    pub list_separators: BTreeMap<String, String>,
 }
 
-impl KindId {
-    pub const ALL: [KindId; 10] = [
-        KindId::KeaSubnet,
-        KindId::KeaReservation,
-        KindId::KeaLease,
-        KindId::UnboundHostOverride,
-        KindId::UnboundHostAlias,
-        KindId::WireguardClient,
-        KindId::WireguardServer,
-        KindId::FirewallAlias,
-        KindId::FirewallRule,
-        KindId::CoreService,
-    ];
+#[derive(Debug, Deserialize)]
+struct GeneratedFile {
+    core: String,
+    plugins: String,
+    kinds: Vec<GeneratedKind>,
+}
 
-    pub fn spec(self) -> &'static KindSpec {
-        match self {
-            KindId::KeaSubnet => &KEA_SUBNET,
-            KindId::KeaReservation => &KEA_RESERVATION,
-            KindId::KeaLease => &KEA_LEASE,
-            KindId::UnboundHostOverride => &UNBOUND_HOST_OVERRIDE,
-            KindId::UnboundHostAlias => &UNBOUND_HOST_ALIAS,
-            KindId::WireguardClient => &WIREGUARD_CLIENT,
-            KindId::WireguardServer => &WIREGUARD_SERVER,
-            KindId::FirewallAlias => &FIREWALL_ALIAS,
-            KindId::FirewallRule => &FIREWALL_RULE,
-            KindId::CoreService => &CORE_SERVICE,
-        }
+// ---------- spécification ----------
+
+/// Niveau de risque d'une opération, d'où découle la confirmation demandée à l'humain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Risk {
+    /// Aucun effet à appliquer.
+    Low,
+    /// Confirmation simple.
+    Normal,
+    /// Confirmation renforcée : coupure réseau ou perte de l'accès d'administration possible.
+    Critical,
+}
+
+/// Sens du paramètre d'état de l'action toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToggleMode {
+    /// `toggle_x/<uuid>` : bascule seulement.
+    Flip,
+    /// `toggle_x/<uuid>/<0|1>` : 1 = activé.
+    Target,
+    /// `toggle_x/<uuid>/<0|1>` : 1 = **désactivé** (firewall/d_nat, paramètre `$disabled`).
+    Inverted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toggle {
+    pub command: String,
+    pub mode: ToggleMode,
+}
+
+/// Opérations CRUD d'un type : commandes du contrôleur, corps enveloppé dans `body_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crud {
+    pub body_key: String,
+    pub get: String,
+    pub add: Option<String>,
+    pub set: Option<String>,
+    pub del: Option<String>,
+    pub toggle: Option<Toggle>,
+}
+
+/// Endpoint `module/controller/command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint3 {
+    pub module: String,
+    pub controller: String,
+    pub command: String,
+}
+
+impl Endpoint3 {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut it = raw.split('/');
+        let (m, c, cmd) = (it.next()?, it.next()?, it.next()?);
+        (it.next().is_none() && !m.is_empty() && !c.is_empty() && !cmd.is_empty()).then(|| Self {
+            module: m.into(),
+            controller: c.into(),
+            command: cmd.into(),
+        })
+    }
+    pub fn path(&self) -> ApiPath {
+        ApiPath::new(&self.module, &self.controller, &self.command)
     }
 }
 
-/// Opérations CRUD d'un type : `<verbe>_<noun>` sur le contrôleur, corps enveloppé dans `body_key`.
-#[derive(Debug)]
-pub struct Crud {
-    pub noun: &'static str,
-    pub body_key: &'static str,
-    /// `None` : pas d'action toggle. `Some(true)` : `toggle_<noun>/<uuid>/<0|1>` accepte l'état cible.
-    pub toggle: Option<bool>,
+impl fmt::Display for Endpoint3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.module, self.controller, self.command)
+    }
 }
 
 /// Comment appliquer les modifications en attente.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Apply {
-    /// Rien à appliquer (lecture seule).
+    /// Rien à appliquer (lecture seule, ou écriture effective immédiatement).
     None,
     /// POST sur l'endpoint de reconfiguration du service.
-    Reconfigure { module: &'static str, controller: &'static str, command: &'static str },
-    /// POST firewall/filter/apply (rechargement ; pas de rollback automatique depuis 26.x).
+    Reconfigure(Endpoint3),
+    /// Rechargement pf (`apply` de FilterBaseController : règles et NAT ; pas de rollback automatique depuis 26.x).
     FirewallReload,
 }
 
-#[derive(Debug)]
-pub struct KindSpec {
-    pub id: &'static str,
-    pub description: &'static str,
-    pub module: &'static str,
-    pub controller: &'static str,
-    pub search_command: &'static str,
-    pub crud: Option<Crud>,
-    pub apply: Apply,
-    /// L'application doit être confirmée par l'utilisateur (élicitation).
-    pub apply_needs_confirmation: bool,
-    /// update/toggle demandent aussi une confirmation (objet dont dépend tout un service).
-    pub critical_writes: bool,
-    /// Séparateur de liste par champ quand ce n'est pas la virgule (ex. `content` d'un alias : retour ligne).
-    pub list_separators: &'static [(&'static str, &'static str)],
+/// Suppression en cascade : les objets du kind `kind` dont le champ `field` vaut l'uuid supprimé disparaissent aussi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cascade {
+    pub kind: &'static str,
+    pub field: &'static str,
 }
 
-impl KindSpec {
-    pub fn search_path(&self) -> ApiPath {
-        ApiPath::new(self.module, self.controller, self.search_command)
-    }
-
-    /// Chemin `<verb>_<noun>` (get/add/set/del/toggle) ; `None` si le type est en lecture seule.
-    pub fn crud_path(&self, verb: CrudVerb) -> Option<ApiPath> {
-        let crud = self.crud.as_ref()?;
-        Some(ApiPath::new(self.module, self.controller, &format!("{}_{}", verb.as_str(), crud.noun)))
-    }
-
-    /// Description lisible de l'application (« kea/service/reconfigure »).
-    pub fn apply_label(&self) -> String {
-        match self.apply {
-            Apply::None => "aucune".into(),
-            Apply::Reconfigure { module, controller, command } => format!("{module}/{controller}/{command}"),
-            Apply::FirewallReload => "firewall/filter/apply".into(),
-        }
-    }
-
-    /// Séparateur de liste du champ `field` (virgule par défaut).
-    pub fn separator(&self, field: &str) -> &'static str {
-        self.list_separators.iter().find(|(f, _)| *f == field).map_or(",", |(_, s)| s)
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        self.crud.is_none()
-    }
+#[derive(Debug, Clone)]
+pub struct KindSpec {
+    /// `module.controller.noun` (ou id historique pour les kinds écrits à la main).
+    pub id: String,
+    /// Autres noms acceptés (ids historiques : `kea.reservation`, `firewall.alias`…).
+    pub aliases: Vec<String>,
+    pub description: String,
+    /// `core`, `plugins` ou `manual`.
+    pub group: String,
+    pub module: String,
+    pub controller: String,
+    pub search_command: Option<String>,
+    pub crud: Option<Crud>,
+    pub apply: Apply,
+    /// Risque de l'application (`apply`).
+    pub apply_risk: Risk,
+    /// L'application doit être confirmée par l'utilisateur (élicitation ou MRTR).
+    pub apply_needs_confirmation: bool,
+    /// create/update/toggle demandent aussi une confirmation (objet dont dépend tout un service ou l'accès réseau).
+    pub critical_writes: bool,
+    /// Séparateur de liste par champ quand ce n'est pas la virgule (ex. `content` d'un alias : retour ligne).
+    pub list_separators: Vec<(String, String)>,
+    /// Champs secrets connus du modèle (PasswordField…), masqués en plus des règles par nom du `Redactor`.
+    pub secret_fields: Vec<String>,
+    /// La recherche mêle des lignes générées par OPNsense (`is_automatic`, `legacy`) : lecture seule, filtrées par `scope`.
+    pub system_rows: bool,
+    pub cascade: Option<Cascade>,
+    /// Champs réinjectés depuis l'objet courant quand le patch ne les donne pas (le contrôleur les remettrait à vide).
+    pub preserve_fields: Vec<String>,
+    /// Remarques montrées à l'agent (SafeDelete, sémantique particulière…).
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +218,7 @@ pub enum CrudVerb {
 }
 
 impl CrudVerb {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             CrudVerb::Get => "get",
             CrudVerb::Add => "add",
@@ -147,198 +229,480 @@ impl CrudVerb {
     }
 }
 
-const KEA_RECONFIGURE: Apply = Apply::Reconfigure { module: "kea", controller: "service", command: "reconfigure" };
-const UNBOUND_RECONFIGURE: Apply =
-    Apply::Reconfigure { module: "unbound", controller: "service", command: "reconfigure" };
-const WG_RECONFIGURE: Apply = Apply::Reconfigure { module: "wireguard", controller: "service", command: "reconfigure" };
+impl KindSpec {
+    pub fn search_path(&self) -> Option<ApiPath> {
+        self.search_command.as_deref().map(|c| ApiPath::new(&self.module, &self.controller, c))
+    }
 
-static KEA_SUBNET: KindSpec = KindSpec {
-    id: "kea.subnet",
-    description: "Sous-réseaux DHCPv4 Kea (pools, options)",
-    module: "kea",
-    controller: "dhcpv4",
-    search_command: "search_subnet",
-    crud: Some(Crud { noun: "subnet", body_key: "subnet4", toggle: None }),
-    apply: KEA_RECONFIGURE,
-    // reconfigure de Kea = arrêt/redémarrage complet (reconfigureForceRestart) : coupure DHCP
-    apply_needs_confirmation: true,
-    critical_writes: true,
-    list_separators: &[],
-};
-static KEA_RESERVATION: KindSpec = KindSpec {
-    id: "kea.reservation",
-    description: "Réservations DHCPv4 Kea (MAC → IP, hostname, description)",
-    module: "kea",
-    controller: "dhcpv4",
-    search_command: "search_reservation",
-    crud: Some(Crud { noun: "reservation", body_key: "reservation", toggle: None }),
-    apply: KEA_RECONFIGURE,
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[],
-};
-static KEA_LEASE: KindSpec = KindSpec {
-    id: "kea.lease",
-    description: "Baux DHCPv4 Kea actifs (lecture seule)",
-    module: "kea",
-    controller: "leases4",
-    search_command: "search",
-    crud: None,
-    apply: Apply::None,
-    apply_needs_confirmation: false,
-    critical_writes: false,
-    list_separators: &[],
-};
-static UNBOUND_HOST_OVERRIDE: KindSpec = KindSpec {
-    id: "unbound.host_override",
-    description: "Surcharges d'hôtes Unbound (A/AAAA/MX)",
-    module: "unbound",
-    controller: "settings",
-    search_command: "search_host_override",
-    crud: Some(Crud { noun: "host_override", body_key: "host", toggle: Some(true) }),
-    apply: UNBOUND_RECONFIGURE,
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[],
-};
-static UNBOUND_HOST_ALIAS: KindSpec = KindSpec {
-    id: "unbound.host_alias",
-    description: "Alias de surcharges d'hôtes Unbound",
-    module: "unbound",
-    controller: "settings",
-    search_command: "search_host_alias",
-    crud: Some(Crud { noun: "host_alias", body_key: "alias", toggle: Some(true) }),
-    apply: UNBOUND_RECONFIGURE,
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[],
-};
-static WIREGUARD_CLIENT: KindSpec = KindSpec {
-    id: "wireguard.client",
-    description: "Pairs WireGuard (clés, PSK, allowed IPs, keepalive)",
-    module: "wireguard",
-    controller: "client",
-    search_command: "search_client",
-    crud: Some(Crud { noun: "client", body_key: "client", toggle: Some(true) }),
-    apply: WG_RECONFIGURE,
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[],
-};
-static WIREGUARD_SERVER: KindSpec = KindSpec {
-    id: "wireguard.server",
-    description: "Instances WireGuard locales (interfaces wg)",
-    module: "wireguard",
-    controller: "server",
-    search_command: "search_server",
-    crud: Some(Crud { noun: "server", body_key: "server", toggle: Some(true) }),
-    apply: WG_RECONFIGURE,
-    apply_needs_confirmation: true,
-    critical_writes: true,
-    list_separators: &[],
-};
-static FIREWALL_ALIAS: KindSpec = KindSpec {
-    id: "firewall.alias",
-    description: "Alias du pare-feu (hôtes, réseaux, ports, URL tables)",
-    module: "firewall",
-    controller: "alias",
-    search_command: "search_item",
-    crud: Some(Crud { noun: "item", body_key: "alias", toggle: Some(true) }),
-    apply: Apply::Reconfigure { module: "firewall", controller: "alias", command: "reconfigure" },
-    // recharge les tables pf en direct : un alias vidé peut couper l'accès d'administration
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[("content", "\n")],
-};
-static FIREWALL_RULE: KindSpec = KindSpec {
-    id: "firewall.rule",
-    description: "Règles de filtrage MVC (Firewall > Rules [new] / Automation)",
-    module: "firewall",
-    controller: "filter",
-    search_command: "search_rule",
-    crud: Some(Crud { noun: "rule", body_key: "rule", toggle: Some(true) }),
-    apply: Apply::FirewallReload,
-    apply_needs_confirmation: true,
-    critical_writes: false,
-    list_separators: &[],
-};
-static CORE_SERVICE: KindSpec = KindSpec {
-    id: "core.service",
-    description: "Services système (état running) ; pilotage via service_control",
-    module: "core",
-    controller: "service",
-    search_command: "search",
-    crud: None,
-    apply: Apply::None,
-    apply_needs_confirmation: false,
-    critical_writes: false,
-    list_separators: &[],
-};
+    /// Commande d'un verbe CRUD ; `None` si le type est en lecture seule ou n'a pas cette action.
+    pub fn crud_command(&self, verb: CrudVerb) -> Option<&str> {
+        let crud = self.crud.as_ref()?;
+        match verb {
+            CrudVerb::Get => Some(crud.get.as_str()),
+            CrudVerb::Add => crud.add.as_deref(),
+            CrudVerb::Set => crud.set.as_deref(),
+            CrudVerb::Del => crud.del.as_deref(),
+            CrudVerb::Toggle => crud.toggle.as_ref().map(|t| t.command.as_str()),
+        }
+    }
+
+    /// Chemin de l'action CRUD (get/add/set/del/toggle).
+    pub fn crud_path(&self, verb: CrudVerb) -> Option<ApiPath> {
+        self.crud_command(verb).map(|c| ApiPath::new(&self.module, &self.controller, c))
+    }
+
+    /// Description lisible de l'application (« kea/service/reconfigure »).
+    pub fn apply_label(&self) -> String {
+        match &self.apply {
+            Apply::None => "aucune".into(),
+            Apply::Reconfigure(e) => e.to_string(),
+            Apply::FirewallReload => "firewall/filter/apply".into(),
+        }
+    }
+
+    /// Séparateur de liste du champ `field` (virgule par défaut).
+    pub fn separator(&self, field: &str) -> &str {
+        self.list_separators.iter().find(|(f, _)| f == field).map_or(",", |(_, s)| s.as_str())
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.crud.is_none()
+    }
+
+    /// Le nom donné (id ou alias) désigne-t-il ce type ?
+    pub fn answers_to(&self, name: &str) -> bool {
+        self.id == name || self.aliases.iter().any(|a| a == name)
+    }
+
+    fn from_generated(g: GeneratedKind) -> Self {
+        let apply = match (g.apply.as_deref().and_then(Endpoint3::parse), g.apply_kind.as_deref()) {
+            (Some(_), Some("filter")) => Apply::FirewallReload,
+            (Some(e), _) => Apply::Reconfigure(e),
+            (None, _) => Apply::None,
+        };
+        let toggle = g.toggle.map(|command| Toggle {
+            command,
+            mode: match g.toggle_mode.as_deref() {
+                Some("inverted") => ToggleMode::Inverted,
+                Some("flip") => ToggleMode::Flip,
+                _ => ToggleMode::Target,
+            },
+        });
+        let label = if g.noun.is_empty() { g.body_key.clone() } else { g.noun.clone() };
+        let description = if g.description.is_empty() {
+            format!("{}/{} : {label}", g.module, g.controller)
+        } else {
+            format!("{} : {label}", g.description)
+        };
+        let mut spec = Self {
+            id: g.id,
+            aliases: vec![],
+            description,
+            group: g.group,
+            module: g.module,
+            controller: g.controller,
+            search_command: g.search,
+            crud: Some(Crud { body_key: g.body_key, get: g.get, add: g.add, set: g.set, del: g.del, toggle }),
+            apply,
+            apply_risk: Risk::Low,
+            apply_needs_confirmation: false,
+            critical_writes: false,
+            list_separators: g.list_separators.into_iter().collect(),
+            secret_fields: g.secret_fields,
+            system_rows: false,
+            cascade: None,
+            preserve_fields: vec![],
+            notes: vec![],
+        };
+        spec.derive_risk();
+        spec
+    }
+
+    fn from_manual(m: &ManualKind) -> Self {
+        let apply = match Endpoint3::parse(m.apply) {
+            Some(_) if m.apply_is_filter => Apply::FirewallReload,
+            Some(e) => Apply::Reconfigure(e),
+            None => Apply::None,
+        };
+        let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        let crud = m.crud.as_ref().map(|c| Crud {
+            body_key: c.body_key.into(),
+            get: c.get.into(),
+            add: opt(c.add),
+            set: opt(c.set),
+            del: opt(c.del),
+            toggle: opt(c.toggle).map(|command| Toggle { command, mode: c.toggle_mode }),
+        });
+        let mut spec = Self {
+            id: m.id.into(),
+            aliases: m.aliases.iter().map(|s| (*s).to_owned()).collect(),
+            description: m.description.into(),
+            group: "manual".into(),
+            module: m.module.into(),
+            controller: m.controller.into(),
+            search_command: opt(m.search),
+            crud,
+            apply,
+            apply_risk: Risk::Low,
+            apply_needs_confirmation: false,
+            critical_writes: false,
+            list_separators: m.separators.iter().map(|(f, s)| ((*f).to_owned(), (*s).to_owned())).collect(),
+            secret_fields: m.secret_fields.iter().map(|s| (*s).to_owned()).collect(),
+            system_rows: false,
+            cascade: None,
+            preserve_fields: vec![],
+            notes: vec![],
+        };
+        spec.derive_risk();
+        spec
+    }
+
+    /// Risque par défaut : toute application se confirme ; pare-feu, NAT, interfaces, routes, passerelles et VPN
+    /// sont critiques. Certains modules rendent aussi chaque écriture critique.
+    fn derive_risk(&mut self) {
+        self.apply_risk = match &self.apply {
+            Apply::None => Risk::Low,
+            Apply::FirewallReload => Risk::Critical,
+            Apply::Reconfigure(_) if CRITICAL_APPLY_MODULES.contains(&self.module.as_str()) => Risk::Critical,
+            Apply::Reconfigure(_) => Risk::Normal,
+        };
+        self.apply_needs_confirmation = self.apply != Apply::None;
+        self.critical_writes = CRITICAL_WRITE_MODULES.contains(&self.module.as_str());
+    }
+
+    /// Applique une surcharge (voir `overrides.rs`).
+    fn apply_override(&mut self, o: &Override) {
+        self.aliases.extend(o.aliases.iter().map(|s| (*s).to_owned()));
+        if let Some(d) = o.description {
+            self.description = d.into();
+        }
+        if let Some(r) = o.apply_risk {
+            self.apply_risk = r;
+        }
+        if let Some(c) = o.critical_writes {
+            self.critical_writes = c;
+        }
+        for (f, s) in o.separators {
+            self.list_separators.retain(|(k, _)| k != f);
+            self.list_separators.push(((*f).to_owned(), (*s).to_owned()));
+        }
+        self.secret_fields.extend(o.secret_fields.iter().map(|s| (*s).to_owned()));
+        self.system_rows |= o.system_rows;
+        if o.cascade.is_some() {
+            self.cascade = o.cascade;
+        }
+        self.preserve_fields.extend(o.preserve_fields.iter().map(|s| (*s).to_owned()));
+        self.notes.extend(o.notes.iter().map(|s| (*s).to_owned()));
+        if let (Some(mode), Some(crud)) = (o.toggle_mode, self.crud.as_mut())
+            && let Some(t) = crud.toggle.as_mut()
+        {
+            t.mode = mode;
+        }
+        if o.read_only {
+            self.crud = None;
+            self.apply = Apply::None;
+            self.apply_needs_confirmation = false;
+            self.apply_risk = Risk::Low;
+        }
+        if o.apply_none {
+            self.apply = Apply::None;
+            self.apply_needs_confirmation = false;
+            self.apply_risk = Risk::Low;
+        }
+    }
+}
+
+// ---------- registre ----------
+
+pub struct Registry {
+    kinds: Vec<KindSpec>,
+    by_name: HashMap<String, usize>,
+    /// Tags OPNsense des sources du registre généré.
+    pub source_core: String,
+    pub source_plugins: String,
+}
+
+impl Registry {
+    pub fn embedded() -> &'static Registry {
+        static REGISTRY: OnceLock<Registry> = OnceLock::new();
+        REGISTRY.get_or_init(|| Registry::build(MODELS).expect("registre des kinds embarqué valide"))
+    }
+
+    /// Construit le registre : kinds générés (hors modules refusés), surcharges, puis kinds manuels.
+    pub fn build(raw: &str) -> Result<Registry, String> {
+        let file: GeneratedFile = serde_json::from_str(raw).map_err(|e| format!("opnsense_models.json: {e}"))?;
+        let mut kinds: Vec<KindSpec> = file
+            .kinds
+            .into_iter()
+            .filter(|g| !overrides::DENIED_MODULES.contains(&g.module.as_str()))
+            .filter(|g| !overrides::DENIED_KINDS.contains(&g.id.as_str()))
+            .map(KindSpec::from_generated)
+            .collect();
+        kinds.extend(overrides::MANUAL.iter().map(KindSpec::from_manual));
+        for o in overrides::OVERRIDES {
+            let spec = kinds
+                .iter_mut()
+                .find(|k| k.id == o.id)
+                .ok_or_else(|| format!("surcharge pour un kind inconnu : {}", o.id))?;
+            spec.apply_override(o);
+        }
+        kinds.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut by_name = HashMap::new();
+        for (i, k) in kinds.iter().enumerate() {
+            for name in std::iter::once(&k.id).chain(&k.aliases) {
+                if by_name.insert(name.clone(), i).is_some() {
+                    return Err(format!("nom de kind en double : {name}"));
+                }
+            }
+        }
+        Ok(Registry { kinds, by_name, source_core: file.core, source_plugins: file.plugins })
+    }
+
+    pub fn get(&'static self, name: &str) -> Option<KindId> {
+        self.by_name.get(name).map(|&i| KindId(&self.kinds[i]))
+    }
+
+    pub fn all(&'static self) -> impl Iterator<Item = KindId> {
+        self.kinds.iter().map(KindId)
+    }
+
+    pub fn len(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
+    /// Kinds filtrés par module exact et/ou texte (sous-chaînes de l'id, des alias ou de la description ;
+    /// tous les mots doivent apparaître).
+    pub fn find(&'static self, module: Option<&str>, query: Option<&str>) -> Vec<KindId> {
+        let words: Vec<String> = query.unwrap_or_default().split_whitespace().map(str::to_lowercase).collect();
+        self.all()
+            .filter(|k| module.is_none_or(|m| k.spec().module.eq_ignore_ascii_case(m)))
+            .filter(|k| {
+                let s = k.spec();
+                let hay = format!("{} {} {}", s.id, s.aliases.join(" "), s.description).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .collect()
+    }
+}
+
+// ---------- identifiant ----------
+
+/// Référence vers un type du registre ; se (dé)sérialise par son id texte (alias acceptés en entrée).
+#[derive(Clone, Copy)]
+pub struct KindId(&'static KindSpec);
+
+impl KindId {
+    pub fn spec(self) -> &'static KindSpec {
+        self.0
+    }
+    pub fn id(self) -> &'static str {
+        self.0.id.as_str()
+    }
+    /// Id ou alias ; `None` si inconnu.
+    pub fn parse(name: &str) -> Option<KindId> {
+        Registry::embedded().get(name)
+    }
+    /// Kind du registre embarqué ; panique si l'id est inconnu (réservé aux ids écrits dans le code et testés).
+    pub fn of(name: &str) -> KindId {
+        Self::parse(name).unwrap_or_else(|| panic!("kind inconnu dans le code : {name}"))
+    }
+    pub fn all() -> impl Iterator<Item = KindId> {
+        Registry::embedded().all()
+    }
+}
+
+impl PartialEq for KindId {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+impl Eq for KindId {}
+
+impl std::hash::Hash for KindId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.id.hash(state);
+    }
+}
+
+impl fmt::Debug for KindId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KindId({})", self.0.id)
+    }
+}
+
+impl fmt::Display for KindId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.id)
+    }
+}
+
+impl Serialize for KindId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0.id)
+    }
+}
+
+impl<'de> Deserialize<'de> for KindId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        KindId::parse(&name).ok_or_else(|| {
+            let shown: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+            serde::de::Error::custom(format!("kind inconnu : {shown:?} (voir list_kinds, filtre par module ou texte)"))
+        })
+    }
+}
+
+impl JsonSchema for KindId {
+    fn schema_name() -> Cow<'static, str> {
+        "KindId".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "description": "Type d'objet : id « module.controller.noun » ou alias historique (kea.reservation, firewall.alias…). Voir list_kinds.",
+            "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+){1,2}$",
+            "maxLength": 96
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
     use crate::domain::catalog::Catalog;
 
+    /// Ids historiques (avant le registre généré) : ils doivent rester acceptés.
+    const LEGACY: &[(&str, &str)] = &[
+        ("kea.subnet", "kea.dhcpv4.subnet"),
+        ("kea.reservation", "kea.dhcpv4.reservation"),
+        ("kea.lease", "kea.leases4.lease"),
+        ("unbound.host_override", "unbound.settings.host_override"),
+        ("unbound.host_alias", "unbound.settings.host_alias"),
+        ("wireguard.client", "wireguard.client.client"),
+        ("wireguard.server", "wireguard.server.server"),
+        ("firewall.alias", "firewall.alias.item"),
+        ("firewall.rule", "firewall.filter.rule"),
+        ("core.service", "core.service.service"),
+    ];
+
     #[test]
-    fn ids_roundtrip_through_serde() {
-        for k in KindId::ALL {
+    fn registry_is_large_and_ids_are_unique() {
+        let r = Registry::embedded();
+        assert!(r.len() > 150, "{}", r.len());
+        assert_eq!(r.source_core, "26.7.11");
+        // build() refuse les doublons d'id ou d'alias : le registre embarqué s'est construit.
+        assert!(KindId::all().all(|k| k.spec().id.split('.').count() >= 2));
+    }
+
+    #[test]
+    fn legacy_ids_remain_accepted() {
+        for (old, new) in LEGACY {
+            let k = KindId::parse(old).unwrap_or_else(|| panic!("{old}"));
+            assert_eq!(k.id(), *new);
+            assert_eq!(KindId::parse(new), Some(k));
             let json = serde_json::to_value(k).unwrap();
-            assert_eq!(json.as_str().unwrap(), k.spec().id);
-            assert_eq!(serde_json::from_value::<KindId>(json).unwrap(), k);
+            assert_eq!(json, serde_json::json!(new));
+            assert_eq!(serde_json::from_value::<KindId>(serde_json::json!(old)).unwrap(), k);
         }
+        assert!(serde_json::from_value::<KindId>(serde_json::json!("pas.un.kind")).is_err());
     }
 
     #[test]
-    fn ids_are_unique() {
-        let ids: HashSet<_> = KindId::ALL.iter().map(|k| k.spec().id).collect();
-        assert_eq!(ids.len(), KindId::ALL.len());
+    fn generated_matches_former_hand_written_kinds() {
+        let s = KindId::of("kea.subnet").spec();
+        assert_eq!(s.crud.as_ref().unwrap().body_key, "subnet4");
+        assert!(s.critical_writes && s.apply_needs_confirmation);
+        assert_eq!(s.apply_label(), "kea/service/reconfigure");
+        let r = KindId::of("kea.reservation").spec();
+        assert_eq!(r.crud_path(CrudVerb::Set).unwrap().to_string(), "kea/dhcpv4/set_reservation");
+        assert!(r.crud.as_ref().unwrap().toggle.is_none());
+        assert_eq!(KindId::of("unbound.host_override").spec().crud.as_ref().unwrap().body_key, "host");
+        assert_eq!(KindId::of("unbound.host_alias").spec().crud.as_ref().unwrap().body_key, "alias");
+        assert!(KindId::of("wireguard.server").spec().critical_writes);
+        assert_eq!(KindId::of("firewall.rule").spec().apply, Apply::FirewallReload);
+        assert!(KindId::of("firewall.rule").spec().system_rows);
+        assert!(KindId::of("kea.lease").spec().is_read_only());
+        assert!(KindId::of("kea.lease").spec().crud_path(CrudVerb::Get).is_none());
     }
 
     #[test]
-    fn crud_paths_follow_noun_convention() {
-        let spec = KindId::KeaReservation.spec();
-        assert_eq!(spec.crud_path(CrudVerb::Set).unwrap().to_string(), "kea/dhcpv4/set_reservation");
-        assert!(KindId::KeaLease.spec().crud_path(CrudVerb::Get).is_none());
+    fn separators_and_secret_fields() {
+        let alias = KindId::of("firewall.alias").spec();
+        assert_eq!(alias.separator("content"), "\n");
+        assert_eq!(alias.separator("proto"), ",");
+        assert!(alias.secret_fields.iter().any(|f| f == "password"));
+        assert_eq!(KindId::of("wireguard.client").spec().separator("servers"), ",");
     }
 
     #[test]
-    fn alias_content_uses_newline_separator() {
-        assert_eq!(KindId::FirewallAlias.spec().separator("content"), "\n");
-        assert_eq!(KindId::FirewallAlias.spec().separator("proto"), ",");
-        assert_eq!(KindId::WireguardClient.spec().separator("servers"), ",");
+    fn special_forms_are_generated() {
+        // commandes sans underscore
+        let route = KindId::of("routes.routes.route").spec();
+        assert_eq!(route.search_command.as_deref(), Some("searchroute"));
+        assert_eq!(route.crud_path(CrudVerb::Add).unwrap().to_string(), "routes/routes/addroute");
+        // toggle inversé ($disabled)
+        let dnat = KindId::of("firewall.d_nat.rule").spec();
+        assert_eq!(dnat.crud.as_ref().unwrap().toggle.as_ref().unwrap().mode, ToggleMode::Inverted);
+        assert_eq!(dnat.apply, Apply::FirewallReload);
+        assert!(dnat.system_rows && dnat.critical_writes);
+        // recherche au pluriel
+        assert_eq!(KindId::of("cron.settings.job").spec().search_command.as_deref(), Some("search_jobs"));
+        // pas de toggle sur dnsmasq
+        assert!(KindId::of("dnsmasq.settings.host").spec().crud.as_ref().unwrap().toggle.is_none());
+        // forward Unbound : enveloppe « dot », et les *_dot routés par __call
+        assert_eq!(KindId::of("unbound.settings.forward").spec().crud.as_ref().unwrap().body_key, "dot");
+        assert_eq!(KindId::of("unbound.settings.dot").spec().search_command.as_deref(), Some("search_dot"));
     }
 
     #[test]
-    fn every_reconfigure_needs_confirmation() {
-        for k in KindId::ALL {
-            let spec = k.spec();
-            if spec.apply != Apply::None {
-                assert!(spec.apply_needs_confirmation, "{}", spec.id);
+    fn risk_drives_confirmation() {
+        for k in KindId::all() {
+            let s = k.spec();
+            if s.apply != Apply::None {
+                assert!(s.apply_needs_confirmation, "{}", s.id);
+                assert!(s.apply_risk >= Risk::Normal, "{}", s.id);
+            }
+            let critical_module = CRITICAL_APPLY_MODULES.contains(&s.module.as_str());
+            if s.apply != Apply::None && critical_module {
+                assert_eq!(s.apply_risk, Risk::Critical, "{}", s.id);
             }
         }
-        assert!(KindId::KeaSubnet.spec().critical_writes && KindId::WireguardServer.spec().critical_writes);
+        assert_eq!(KindId::of("kea.reservation").spec().apply_risk, Risk::Normal);
+        assert_eq!(KindId::of("routing.settings.gateway").spec().apply_risk, Risk::Critical);
+        assert!(KindId::of("interfaces.vlan_settings.item").spec().critical_writes);
     }
 
-    /// Chaque endpoint utilisé par le registre doit exister dans le catalogue officiel.
+    #[test]
+    fn denied_modules_are_absent() {
+        assert!(KindId::all().all(|k| !overrides::DENIED_MODULES.contains(&k.spec().module.as_str())));
+    }
+
+    #[test]
+    fn find_filters_by_module_and_words() {
+        let r = Registry::embedded();
+        let kea = r.find(Some("kea"), None);
+        assert!(kea.len() >= 9 && kea.iter().all(|k| k.spec().module == "kea"));
+        let hits = r.find(None, Some("dhcpv6 reservation"));
+        assert!(hits.iter().any(|k| k.id() == "kea.dhcpv6.reservation"));
+        assert!(r.find(None, Some("kea.reservation")).iter().any(|k| k.id() == "kea.dhcpv4.reservation"));
+    }
+
+    /// Chaque endpoint utilisé par le registre doit exister dans le catalogue.
     #[test]
     fn every_endpoint_exists_in_catalog() {
         let catalog = Catalog::embedded();
-        for k in KindId::ALL {
+        for k in KindId::all() {
             let spec = k.spec();
-            let mut paths = vec![spec.search_path()];
-            if spec.crud.is_some() {
-                for verb in [CrudVerb::Get, CrudVerb::Add, CrudVerb::Set, CrudVerb::Del] {
-                    paths.push(spec.crud_path(verb).unwrap());
-                }
-                if spec.crud.as_ref().is_some_and(|c| c.toggle.is_some()) {
-                    paths.push(spec.crud_path(CrudVerb::Toggle).unwrap());
-                }
+            let mut paths: Vec<ApiPath> = spec.search_path().into_iter().collect();
+            for verb in [CrudVerb::Get, CrudVerb::Add, CrudVerb::Set, CrudVerb::Del, CrudVerb::Toggle] {
+                paths.extend(spec.crud_path(verb));
             }
-            if let Apply::Reconfigure { module, controller, command } = spec.apply {
-                paths.push(ApiPath::new(module, controller, command));
+            if let Apply::Reconfigure(e) = &spec.apply {
+                paths.push(e.path());
             }
             for p in paths {
                 assert!(

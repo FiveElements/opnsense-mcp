@@ -10,7 +10,7 @@
 Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16) pour administrer **OPNsense** en sécurité depuis un agent (Claude Code…).
 
 - **Un seul binaire** (~8 Mo), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
-- **13 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode.
+- **16 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode : **~210 types** générés depuis le code d'OPNsense 26.7.11 (cœur et plugins), plus des lectures et des actions génériques classées par risque.
 - **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation, ou MRTR en 2026-07-28) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
 - **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 : voir [Protocole MCP](#protocole-mcp).
 
@@ -18,19 +18,21 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 | Outil | Rôle | Annotations |
 |---|---|---|
-| `list_kinds` | Types gérés (aussi en resource `opnsense://kinds`) | lecture |
+| `list_kinds` | Types gérés : sans argument, modules et alias ; `module` et/ou `query` (mots) pour les fiches (opérations, toggle, apply, risque) ; aussi en resource `opnsense://kinds` | lecture |
 | `search` | `search_*` paginé, lignes avec `uuid` | lecture |
 | `get` | Objet par uuid (selects aplatis, `raw` possible) | lecture |
-| `create` | Création (`dry_run`) | écriture |
+| `create` | Création (`dry_run`) ; **confirmation utilisateur** pour les types `critical_writes` | écriture |
 | `update` | Patch partiel + **diff** (`dry_run`) | destructif, idempotent |
 | `delete` | Suppression après **confirmation utilisateur** | destructif, idempotent |
 | `toggle` | Activer / désactiver | écriture |
-| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour les règles et alias du pare-feu, Unbound, Kea et WireGuard (`apply_needs_confirmation` dans `list_kinds`) ; pare-feu : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif, non idempotent |
+| `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; pare-feu et NAT : confirmation → sauvegarde → `firewall/filter/apply` → vérification que l'API répond | destructif, non idempotent |
 | `service_status` / `service_control` | Services (`stop` et `restart` confirmés par l'utilisateur) | lecture / destructif |
 | `wireguard_status`, `system_status` | État sans secrets | lecture |
-| `find_endpoints` / `api_get` | Catalogue des 2471 endpoints et lecture GET générique sûre | lecture |
+| `find_endpoints` / `api_get` | Catalogue des 2480 endpoints (26.7.11 ; mots-clés, outil utilisable par endpoint : `usable_with`) et lecture GET générique sûre (dont journal et états du pare-feu, ressources système, statistiques Unbound) | lecture |
+| `api_search` | Recherche POST générique en lecture : `search*`/`query*` du catalogue (états pf, règles de tous les modules…) et journaux `diagnostics/log/<module>/<scope>` ; pages serveur de 50 lignes, `filters` scalaires, secrets masqués | lecture |
+| `action` | Action hors CRUD classée par risque : `none` (exécutée), `confirm` (confirmation), `critical` (confirmation renforcée), `forbidden` (arrêt, réglages d'usine, effacement de journaux, sauvegardes…) ; sauvegarde avant toute action confirmée ; `dry_run` donne le niveau ; renvoie vers les outils de kind pour le CRUD et l'apply | destructif, non idempotent |
 
-**Kinds** : `kea.subnet`, `kea.reservation`, `kea.lease`, `unbound.host_override`, `unbound.host_alias`, `wireguard.client`, `wireguard.server`, `firewall.alias`, `firewall.rule`, `core.service`.
+**Kinds** : un par collection de chaque contrôleur CRUD (`ApiMutableModelControllerBase`) d'OPNsense 26.7.11 et des plugins, id `module.controller.noun` (`firewall.d_nat.rule`, `unbound.settings.forward`, `haproxy.settings.backend`, `routes.routes.route`…), générés dans `data/opnsense_models.json` puis ajustés à la main (`src/domain/overrides.rs`). Les ids historiques restent acceptés comme alias : `kea.subnet`, `kea.reservation`, `kea.lease`, `unbound.host_override`, `unbound.host_alias`, `wireguard.client`, `wireguard.server`, `firewall.alias`, `firewall.rule`, `core.service` (et `firewall.d_nat`, `unbound.forward`, `dnsmasq.host`, `kea.option`, `routes.static`, `routing.gateway`…). Le module `auth` (comptes, clés d'API) n'est jamais exposé.
 
 **Resources** : `opnsense://kinds`, `opnsense://status/system`, `opnsense://status/services`, `opnsense://status/wireguard`, `opnsense://kea/leases` (500 baux au plus, `truncated: true` au-delà).
 
@@ -46,8 +48,8 @@ Les arguments des outils refusent les champs inconnus et déclarent leurs bornes
 | `2026-07-28` | `server/discover` puis `_meta` par requête (stdio, ou Streamable HTTP **sans session**) | **MRTR** : `InputRequiredResult` (élicitation « confirm » + `requestState`), puis nouvel appel avec `inputResponses` | extension **Tasks** si le client la déclare |
 
 - Le serveur annonce `2026-07-28` ; un client qui fait encore `initialize` obtient au plus `2025-11-25` (la révision 2026 n'a plus de poignée de main).
-- **MRTR** (`delete`, `toggle`, `update` des types critiques, `apply`, `service_control` stop/restart) : le premier appel ne modifie rien et renvoie la question ; le `requestState` est signé (HMAC-SHA256, clé aléatoire tirée au démarrage), lié à l'outil, aux arguments exacts et au message montré à l'humain, valable 2 minutes et à usage unique. Un jeton absent, falsifié, expiré, rejoué ou émis pour une autre opération ne vaut jamais accord : la question est reposée. Le verrou d'écriture n'est plus tenu pendant que l'humain réfléchit : l'opération est entièrement rejouée (et l'état relu) au second tour.
-- **Tasks** (SEP-2663, `io.modelcontextprotocol/tasks`) : si le client déclare l'extension, `apply` (rechargement, sauvegarde, sonde du pare-feu) et `service_control` répondent `CreateTaskResult` ; suivi par `tasks/get` (`notifications/tasks` au mieux sur une session), confirmation **dans** la tâche (`input_required` → `tasks/update`), `tasks/cancel` avant l'accord = rien n'est appliqué.
+- **MRTR** (`delete`, `toggle`, `create`/`update` des types critiques, `apply`, `action` confirm/critical, `service_control` stop/restart) : le premier appel ne modifie rien et renvoie la question ; le `requestState` est signé (HMAC-SHA256, clé aléatoire tirée au démarrage), lié à l'outil, aux arguments exacts et au message montré à l'humain, valable 2 minutes et à usage unique. Un jeton absent, falsifié, expiré, rejoué ou émis pour une autre opération ne vaut jamais accord : la question est reposée. Le verrou d'écriture n'est plus tenu pendant que l'humain réfléchit : l'opération est entièrement rejouée (et l'état relu) au second tour.
+- **Tasks** (SEP-2663, `io.modelcontextprotocol/tasks`) : si le client déclare l'extension, `apply` (rechargement, sauvegarde, sonde du pare-feu), `action` (hors `dry_run`) et `service_control` répondent `CreateTaskResult` ; suivi par `tasks/get` (`notifications/tasks` au mieux sur une session), confirmation **dans** la tâche (`input_required` → `tasks/update`), `tasks/cancel` avant l'accord = rien n'est appliqué.
 - Outils avec `title` lisible ; `serverInfo` avec titre, description, site et icône SVG embarquée.
 
 ### Notifications et abonnements
@@ -105,13 +107,15 @@ Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKE
 src/
   config.rs          CLI/env, SecretString (Debug masqué)
   opnsense/          port OpnsenseApi + HttpClient (reqwest/rustls), ApiPath validé, détection des échecs « HTTP 200 »
-  domain/            pur et testé : catalogue, registre des kinds, masquage des secrets, aplatissement/diff
+  domain/            pur et testé : catalogue et politique de lecture, registre des kinds (kinds.rs, généré + overrides.rs),
+                     classement des actions (actions.rs), masquage des secrets, aplatissement/diff
   backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé)
   app/               cas d'usage et règles de sécurité (lecture seule, sauvegarde, confirmation)
   mcp/               adaptateur rmcp : outils, resources, prompts, transport HTTP ;
                      confirm.rs (élicitation 2025-x), mrtr.rs (MRTR 2026-07-28), tasks.rs (SEP-2663), metadata.rs (titres, icône)
     events/          progression, journal MCP, abonnements (sondes partagées, empreintes, retour arrière)
-data/opnsense_endpoints.json   catalogue généré (examples/gen_catalog.rs)
+data/opnsense_endpoints.json   catalogue des endpoints 26.7.11 (examples/gen_catalog.rs)
+data/opnsense_models.json      contrôleurs CRUD 26.7.11 : commandes, enveloppe, toggle, apply, secrets (examples/gen_models.rs)
 ```
 
 Les dépendances vont vers l'intérieur : `mcp → app → domain/opnsense`. La couche `app` dépend de traits (`OpnsenseApi`, `BackupStore`, `Confirmer`, `ProgressSink`), d'où des tests unitaires rapides avec des doublures.
@@ -124,9 +128,12 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --all
 cargo deny check
 cargo build --release
-# régénérer le catalogue
-git clone --depth 1 https://github.com/opnsense/docs /tmp/opnsense-docs
+# régénérer le catalogue et le registre (sources au tag visé ; détail dans examples/gen_catalog.rs)
+git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/core    /tmp/src-opnsense/core
+git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/plugins /tmp/src-opnsense/plugins
+git clone --depth 1 https://github.com/opnsense/docs /tmp/opnsense-docs   # puis collect_api_endpoints.py sur les deux sources
 cargo run --example gen_catalog -- /tmp/opnsense-docs > data/opnsense_endpoints.json
+cargo run --example gen_models -- /tmp/src-opnsense/core /tmp/src-opnsense/plugins 26.7.11 > data/opnsense_models.json
 ```
 
 ## CI/CD

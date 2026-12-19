@@ -140,11 +140,10 @@ mod tests {
             wireguard_peer(&WireguardPeerArgs { name: "n".into(), server: "s".into(), tunnel_address: "t".into() }),
             rotate_psk(&RotatePskArgs { peer: "p".into() }),
         ];
-        let ids: Vec<&str> = crate::domain::kinds::KindId::ALL.iter().map(|k| k.spec().id).collect();
         for t in texts {
             for cap in t.split("kind=\"").skip(1) {
                 let id = cap.split('"').next().unwrap();
-                assert!(ids.contains(&id), "kind inconnu dans un prompt: {id}");
+                assert!(crate::domain::kinds::KindId::parse(id).is_some(), "kind inconnu dans un prompt: {id}");
             }
         }
     }

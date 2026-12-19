@@ -1,0 +1,258 @@
+//! Actions non CRUD (outil `action`) : classement par risque dans une table.
+//!
+//! Ordre de décision de [`classify`] :
+//! 1. lecteur de journaux `diagnostics/log` (effacement interdit, lecture par `api_search`) et flux `stream*` (interdits) ;
+//! 2. endpoint absent du catalogue : refusé ;
+//! 3. première règle de [`RULES`] qui correspond (`*` = n'importe quel segment) ;
+//! 4. module ou chemin exclus des lectures (auth, sauvegardes, générateurs de clés…) : interdit ;
+//! 5. endpoint CRUD ou d'application d'un kind du registre : renvoi vers search/get/create/update/delete/toggle/apply ;
+//! 6. lecture reconnue : renvoi vers `api_get`/`api_search` ;
+//! 7. sinon : confirmation, renforcée pour les modules critiques (pare-feu, interfaces, routes, VPN…).
+//!
+//! **Ajouter une règle** : une ligne `rule("module/controller/command", Risk, "raison")` dans [`RULES`], avant les
+//! règles plus générales du même chemin.
+use serde::Serialize;
+
+use super::{
+    catalog::Catalog,
+    kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, KindId},
+};
+use crate::opnsense::ApiPath;
+
+/// Niveau de risque d'une action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionRisk {
+    /// Sans confirmation (déclenchement d'une lecture, action idempotente sans impact).
+    None,
+    /// Confirmation simple de l'humain.
+    Confirm,
+    /// Confirmation renforcée : coupure, perte d'accès, indisponibilité.
+    Critical,
+    /// Jamais exposé.
+    Forbidden,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Rule {
+    pub pattern: &'static str,
+    pub risk: ActionRisk,
+    pub reason: &'static str,
+}
+
+const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
+    Rule { pattern, risk, reason }
+}
+
+use ActionRisk::{Confirm, Critical, Forbidden, None as Free};
+
+/// Table des actions connues, la première règle qui correspond l'emporte.
+pub const RULES: &[Rule] = &[
+    // ---- jamais exposé ----
+    rule("core/system/halt", Forbidden, "arrêt : un accès physique serait nécessaire pour redémarrer"),
+    rule("core/firmware/poweroff", Forbidden, "arrêt : un accès physique serait nécessaire pour redémarrer"),
+    rule("core/defaults/*", Forbidden, "retour aux réglages d'usine"),
+    rule("core/initial_setup/*", Forbidden, "assistant de première installation"),
+    rule("core/backup/revert_backup", Critical, "restaure toute la configuration : perte d'accès possible"),
+    rule("core/backup/*", Forbidden, "sauvegardes : configuration en clair, effacement de l'historique"),
+    rule("core/service/*", Forbidden, "utiliser service_control (services protégés, confirmation)"),
+    rule("syslog/service/stop", Forbidden, "arrêt de la journalisation"),
+    rule("syslog/service/restart", Forbidden, "interruption de la journalisation (service protégé de service_control)"),
+    rule("diagnostics/packet_capture/*", Forbidden, "capture du contenu du trafic"),
+    rule("unbound/diagnostics/dumpcache", Forbidden, "historique de résolution DNS (vie privée)"),
+    rule("unbound/diagnostics/dumpinfra", Forbidden, "historique de résolution DNS (vie privée)"),
+    rule("ipsec/key_pairs/gen_key_pair", Forbidden, "génère une clé privée"),
+    rule("openvpn/instances/gen_key", Forbidden, "génère une clé statique"),
+    rule("openvpn/export/*", Forbidden, "configurations clientes avec clés"),
+    rule("haproxy/export/*", Forbidden, "configuration générée (certificats, mots de passe)"),
+    rule("caddy/diagnostics/*", Forbidden, "configuration générée (secrets)"),
+    rule("redis/service/resetdb", Forbidden, "efface la base Redis"),
+    rule("vnstat/service/resetdb", Forbidden, "efface l'historique vnStat"),
+    // ---- sans confirmation ----
+    rule("core/firmware/check", Free, "recherche de mises à jour (tâche de fond)"),
+    rule("core/firmware/changelog", Free, "journal des modifications d'une version"),
+    rule("core/firmware/audit", Free, "audit de sécurité (tâche de fond)"),
+    rule("core/firmware/health", Free, "contrôle d'intégrité (tâche de fond)"),
+    rule("core/firmware/connection", Free, "test de connexion au miroir"),
+    rule("core/firmware/status", Free, "état de la dernière opération"),
+    rule("core/firmware/details", Free, "détails d'un paquet"),
+    rule("core/firmware/license", Free, "licence d'un paquet"),
+    rule("unbound/diagnostics/test_blocklist", Free, "test d'un domaine contre la DNSBL"),
+    rule("dyndns/accounts/force_refresh", Free, "mise à jour DynDNS immédiate"),
+    rule("wol/wol/set", Free, "réveil Wake-on-LAN d'un hôte"),
+    rule("core/snapshots/add", Free, "instantané ZFS (point de retour)"),
+    rule("*/*/toggle_rule_log", Free, "journalisation d'une règle (actif après apply)"),
+    // ---- confirmation simple ----
+    rule("unbound/service/dnsbl", Confirm, "rafraîchit les listes DNSBL (brève interruption DNS)"),
+    rule("unbound/settings/update_blocklist", Confirm, "modifie une liste d'autorisation ou de blocage"),
+    rule("unbound/overview/reset", Confirm, "remet à zéro les statistiques Unbound"),
+    rule("diagnostics/firewall/kill_states", Confirm, "coupe les connexions correspondant au filtre"),
+    rule("diagnostics/firewall/del_state", Confirm, "coupe une connexion"),
+    rule("diagnostics/firewall/flush_sources", Confirm, "vide la table des sources pf"),
+    rule("diagnostics/interface/flush_arp", Confirm, "vide la table ARP (brève perte de connectivité locale)"),
+    rule("firewall/alias_util/add", Confirm, "ajout immédiat dans une table pf (perdu au prochain rechargement)"),
+    rule("firewall/alias_util/delete", Confirm, "retrait immédiat d'une table pf"),
+    rule("firewall/alias/update", Confirm, "rafraîchit les alias URL et GeoIP (téléchargements)"),
+    rule("*/*/move_rule_before", Confirm, "réordonne les règles (la sémantique change ; actif après apply)"),
+    rule("wol/wol/wakeall", Confirm, "réveille tous les hôtes"),
+    rule("crowdsec/decisions/del", Confirm, "lève une décision CrowdSec (débloque une IP)"),
+    // ---- confirmation renforcée ----
+    rule("core/firmware/*", Critical, "mise à jour, installation ou redémarrage : indisponibilité possible"),
+    rule("core/system/reboot", Critical, "redémarrage : indisponibilité totale"),
+    rule("core/snapshots/activate", Critical, "change l'environnement de démarrage"),
+    rule("diagnostics/firewall/flush_states", Critical, "coupe TOUTES les connexions, administration comprise"),
+    rule("diagnostics/interface/del_route", Critical, "supprime une route du noyau : perte d'accès possible"),
+    rule("firewall/alias_util/flush", Critical, "vide une table pf : perte d'accès si elle autorise l'administration"),
+    rule("interfaces/overview/reload_interface", Critical, "recharge une interface : coupure réseau"),
+    rule("unbound/service/reconfigure_general", Critical, "recharge le DNS et redémarre le DHCP"),
+];
+
+/// Décision pour un chemin d'action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActionPolicy {
+    pub risk: ActionRisk,
+    pub reason: String,
+    /// Verbe HTTP à utiliser (POST si l'endpoint l'accepte, sinon GET).
+    pub method: &'static str,
+}
+
+fn matches(pattern: &str, path: &ApiPath) -> bool {
+    let mut p = pattern.split('/');
+    let segs = [path.module(), path.controller(), path.command()];
+    segs.iter().all(|s| p.next().is_some_and(|pat| pat == "*" || pat == *s)) && p.next().is_none()
+}
+
+/// Kind dont l'endpoint est une action CRUD ou d'application (à passer par les outils dédiés).
+fn owning_kind(path: &ApiPath) -> Option<(KindId, &'static str)> {
+    KindId::all().find_map(|k| {
+        let s = k.spec();
+        if s.module != path.module() || s.controller != path.controller() {
+            let applies = matches!(&s.apply, Apply::Reconfigure(e) if e.module == path.module() && e.controller == path.controller() && e.command == path.command())
+                || (s.apply == Apply::FirewallReload && path.module() == "firewall" && path.command() == "apply");
+            return applies.then_some((k, "apply"));
+        }
+        if s.search_command.as_deref() == Some(path.command()) {
+            return Some((k, "search"));
+        }
+        for (verb, tool) in [
+            (CrudVerb::Get, "get"),
+            (CrudVerb::Add, "create"),
+            (CrudVerb::Set, "update"),
+            (CrudVerb::Del, "delete"),
+            (CrudVerb::Toggle, "toggle"),
+        ] {
+            if s.crud_command(verb) == Some(path.command()) {
+                return Some((k, tool));
+            }
+        }
+        let applies = matches!(&s.apply, Apply::Reconfigure(e) if e.command == path.command())
+            || (s.apply == Apply::FirewallReload && path.command() == "apply");
+        applies.then_some((k, "apply"))
+    })
+}
+
+/// Classe une action ; `Err` = l'outil `action` n'est pas le bon (message explicatif pour l'agent).
+pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
+    let catalog = Catalog::embedded();
+    let forbidden = |reason: &str| ActionPolicy { risk: Forbidden, reason: reason.into(), method: "POST" };
+    if (path.module(), path.controller()) == ("diagnostics", "log") {
+        return if path.args().iter().any(|a| a == "clear") {
+            Ok(forbidden("effacement d'un journal système"))
+        } else {
+            Err(format!("{path} : lecture de journal, utiliser api_search"))
+        };
+    }
+    if path.command().starts_with("stream") {
+        return Ok(forbidden("flux sans fin (server-sent events)"));
+    }
+    let e = catalog.lookup(path.module(), path.controller(), path.command()).ok_or_else(|| {
+        format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
+    })?;
+    let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
+    if let Some(r) = RULES.iter().find(|r| matches(r.pattern, path)) {
+        return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method });
+    }
+    if Catalog::is_denied(path.module(), path.controller(), path.command()) {
+        return Ok(ActionPolicy { method, ..forbidden("module ou endpoint exclu (comptes, secrets, effets de bord)") });
+    }
+    if let Some((k, tool)) = owning_kind(path) {
+        return Err(format!("{path} relève du kind {k} : utiliser l'outil {tool}(kind=\"{k}\")"));
+    }
+    let p = (path.module(), path.controller(), path.command());
+    if catalog.is_safe_read(p.0, p.1, p.2).is_ok() || catalog.is_safe_search(path).is_ok() {
+        return Err(format!("{path} est une lecture : utiliser api_get ou api_search"));
+    }
+    let risk = if CRITICAL_APPLY_MODULES.contains(&path.module()) { Critical } else { Confirm };
+    let reason = match risk {
+        Critical => "action d'un module critique (pare-feu, interfaces, routes, VPN) : coupure possible",
+        _ => "action avec effet de bord (configuration ou service)",
+    };
+    Ok(ActionPolicy { risk, reason: reason.into(), method })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(p: &str) -> Result<ActionPolicy, String> {
+        classify(&ApiPath::parse(p).unwrap())
+    }
+
+    #[test]
+    fn forbidden_actions() {
+        for p in [
+            "core/system/halt",
+            "core/firmware/poweroff",
+            "core/backup/delete_backup/x",
+            "core/service/stop/sshd",
+            "diagnostics/log/core/system/clear",
+            "auth/user/add",
+            "wireguard/server/key_pair",
+            "diagnostics/firewall/stream_log",
+        ] {
+            assert_eq!(class(p).map(|a| a.risk), Ok(ActionRisk::Forbidden), "{p}");
+        }
+    }
+
+    #[test]
+    fn risk_levels() {
+        assert_eq!(class("core/firmware/check").unwrap().risk, ActionRisk::None);
+        assert_eq!(class("core/firmware/update").unwrap().risk, ActionRisk::Critical);
+        assert_eq!(class("core/system/reboot").unwrap().risk, ActionRisk::Critical);
+        assert_eq!(class("core/backup/revert_backup/x").unwrap().risk, ActionRisk::Critical);
+        assert_eq!(class("diagnostics/firewall/flush_states").unwrap().risk, ActionRisk::Critical);
+        assert_eq!(class("diagnostics/firewall/kill_states").unwrap().risk, ActionRisk::Confirm);
+        assert_eq!(class("firewall/d_nat/move_rule_before/a/b").unwrap().risk, ActionRisk::Confirm);
+        // défaut : module critique = renforcée, sinon simple
+        assert_eq!(class("interfaces/overview/reload_interface/lan").unwrap().risk, ActionRisk::Critical);
+        assert_eq!(class("unbound/service/restart").unwrap().risk, ActionRisk::Confirm);
+        assert_eq!(class("kea/dhcpv4/set").unwrap().risk, ActionRisk::Confirm);
+        assert_eq!(class("wireguard/service/restart").unwrap().risk, ActionRisk::Critical);
+        // verbe : GET si l'endpoint n'accepte que GET
+        assert_eq!(class("firewall/filter/toggle_rule_log/u/1").unwrap().method, "GET");
+    }
+
+    #[test]
+    fn crud_reads_and_applies_are_redirected() {
+        assert!(class("kea/dhcpv4/add_reservation").unwrap_err().contains("create"));
+        assert!(class("firewall/filter/apply").unwrap_err().contains("apply"));
+        assert!(class("firewall/d_nat/apply").unwrap_err().contains("apply"));
+        assert!(class("kea/service/reconfigure").unwrap_err().contains("apply"));
+        assert!(class("core/system/status").unwrap_err().contains("api_get"));
+        assert!(class("diagnostics/log/core/system").unwrap_err().contains("api_search"));
+        assert!(class("nope/nope/nope").is_err());
+    }
+
+    #[test]
+    fn rules_point_to_catalog_endpoints() {
+        let c = Catalog::embedded();
+        for r in RULES {
+            let segs: Vec<&str> = r.pattern.split('/').collect();
+            assert_eq!(segs.len(), 3, "{}", r.pattern);
+            let hit = c.find(None, None, usize::MAX).into_iter().any(|e| {
+                [&e.module, &e.controller, &e.command].iter().zip(&segs).all(|(s, p)| *p == "*" || s.as_str() == *p)
+            });
+            assert!(hit, "règle sans endpoint : {}", r.pattern);
+        }
+    }
+}

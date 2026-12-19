@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::{
     app::{OpnsenseService, SearchOptions, ServiceError},
-    domain::kinds::KindId,
+    domain::kinds::{Apply, CrudVerb, KindId, Registry},
 };
 
 pub struct ResourceDef {
@@ -35,23 +35,91 @@ pub const RESOURCES: &[ResourceDef] = &[
 /// Baux renvoyés au plus par la resource `opnsense://kea/leases`.
 const LEASES_MAX: u64 = 500;
 
+/// Fiche détaillée d'un type (list_kinds filtré).
+pub fn kind_view(k: KindId) -> Value {
+    let s = k.spec();
+    let ops: Vec<&str> = [
+        (s.search_command.is_some(), "search"),
+        (s.crud_command(CrudVerb::Get).is_some(), "get"),
+        (s.crud_command(CrudVerb::Add).is_some(), "create"),
+        (s.crud_command(CrudVerb::Set).is_some(), "update"),
+        (s.crud_command(CrudVerb::Del).is_some(), "delete"),
+        (s.crud_command(CrudVerb::Toggle).is_some(), "toggle"),
+        (s.apply != Apply::None, "apply"),
+    ]
+    .into_iter()
+    .filter_map(|(ok, name)| ok.then_some(name))
+    .collect();
+    let mut v = json!({
+        "kind": s.id,
+        "description": s.description,
+        "read_only": s.is_read_only(),
+        "operations": ops,
+        "endpoint": format!("{}/{}", s.module, s.controller),
+        "body_key": s.crud.as_ref().map(|c| c.body_key.as_str()),
+        "apply": s.apply_label(),
+        "apply_risk": s.apply_risk,
+        "apply_needs_confirmation": s.apply_needs_confirmation,
+        "critical_writes": s.critical_writes,
+    });
+    if let Some(o) = v.as_object_mut() {
+        if !s.aliases.is_empty() {
+            o.insert("aliases".into(), json!(s.aliases));
+        }
+        if let Some(t) = s.crud.as_ref().and_then(|c| c.toggle.as_ref()) {
+            o.insert("toggle".into(), json!(t.mode));
+        }
+        if s.system_rows {
+            o.insert("system_rows".into(), json!("lignes générées par OPNsense en lecture seule (paramètre scope)"));
+        }
+        if !s.notes.is_empty() {
+            o.insert("notes".into(), json!(s.notes));
+        }
+    }
+    v
+}
+
+/// Résumé de tous les types (resource `opnsense://kinds`) : id, alias et description.
 pub fn kinds_overview() -> Value {
-    let kinds: Vec<Value> = KindId::ALL
-        .iter()
+    let r = Registry::embedded();
+    let kinds: Vec<Value> = r
+        .all()
         .map(|k| {
             let s = k.spec();
-            json!({
-                "kind": s.id,
-                "description": s.description,
-                "read_only": s.is_read_only(),
-                "endpoint": format!("{}/{}", s.module, s.controller),
-                "body_key": s.crud.as_ref().map(|c| c.body_key),
-                "apply": s.apply_label(),
-                "apply_needs_confirmation": s.apply_needs_confirmation,
-            })
+            let mut v = json!({ "kind": s.id, "description": s.description, "read_only": s.is_read_only() });
+            if !s.aliases.is_empty() {
+                v["aliases"] = json!(s.aliases);
+            }
+            v
         })
         .collect();
-    json!({ "kinds": kinds })
+    json!({ "count": kinds.len(), "opnsense": r.source_core, "kinds": kinds })
+}
+
+/// list_kinds : sans filtre, les modules et leur nombre de types ; avec `module` ou `query`, les fiches détaillées.
+pub fn kinds_list(module: Option<&str>, query: Option<&str>, limit: usize) -> Value {
+    let r = Registry::embedded();
+    if module.is_none() && query.is_none() {
+        let mut modules: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for k in r.all() {
+            *modules.entry(k.spec().module.as_str()).or_default() += 1;
+        }
+        let aliases: Vec<Value> = r
+            .all()
+            .filter(|k| !k.spec().aliases.is_empty())
+            .map(|k| json!({ "kind": k.id(), "aliases": k.spec().aliases }))
+            .collect();
+        return json!({
+            "count": r.len(),
+            "opnsense": r.source_core,
+            "modules": modules,
+            "aliases": aliases,
+            "hint": "list_kinds(module=\"kea\") ou list_kinds(query=\"nat\") pour les fiches ; un kind s'écrit module.controller.noun ou par son alias",
+        });
+    }
+    let hits = r.find(module, query);
+    let kinds: Vec<Value> = hits.iter().take(limit).map(|k| kind_view(*k)).collect();
+    json!({ "count": hits.len(), "truncated": hits.len() > kinds.len(), "kinds": kinds })
 }
 
 pub async fn read(svc: &OpnsenseService, uri: &str) -> Option<Result<Value, ServiceError>> {
@@ -62,7 +130,7 @@ pub async fn read(svc: &OpnsenseService, uri: &str) -> Option<Result<Value, Serv
         "opnsense://status/wireguard" => svc.wireguard_status().await,
         "opnsense://kea/leases" => {
             let opts = SearchOptions { rows: Some(LEASES_MAX), ..Default::default() };
-            svc.search(KindId::KeaLease, &opts).await.and_then(|p| {
+            svc.search(KindId::of("kea.lease"), &opts).await.and_then(|p| {
                 let truncated = p.total > p.rows.len() as u64;
                 let mut v = serde_json::to_value(p).map_err(|e| ServiceError::Unexpected(e.to_string()))?;
                 v["truncated"] = Value::Bool(truncated);

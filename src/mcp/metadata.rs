@@ -20,6 +20,8 @@ const TITLES: &[(&str, &str)] = &[
     ("system_status", "État du système"),
     ("find_endpoints", "Chercher un endpoint de l'API"),
     ("api_get", "Lecture générique de l'API"),
+    ("api_search", "Recherche générique de l'API"),
+    ("action", "Action OPNsense (redémarrage, états, mises à jour…)"),
 ];
 
 /// Icône du serveur (SVG embarqué : aucune requête réseau pour l'afficher).

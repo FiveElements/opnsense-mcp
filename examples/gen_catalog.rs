@@ -1,9 +1,20 @@
-//! Régénère `data/opnsense_endpoints.json` depuis un clone local de https://github.com/opnsense/docs.
+//! Régénère `data/opnsense_endpoints.json` depuis les fichiers `.rst` de https://github.com/opnsense/docs.
+//!
+//! La documentation publiée suit la branche de développement : pour coller à une version précise (26.7.11),
+//! on régénère d'abord les `.rst` avec le collecteur de opnsense/docs sur les sources au bon tag :
 //!
 //! ```sh
 //! git clone --depth 1 https://github.com/opnsense/docs /tmp/opnsense-docs
+//! git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/core    /tmp/src-opnsense/core
+//! git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/plugins /tmp/src-opnsense/plugins
+//! cd /tmp/opnsense-docs   # pip install jinja2 pydantic ply ; sous Windows, normaliser les « \\ » de lib/utils.py
+//! find source/development/api/core source/development/api/plugins -name '*.rst' ! -name firmware.rst -delete
+//! python collect_api_endpoints.py /tmp/src-opnsense/core/src --repo core
+//! python collect_api_endpoints.py /tmp/src-opnsense/plugins --repo plugins
 //! cargo run --example gen_catalog -- /tmp/opnsense-docs > data/opnsense_endpoints.json
 //! ```
+//!
+//! Les endpoints servis par `__call` (invisibles du collecteur) sont ajoutés depuis [`SUPPLEMENT`].
 use std::{fs, path::Path};
 
 use opnsense_mcp::domain::catalog::Endpoint;
@@ -28,12 +39,24 @@ fn parse_rst(group: &str, text: &str, out: &mut Vec<Endpoint>) {
             verb: cols[0].clone(),
             module: cols[1].clone(),
             controller: cols[2].clone(),
-            command: cols[3].clone(),
+            // « RollingAction » donne « _rolling » au collecteur ; PHP ignore la casse, l'URL est « rolling ».
+            command: cols[3].trim_start_matches('_').to_owned(),
             params: cols[4].clone(),
             r#abstract: is_abstract,
         });
     }
 }
+
+/// Endpoints routés par `__call` dans 26.7.11, absents de la documentation : (verbe, module, contrôleur, commande, paramètres).
+/// `unbound/settings/*_dot` : `SettingsController::__call` renvoie vers les méthodes `*Forward` avec `type=dot`.
+const SUPPLEMENT: &[(&str, &str, &str, &str, &str)] = &[
+    ("GET,POST", "unbound", "settings", "search_dot", ""),
+    ("GET", "unbound", "settings", "get_dot", "$uuid=null"),
+    ("POST", "unbound", "settings", "add_dot", ""),
+    ("POST", "unbound", "settings", "set_dot", "$uuid"),
+    ("POST", "unbound", "settings", "del_dot", "$uuid"),
+    ("POST", "unbound", "settings", "toggle_dot", "$uuid,$enabled=null"),
+];
 
 fn main() -> anyhow::Result<()> {
     let root = std::env::args().nth(1).ok_or_else(|| anyhow::anyhow!("usage: gen_catalog <chemin opnsense/docs>"))?;
@@ -44,6 +67,20 @@ fn main() -> anyhow::Result<()> {
         files.sort();
         for f in files.iter().filter(|p| p.extension().is_some_and(|e| e == "rst")) {
             parse_rst(group, &fs::read_to_string(f)?, &mut out);
+        }
+    }
+    for (verb, module, controller, command, params) in SUPPLEMENT {
+        let known = out.iter().any(|e| e.module == *module && e.controller == *controller && e.command == *command);
+        if !known {
+            out.push(Endpoint {
+                group: "core".into(),
+                verb: (*verb).into(),
+                module: (*module).into(),
+                controller: (*controller).into(),
+                command: (*command).into(),
+                params: (*params).into(),
+                r#abstract: false,
+            });
         }
     }
     eprintln!("{} endpoints", out.len());

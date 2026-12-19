@@ -123,6 +123,18 @@ impl Redactor {
             .collect()
     }
 
+    /// Comme [`Self::redact`], en masquant aussi les champs secrets connus d'un modèle (`extra` : noms, éventuellement
+    /// pointés ; comparés au nom complet ou à son dernier segment).
+    pub fn redact_fields(&self, value: &Value, extra: &[String]) -> Value {
+        let redacted = self.redact(value);
+        if extra.is_empty() { redacted } else { mask_named(&redacted, extra) }
+    }
+
+    /// Le champ est-il secret, par son nom ou parce que le modèle le déclare (`extra`) ?
+    pub fn is_secret_field_in(&self, name: &str, extra: &[String]) -> bool {
+        self.is_secret_field(name) || is_listed(name, extra)
+    }
+
     /// Masque le matériel cryptographique reconnaissable dans un texte libre (messages d'erreur OPNsense).
     pub fn redact_text(&self, text: &str) -> String {
         redact_base64_tokens(&redact_pem_blocks(text))
@@ -131,6 +143,25 @@ impl Redactor {
     /// Erreur OPNsense dont les messages et validations ont été masqués.
     pub fn redact_error(&self, err: ApiError) -> ApiError {
         err.map_text(|s| self.redact_text(s))
+    }
+}
+
+fn is_listed(name: &str, extra: &[String]) -> bool {
+    extra.iter().any(|f| f == name || f.rsplit('.').next() == Some(name))
+}
+
+fn mask_named(value: &Value, extra: &[String]) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if is_listed(k, extra) { Value::String(mask(v).into()) } else { mask_named(v, extra) };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(|v| mask_named(v, extra)).collect()),
+        other => other.clone(),
     }
 }
 

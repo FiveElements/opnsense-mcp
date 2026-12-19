@@ -148,12 +148,23 @@ pub fn diff_with(
     redactor: &Redactor,
     seps: Separators<'_>,
 ) -> Vec<FieldChange> {
+    diff_with_secrets(current, patch, redactor, seps, &[])
+}
+
+/// Comme [`diff_with`], avec les champs secrets déclarés par le modèle (`secret_fields` du kind).
+pub fn diff_with_secrets(
+    current: &Value,
+    patch: &Map<String, Value>,
+    redactor: &Redactor,
+    seps: Separators<'_>,
+    secret_fields: &[String],
+) -> Vec<FieldChange> {
     let flat = flatten_with(current, seps);
-    let shown = redactor.redact(&flat);
+    let shown = redactor.redact_fields(&flat, secret_fields);
     let mut changes = Vec::new();
     for (field, new_value) in patch {
         let sep = seps(field);
-        let secret = redactor.is_secret_field(field);
+        let secret = redactor.is_secret_field_in(field, secret_fields);
         if !secret
             && flat.get(field).map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str())
         {
