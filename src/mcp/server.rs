@@ -329,7 +329,7 @@ impl OpnsenseMcp {
             ledger: Arc::new(ConfirmationLedger::new()),
             tasks: TaskManager::new(),
             tool_router,
-            prompt_router: Self::prompt_router(),
+            prompt_router: Self::prompt_router() + Self::firewall_prompt_router(),
         }
     }
 

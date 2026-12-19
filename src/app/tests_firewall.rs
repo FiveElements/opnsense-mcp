@@ -1,0 +1,502 @@
+//! Domaine pare-feu et NAT de bout en bout avec un faux OPNsense : chaque kind (search, get, create en dry_run avec
+//! diff, update, delete confirmé, apply), règles automatiques en lecture seule, toggle inversé du port-forward,
+//! champs imbriqués, contrôle anti-lockout avant rechargement, actions et leurs paramètres.
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use pretty_assertions::assert_eq;
+use serde_json::{Map, Value, json};
+
+use super::*;
+use crate::{
+    backup::memory::MemoryBackupStore,
+    domain::kinds::{Apply, CrudVerb, KindId},
+    opnsense::fake::FakeApi,
+};
+
+const XML: &str = "<?xml version=\"1.0\"?><opnsense></opnsense>";
+const UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+struct Scripted {
+    answer: Confirmation,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    fn new(answer: Confirmation) -> Self {
+        Self { answer, asked: Mutex::new(vec![]) }
+    }
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Confirmer for Scripted {
+    async fn confirm(&self, message: &str) -> Confirmation {
+        self.asked.lock().unwrap().push(message.into());
+        self.answer.clone()
+    }
+}
+
+fn yes() -> Scripted {
+    Scripted::new(Confirmation::Approved)
+}
+
+fn service(api: FakeApi) -> (OpnsenseService, Arc<FakeApi>, Arc<MemoryBackupStore>) {
+    let api =
+        Arc::new(api.on("core/backup/download/this", json!(XML)).on("core/system/status", json!({"status": "ok"})));
+    let backups = Arc::new(MemoryBackupStore::default());
+    let svc =
+        OpnsenseService::new(api.clone(), backups.clone(), ServicePolicy { allow_writes: true, redact_pubkeys: false });
+    (svc, api, backups)
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+fn sel(keys: &[(&str, bool)]) -> Value {
+    Value::Object(
+        keys.iter()
+            .map(|(k, s)| ((*k).to_owned(), json!({"value": k.to_uppercase(), "selected": u8::from(*s)})))
+            .collect(),
+    )
+}
+
+fn path(kind: KindId, verb: CrudVerb) -> String {
+    kind.spec().crud_path(verb).unwrap().to_string()
+}
+
+/// Un kind du domaine : objet renvoyé par get, création, patch et corps attendu du set.
+struct Case {
+    kind: &'static str,
+    get: Value,
+    /// Champ et valeur aplatie attendus dans get.
+    shown: (&'static str, &'static str),
+    create: Value,
+    /// Champ attendu dans le diff de création.
+    created_field: &'static str,
+    update: Value,
+    /// Corps envoyé à set (enveloppe comprise).
+    sent: Value,
+}
+
+fn cases() -> Vec<Case> {
+    vec![
+        Case {
+            kind: "firewall.filter.rule",
+            get: json!({"rule": {"enabled": "1", "action": sel(&[("pass", true), ("block", false)]), "interface": sel(&[("lan", true), ("wan", false)]),
+                "destination_net": "(self)", "destination_port": "443", "description": "web"}}),
+            shown: ("action", "pass"),
+            create: json!({"action": "pass", "interface": "lan", "protocol": "TCP", "destination_net": "(self)", "destination_port": "443", "description": "web"}),
+            created_field: "destination_port",
+            update: json!({"description": "web admin"}),
+            sent: json!({"rule": {"description": "web admin"}}),
+        },
+        Case {
+            kind: "firewall.d_nat.rule",
+            get: json!({"rule": {"disabled": "0", "interface": sel(&[("wan", true)]), "protocol": sel(&[("tcp", true), ("udp", false)]),
+                "source": {"network": "any", "port": "", "not": "0"}, "destination": {"network": "wanip", "port": "443", "not": "0"},
+                "target": "192.168.1.10", "local-port": "443", "descr": "web", "pass": sel(&[("", false), ("pass", true)])}}),
+            shown: ("target", "192.168.1.10"),
+            create: json!({"interface": "wan", "protocol": "tcp", "destination.network": "wanip", "destination.port": "8443",
+                "target": "192.168.1.10", "local-port": "443", "descr": "web"}),
+            created_field: "destination.port",
+            update: json!({"destination.port": "8443", "descr": "web alt"}),
+            sent: json!({"rule": {"destination": {"port": "8443"}, "descr": "web alt"}}),
+        },
+        Case {
+            kind: "firewall.source_nat.rule",
+            get: json!({"rule": {"enabled": "1", "interface": sel(&[("wan", true)]), "source_net": "lan", "target": "", "description": "out"}}),
+            shown: ("interface", "wan"),
+            create: json!({"interface": "wan", "source_net": "192.168.2.0/24", "description": "vlan2"}),
+            created_field: "source_net",
+            update: json!({"description": "sortie"}),
+            sent: json!({"rule": {"description": "sortie"}}),
+        },
+        Case {
+            kind: "firewall.one_to_one.rule",
+            get: json!({"rule": {"enabled": "1", "interface": sel(&[("wan", true)]), "type": sel(&[("binat", true), ("nat", false)]),
+                "external": "203.0.113.10", "source_net": "192.168.1.10", "description": "srv"}}),
+            shown: ("type", "binat"),
+            create: json!({"interface": "wan", "type": "binat", "external": "203.0.113.11", "source_net": "192.168.1.11"}),
+            created_field: "external",
+            update: json!({"external": "203.0.113.12"}),
+            sent: json!({"rule": {"external": "203.0.113.12"}}),
+        },
+        Case {
+            kind: "firewall.npt.rule",
+            get: json!({"rule": {"enabled": "1", "interface": sel(&[("wan", true)]), "source_net": "fd00::/64", "destination_net": "2001:db8::/64", "description": "v6"}}),
+            shown: ("source_net", "fd00::/64"),
+            create: json!({"interface": "wan", "source_net": "fd01::/64", "destination_net": "2001:db8:1::/64"}),
+            created_field: "source_net",
+            update: json!({"description": "préfixe"}),
+            sent: json!({"rule": {"description": "préfixe"}}),
+        },
+        Case {
+            kind: "firewall.alias.item",
+            get: json!({"alias": {"enabled": "1", "name": "BLOCKED", "type": sel(&[("host", true), ("network", false)]),
+                "content": {"203.0.113.7": {"value": "203.0.113.7", "selected": 1}, "OTHER": {"value": "OTHER", "selected": 0, "description": ""}},
+                "description": "bannis", "password": "s3cret"}}),
+            shown: ("content", "203.0.113.7"),
+            create: json!({"name": "ADMINS", "type": "host", "content": ["192.168.1.20", "192.168.1.21"]}),
+            created_field: "content",
+            update: json!({"content": ["203.0.113.7", "198.51.100.9"]}),
+            sent: json!({"alias": {"content": "203.0.113.7\n198.51.100.9"}}),
+        },
+        Case {
+            kind: "firewall.category.item",
+            get: json!({"category": {"name": "web", "color": "ff0000", "auto": "0"}}),
+            shown: ("color", "ff0000"),
+            create: json!({"name": "iot", "color": "00ff00"}),
+            created_field: "name",
+            update: json!({"color": "0000ff"}),
+            sent: json!({"category": {"color": "0000ff"}}),
+        },
+        Case {
+            kind: "firewall.group.item",
+            get: json!({"group": {"ifname": "ADMIN", "members": sel(&[("lan", true), ("opt1", true), ("wan", false)]), "descr": "admin"}}),
+            shown: ("members", "lan,opt1"),
+            create: json!({"ifname": "IOT", "members": "opt2,opt3"}),
+            created_field: "members",
+            update: json!({"members": "lan"}),
+            sent: json!({"group": {"members": "lan"}}),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn every_firewall_kind_end_to_end() {
+    for case in cases() {
+        let kind = KindId::of(case.kind);
+        let spec = kind.spec();
+        let search = spec.search_path().unwrap().to_string();
+        let get = format!("{}/{UUID}", path(kind, CrudVerb::Get));
+        let set = format!("{}/{UUID}", path(kind, CrudVerb::Set));
+        let del = format!("{}/{UUID}", path(kind, CrudVerb::Del));
+        let mut rows = vec![json!({"uuid": UUID, "description": "user"})];
+        if spec.system_rows {
+            rows.push(json!({"uuid": "automatic_wan", "is_automatic": true, "description": "auto"}));
+        }
+        let mut api = FakeApi::new()
+            .on(&search, json!({"rows": rows, "total": rows.len()}))
+            .on(&get, case.get.clone())
+            .on(&path(kind, CrudVerb::Add), json!({"result": "saved", "uuid": UUID}))
+            .on(&set, json!({"result": "saved"}))
+            .on(&del, json!({"result": "deleted"}));
+        let apply_path = match &spec.apply {
+            Apply::FirewallReload => Some("firewall/filter/apply".to_owned()),
+            Apply::Reconfigure(e) => Some(e.to_string()),
+            Apply::None => None,
+        };
+        if let Some(p) = &apply_path {
+            api = api.on(p, json!({"status": "OK"}));
+        }
+        let (svc, api, backups) = service(api);
+
+        // search : lignes utilisateur seulement par défaut, automatiques en lecture seule sur demande
+        let page = svc.search(kind, &SearchOptions::default()).await.unwrap();
+        assert_eq!(page.rows.len(), 1, "{}", case.kind);
+        assert_eq!(page.rows[0]["uuid"], UUID);
+        if spec.system_rows {
+            let all = svc.search(kind, &SearchOptions { scope: RuleScope::All, ..Default::default() }).await.unwrap();
+            assert_eq!(all.rows[1]["read_only"], true, "{}", case.kind);
+        }
+
+        // get : selects aplatis, secrets masqués
+        let item = svc.get(kind, UUID, false).await.unwrap();
+        assert_eq!(item[case.shown.0], case.shown.1, "{}", case.kind);
+
+        // create en dry_run : diff, aucune écriture
+        let before = api.calls().len();
+        let out = svc.create(kind, obj(case.create.clone()), true, &yes()).await.unwrap();
+        assert!(out.dry_run);
+        assert!(out.changes.iter().any(|c| c.field == case.created_field), "{} {:?}", case.kind, out.changes);
+        assert_eq!(api.calls().len(), before, "{} : dry_run sans appel", case.kind);
+
+        // update : diff puis set enveloppé (champs pointés imbriqués), confirmé si critical_writes
+        let confirm = yes();
+        let out = svc.update(kind, UUID, obj(case.update.clone()), false, &confirm).await.unwrap();
+        assert!(!out.changes.is_empty(), "{}", case.kind);
+        let sent = api.calls().into_iter().rfind(|c| c.path == set).unwrap();
+        assert_eq!(sent.body, Some(case.sent.clone()), "{}", case.kind);
+        assert_eq!(confirm.asked().len(), usize::from(spec.critical_writes), "{}", case.kind);
+
+        // delete : toujours confirmé, sauvegarde avant
+        let confirm = yes();
+        let stored = backups.stored.lock().unwrap().len();
+        svc.delete(kind, UUID, &confirm).await.unwrap();
+        assert_eq!(confirm.asked().len(), 1, "{}", case.kind);
+        assert!(confirm.asked()[0].contains(UUID));
+        assert!(api.paths().contains(&format!("POST {del}")), "{}", case.kind);
+        assert_eq!(backups.stored.lock().unwrap().len(), stored + 1);
+
+        // apply : confirmation renforcée, sauvegarde, rechargement
+        let confirm = yes();
+        match apply_path {
+            Some(p) => {
+                let out = svc.apply(kind, &confirm).await.unwrap();
+                assert_eq!(out.status, "applied", "{}", case.kind);
+                assert!(confirm.asked()[0].contains("CRITIQUE"), "{}", case.kind);
+                let reload = if p.ends_with("/apply") { "firewall/filter/apply".to_owned() } else { p };
+                assert!(api.paths().contains(&format!("POST {reload}")), "{}", case.kind);
+            }
+            None => {
+                let err = svc.apply(kind, &confirm).await.unwrap_err();
+                assert!(matches!(err, ServiceError::InvalidInput(_)), "{} : {err}", case.kind);
+                assert!(confirm.asked().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn port_forward_create_nests_fields_and_is_confirmed() {
+    let kind = KindId::of("firewall.port_forward");
+    let api = FakeApi::new().on("firewall/d_nat/add_rule", json!({"result": "saved", "uuid": UUID}));
+    let (svc, api, _) = service(api);
+    let item = json!({"interface": "wan", "protocol": "tcp", "destination.network": "wanip", "destination.port": "8443",
+        "target": "192.168.1.10", "local-port": "443", "pass": "pass"});
+    let confirm = yes();
+    let out = svc.create(kind, obj(item), false, &confirm).await.unwrap();
+    assert_eq!(out.uuid.as_deref(), Some(UUID));
+    assert_eq!(confirm.asked().len(), 1, "port-forward : création confirmée");
+    let body = api.calls().into_iter().find(|c| c.path == "firewall/d_nat/add_rule").unwrap().body.unwrap();
+    assert_eq!(body["rule"]["destination"], json!({"network": "wanip", "port": "8443"}));
+    assert_eq!(body["rule"]["target"], "192.168.1.10");
+    assert_eq!(body["rule"]["pass"], "pass");
+    // champ donné seul et imbriqué : refus avant toute écriture
+    let err =
+        svc.create(kind, obj(json!({"destination": "x", "destination.port": "1"})), false, &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err}");
+}
+
+#[tokio::test]
+async fn port_forward_toggle_is_inverted() {
+    let kind = KindId::of("firewall.d_nat");
+    let get = json!({"rule": {"disabled": "0", "descr": "web"}});
+    let api = FakeApi::new()
+        .on(&format!("firewall/d_nat/get_rule/{UUID}"), get)
+        .on(&format!("firewall/d_nat/toggle_rule/{UUID}/1"), json!({"result": "Disabled"}))
+        .on(&format!("firewall/d_nat/toggle_rule/{UUID}/0"), json!({"result": "Enabled"}));
+    let (svc, api, _) = service(api);
+    svc.toggle(kind, UUID, Some(false), &yes()).await.unwrap();
+    svc.toggle(kind, UUID, Some(true), &yes()).await.unwrap();
+    let toggles: Vec<String> = api.paths().into_iter().filter(|p| p.contains("toggle_rule")).collect();
+    assert_eq!(
+        toggles,
+        [format!("POST firewall/d_nat/toggle_rule/{UUID}/1"), format!("POST firewall/d_nat/toggle_rule/{UUID}/0")]
+    );
+}
+
+#[tokio::test]
+async fn automatic_nat_rules_are_read_only() {
+    for (kind, search, auto) in [
+        ("firewall.d_nat.rule", "firewall/d_nat/search_rule", "automatic_lockout_1"),
+        ("firewall.source_nat.rule", "firewall/source_nat/search_rule", "automatic_wan"),
+        ("firewall.filter.rule", "firewall/filter/search_rule", "f0e1d2c3b4a5"),
+    ] {
+        let k = KindId::of(kind);
+        let api = FakeApi::new()
+            .on(&format!("{}/{auto}", path(k, CrudVerb::Get)), json!([]))
+            .on(search, json!({"rows": [{"uuid": auto, "is_automatic": true, "legacy": kind.ends_with("filter.rule")}], "total": 1}));
+        let (svc, api, backups) = service(api);
+        let patch = obj(json!({"description": "x"}));
+        let err = svc.update(k, auto, patch, false, &yes()).await.unwrap_err();
+        assert!(err.to_string().contains("lecture seule"), "{kind} : {err}");
+        let confirm = yes();
+        let err = svc.delete(k, auto, &confirm).await.unwrap_err();
+        assert!(err.to_string().contains("lecture seule"), "{kind} : {err}");
+        assert!(confirm.asked().is_empty(), "{kind} : refus avant toute question");
+        assert!(backups.stored.lock().unwrap().is_empty());
+        assert!(!api.paths().iter().any(|p| p.contains("set_rule") || p.contains("del_rule")), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn port_forward_pass_option_stays_masked_by_name() {
+    let api = FakeApi::new().on(
+        &format!("firewall/d_nat/get_rule/{UUID}"),
+        json!({"rule": {"pass": sel(&[("", false), ("pass", true)]), "descr": "web"}}),
+    );
+    let (svc, _, _) = service(api);
+    let item = svc.get(KindId::of("firewall.d_nat"), UUID, false).await.unwrap();
+    assert_eq!(item["pass"], "<set>", "nom reconnu comme secret par le Redactor : documenté dans les notes du kind");
+}
+
+// ---------- anti-lockout ----------
+
+/// OPNsense joint sur 192.168.1.1:443 (interface lan), avec les règles données.
+fn lockout_api(filter: Vec<Value>, d_nat: Vec<Value>) -> FakeApi {
+    FakeApi::new()
+        .at("192.168.1.1", 443)
+        .on(
+            "interfaces/overview/interfaces_info",
+            json!({"rows": [
+                {"identifier": "wan", "addr4": "203.0.113.2/24"},
+                {"identifier": "lan", "addr4": "192.168.1.1/24", "ipv4": [{"ipaddr": "192.168.1.1/24"}]}
+            ], "total": 2}),
+        )
+        .on("firewall/group/search_item", json!({"rows": [{"ifname": "ADMIN", "members": "lan"}], "total": 1}))
+        .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
+        .on("firewall/d_nat/search_rule", json!({"rows": d_nat, "total": d_nat.len()}))
+        .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
+        .on("firewall/filter/apply", json!({"status": "OK"}))
+        .on("firewall/alias/reconfigure", json!({"status": "ok"}))
+}
+
+fn block_admin(interface: &str, destination: &str) -> Value {
+    json!({"uuid": UUID, "enabled": "1", "action": "block", "quick": "1", "interface": interface, "direction": "in",
+        "ipprotocol": "inet", "protocol": "TCP", "source_net": "any", "destination_net": destination,
+        "destination_port": "443", "sequence": "5", "description": "bloque tout"})
+}
+
+#[tokio::test]
+async fn apply_is_refused_when_a_rule_certainly_cuts_the_api() {
+    for kind in ["firewall.rule", "firewall.d_nat", "firewall.alias", "firewall.npt"] {
+        let (svc, api, backups) = service(lockout_api(vec![block_admin("lan", "(self)")], vec![]));
+        let confirm = yes();
+        let err = svc.apply(KindId::of(kind), &confirm).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("anti-lockout") && text.contains(UUID), "{kind} : {text}");
+        assert!(confirm.asked().is_empty(), "{kind} : aucune question, refus direct");
+        assert!(backups.stored.lock().unwrap().is_empty(), "{kind}");
+        assert!(!api.paths().iter().any(|p| p.ends_with("/apply") || p.ends_with("/reconfigure")), "{kind}");
+    }
+    // redirection du port de l'API par un port-forward
+    let rdr = json!({"uuid": UUID, "interface": "lan", "protocol": "tcp", "source.network": "any",
+        "destination.network": "lanip", "destination.port": "443", "target": "192.168.1.50", "local-port": "443"});
+    let (svc, _, _) = service(lockout_api(vec![], vec![rdr]));
+    let err = svc.apply(KindId::of("firewall.d_nat"), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("192.168.1.50"), "{err}");
+}
+
+#[tokio::test]
+async fn possible_lockout_requires_a_reinforced_confirmation() {
+    let rule = block_admin("lan", "ADMIN_HOSTS");
+    let (svc, api, _) = service(lockout_api(vec![rule], vec![]));
+    let no = Scripted::new(Confirmation::Declined);
+    let err = svc.apply(KindId::of("firewall.rule"), &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined), "{err}");
+    let asked = no.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("OPÉRATION CRITIQUE") && asked[0].contains("RISQUE DE PERTE D'ACCÈS"), "{}", asked[0]);
+    assert!(asked[0].contains("interface lan"), "{}", asked[0]);
+    assert!(!api.paths().contains(&"POST firewall/filter/apply".to_owned()));
+    // accord : appliqué
+    let out = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap();
+    assert_eq!(out.status, "applied");
+}
+
+#[tokio::test]
+async fn anti_lockout_rule_and_unrelated_rules_do_not_warn() {
+    let anti = json!({"uuid": "x", "legacy": true, "is_automatic": true, "action": "pass", "interface": "lan",
+        "destination_net": "(self)", "destination_port": "443", "description": "anti-lockout rule"});
+    for filter in [
+        vec![anti, block_admin("lan", "(self)")],
+        vec![block_admin("wan", "(self)")],
+        vec![block_admin("ADMIN", "10.9.9.9")],
+    ] {
+        let (svc, _, _) = service(lockout_api(filter, vec![]));
+        let confirm = yes();
+        svc.apply(KindId::of("firewall.rule"), &confirm).await.unwrap();
+        assert!(!confirm.asked()[0].contains("RISQUE"), "{}", confirm.asked()[0]);
+    }
+    // groupe d'interfaces contenant l'interface de l'API
+    let (svc, _, _) = service(lockout_api(vec![block_admin("ADMIN", "(self)")], vec![]));
+    assert!(svc.apply(KindId::of("firewall.rule"), &yes()).await.is_err());
+}
+
+#[tokio::test]
+async fn incomplete_lockout_check_is_said_in_the_confirmation() {
+    let api = FakeApi::new()
+        .at("192.168.1.1", 443)
+        .on_error("interfaces/overview/interfaces_info", "boom")
+        .on("firewall/filter/search_rule", json!({"rows": [], "total": 0}))
+        .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
+        .on("firewall/filter/apply", json!({"status": "OK"}));
+    let (svc, _, _) = service(api);
+    let confirm = yes();
+    svc.apply(KindId::of("firewall.rule"), &confirm).await.unwrap();
+    let q = &confirm.asked()[0];
+    assert!(q.contains("incomplet") && q.contains("interfaces") && q.contains("port-forwards"), "{q}");
+}
+
+#[tokio::test]
+async fn other_modules_skip_the_lockout_check() {
+    let api = FakeApi::new().at("192.168.1.1", 443).on("kea/service/reconfigure", json!({"status": "ok"}));
+    let (svc, api, _) = service(api);
+    svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap();
+    assert!(!api.paths().iter().any(|p| p.contains("interfaces_info") || p.contains("search_rule")));
+}
+
+// ---------- actions ----------
+
+#[tokio::test]
+async fn kill_states_is_targeted_and_confirmed() {
+    let api = FakeApi::new().on("diagnostics/firewall/kill_states", json!({"result": "ok", "dropped_states": 3}));
+    let (svc, api, backups) = service(api);
+    for bad in [None, Some(json!({"filter": "tcp"})), Some(json!({"filter": "0.0.0.0/0"}))] {
+        let confirm = yes();
+        let err = svc.action("diagnostics/firewall/kill_states", bad.map(obj), false, &confirm).await.unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{err}");
+        assert!(confirm.asked().is_empty(), "refus avant la question");
+    }
+    assert!(api.calls().is_empty() && backups.stored.lock().unwrap().is_empty());
+    let confirm = yes();
+    let out = svc
+        .action("diagnostics/firewall/kill_states", Some(obj(json!({"filter": "192.168.1.50"}))), false, &confirm)
+        .await
+        .unwrap();
+    assert_eq!(out.response["dropped_states"], 3);
+    assert_eq!(confirm.asked().len(), 1);
+    let call = api.calls().into_iter().find(|c| c.path == "diagnostics/firewall/kill_states").unwrap();
+    assert_eq!(call.body, Some(json!({"filter": "192.168.1.50"})));
+    // refusé par l'humain : rien
+    let no = Scripted::new(Confirmation::Declined);
+    let calls = api.calls().len();
+    let err = svc
+        .action("diagnostics/firewall/kill_states", Some(obj(json!({"filter": "192.168.1.51"}))), false, &no)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::Declined));
+    assert_eq!(api.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn alias_entries_are_added_and_removed_one_by_one() {
+    let api = FakeApi::new()
+        .on("firewall/alias_util/add/BLOCKED", json!({"status": "done"}))
+        .on("firewall/alias_util/delete/BLOCKED", json!({"status": "done"}));
+    let (svc, api, _) = service(api);
+    for cmd in ["add", "delete"] {
+        let confirm = yes();
+        let path = format!("firewall/alias_util/{cmd}/BLOCKED");
+        let out = svc.action(&path, Some(obj(json!({"address": "203.0.113.7"}))), false, &confirm).await.unwrap();
+        assert_eq!(out.method, "POST");
+        assert_eq!(confirm.asked().len(), 1, "{cmd}");
+        let call = api.calls().into_iter().rfind(|c| c.path == path).unwrap();
+        assert_eq!(call.body, Some(json!({"address": "203.0.113.7"})));
+    }
+    let err = svc
+        .action("firewall/alias_util/add/BLOCKED", Some(obj(json!({"address": "x.example"}))), false, &yes())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn rule_log_toggle_and_reorder_use_post() {
+    let api = FakeApi::new()
+        .on(&format!("firewall/filter/toggle_rule_log/{UUID}/1"), json!({"status": "ok"}))
+        .on(&format!("firewall/d_nat/move_rule_before/{UUID}/{UUID}"), json!({"status": "ok"}));
+    let (svc, api, _) = service(api);
+    svc.action(&format!("firewall/filter/toggle_rule_log/{UUID}/1"), None, false, &yes()).await.unwrap();
+    let confirm = yes();
+    svc.action(&format!("firewall/d_nat/move_rule_before/{UUID}/{UUID}"), None, false, &confirm).await.unwrap();
+    assert_eq!(confirm.asked().len(), 1);
+    assert!(
+        api.paths().iter().filter(|p| p.contains("rule_log") || p.contains("move_rule")).all(|p| p.starts_with("POST"))
+    );
+}

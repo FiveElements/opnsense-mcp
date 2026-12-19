@@ -18,11 +18,17 @@ pub struct Call {
 pub struct FakeApi {
     responses: Mutex<HashMap<String, Result<Value, String>>>,
     pub calls: Mutex<Vec<Call>>,
+    endpoint: Option<(String, u16)>,
 }
 
 impl FakeApi {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Hôte et port de l'API vus par ce client (contrôle anti-lockout).
+    pub fn at(mut self, host: &str, port: u16) -> Self {
+        self.endpoint = Some((host.into(), port));
+        self
     }
     pub fn on(self, path: &str, response: Value) -> Self {
         self.responses.lock().unwrap().insert(path.into(), Ok(response));
@@ -66,5 +72,8 @@ impl OpnsenseApi for FakeApi {
     }
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
+    }
+    fn endpoint(&self) -> Option<(String, u16)> {
+        self.endpoint.clone()
     }
 }

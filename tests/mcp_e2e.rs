@@ -112,7 +112,9 @@ async fn tools_are_few_and_correctly_annotated() {
         }
     }
     let prompts = client.list_all_prompts().await.unwrap();
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 6);
+    let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert!(names.contains(&"open-port") && names.contains(&"block-host"), "{names:?}");
     client.cancel().await.unwrap();
 }
 
@@ -694,6 +696,47 @@ async fn mount_firewall_apply(opn: &MockServer, expected_applies: u64) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"metadata": {}})))
         .mount(opn)
         .await;
+    mount_lockout_reads(opn, json!([])).await;
+}
+
+/// Lectures du contrôle anti-lockout : l'API (127.0.0.1) est sur l'interface lan ; règles de filtrage données.
+async fn mount_lockout_reads(opn: &MockServer, filter_rules: Value) {
+    let rows = |v: Value| json!({"rows": v, "total": v.as_array().map_or(0, Vec::len)});
+    for (p, body) in [
+        ("/api/interfaces/overview/interfaces_info", rows(json!([{"identifier": "lan", "addr4": "127.0.0.1/8"}]))),
+        ("/api/firewall/group/search_item", rows(json!([]))),
+        ("/api/firewall/filter/search_rule", rows(filter_rules)),
+        ("/api/firewall/d_nat/search_rule", rows(json!([]))),
+        ("/api/firewall/one_to_one/search_rule", rows(json!([]))),
+    ] {
+        Mock::given(path(p)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(opn).await;
+    }
+}
+
+/// Une règle qui bloque certainement l'accès à l'API fait refuser le rechargement, sans question ni sauvegarde.
+#[tokio::test]
+async fn firewall_apply_is_refused_by_the_lockout_check() {
+    let (opn, server, dir) = setup(true).await;
+    let port = opn.address().port().to_string();
+    mount_lockout_reads(
+        &opn,
+        json!([{"uuid": UUID, "enabled": "1", "action": "block", "interface": "lan", "direction": "in",
+            "protocol": "TCP", "source_net": "any", "destination_net": "(self)", "destination_port": port}]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/firewall/filter/apply"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&opn)
+        .await;
+    let client = connect_2026(server, Human2026::new(true)).await;
+    let res = client.call_tool(apply_firewall()).await.unwrap();
+    assert_eq!(res.is_error, Some(true));
+    let error = res.structured_content.unwrap()["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("anti-lockout") && error.contains(UUID), "{error}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "aucune sauvegarde");
+    client.cancel().await.unwrap();
 }
 
 async fn wait_for(
@@ -732,6 +775,8 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
     let req = serde_json::to_value(&input_requests["confirm-0"]).unwrap();
     assert!(req["params"]["message"].as_str().unwrap().contains("pare-feu"), "{req}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "rien avant l'accord");
+    // L'observateur échantillonne le statut toutes les 100 ms : laisser input_required visible avant de répondre.
+    tokio::time::sleep(Duration::from_millis(250)).await;
     client
         .peer()
         .update_task(UpdateTaskParams::new(
@@ -940,7 +985,7 @@ async fn mrtr_action_requires_the_human_and_binds_the_body() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "rien avant l'accord");
     let state = first.request_state.unwrap();
     // accord rejoué sur un autre corps : la question est reposée
-    let swapped = kill("0.0.0.0/0").with_input_responses(accept(true)).with_request_state(state.clone());
+    let swapped = kill("10.0.0.6").with_input_responses(accept(true)).with_request_state(state.clone());
     input_required(client.call_tool_once(swapped).await.unwrap());
     let ok = kill("10.0.0.5").with_input_responses(accept(true)).with_request_state(state);
     assert!(matches!(client.call_tool_once(ok).await.unwrap(), CallToolResponse::Complete(_)));

@@ -4,7 +4,41 @@
 //! [`OVERRIDES`]. Seuls les champs donnés changent ; un id inconnu fait échouer la construction du registre
 //! (et donc les tests). Pour un type sans contrôleur CRUD généré, ajouter un [`ManualKind`] dans [`MANUAL`].
 //! Pour retirer un type, l'ajouter à [`DENIED_KINDS`] (ou son module à [`DENIED_MODULES`]).
-use super::kinds::{Cascade, Risk, ToggleMode};
+//!
+//! **Surcharges d'un domaine** (pare-feu, DNS, VPN…) : un fichier `overrides/<domaine>.rs` qui expose un [`Domain`]
+//! (surcharges, kinds manuels, règles d'actions, contrôle des paramètres d'actions), enregistré par une ligne dans
+//! [`DOMAINS`]. Ses surcharges s'appliquent après [`OVERRIDES`], ses règles d'actions avant `actions::RULES`.
+use serde_json::{Map, Value};
+
+use super::{
+    actions::Rule,
+    kinds::{Cascade, Risk, ToggleMode},
+};
+use crate::opnsense::ApiPath;
+
+mod firewall;
+
+/// Domaines enregistrés (un fichier par domaine dans `overrides/`).
+pub const DOMAINS: &[Domain] = &[
+    // une ligne par domaine
+    firewall::DOMAIN,
+];
+
+/// Contrôle des paramètres d'une action : `None` = action hors du domaine, `Some(Err)` = refus avant confirmation.
+pub type BodyCheck = fn(&ApiPath, Option<&Map<String, Value>>) -> Option<Result<(), String>>;
+
+/// Contributions d'un domaine au registre et à la table des actions.
+#[derive(Debug, Clone, Copy)]
+pub struct Domain {
+    pub name: &'static str,
+    /// Surcharges de kinds (appliquées après [`OVERRIDES`]).
+    pub overrides: &'static [Override],
+    /// Kinds écrits à la main (ajoutés après [`MANUAL`]).
+    pub manual: &'static [ManualKind],
+    /// Règles d'actions, consultées avant `actions::RULES`.
+    pub rules: &'static [Rule],
+    pub check_body: Option<BodyCheck>,
+}
 
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
 pub const DENIED_MODULES: &[&str] = &["auth"];
@@ -102,53 +136,6 @@ pub const OVERRIDES: &[Override] = &[
         critical_writes: Some(true),
         ..Override::new("wireguard.server.server")
     },
-    Override {
-        aliases: &["firewall.alias"],
-        description: Some("Alias du pare-feu (hôtes, réseaux, ports, URL tables)"),
-        separators: &[("content", "\n")],
-        notes: &["apply recharge les tables pf en direct : un alias vidé peut couper l'accès d'administration"],
-        ..Override::new("firewall.alias.item")
-    },
-    Override {
-        aliases: &["firewall.rule"],
-        description: Some("Règles de filtrage MVC (Firewall > Rules [new] / Automation)"),
-        system_rows: true,
-        ..Override::new("firewall.filter.rule")
-    },
-    // ---- NAT : même rechargement pf que le filtre, règles automatiques en lecture seule ----
-    Override {
-        aliases: &["firewall.d_nat", "firewall.port_forward"],
-        description: Some("NAT de destination (port-forward)"),
-        system_rows: true,
-        critical_writes: Some(true),
-        toggle_mode: Some(ToggleMode::Inverted),
-        notes: &[
-            "expose des services internes : vérifier qu'aucune règle ne masque la WebGUI ou SSH sur le WAN",
-            "apply recharge tout le pare-feu (règles, NAT, alias en attente)",
-        ],
-        ..Override::new("firewall.d_nat.rule")
-    },
-    Override {
-        aliases: &["firewall.source_nat", "firewall.outbound_nat"],
-        description: Some("NAT sortant (règles manuelles ; ignorées en mode automatique)"),
-        system_rows: true,
-        critical_writes: Some(true),
-        notes: &[
-            "désactiver la règle LAN→WAN coupe l'accès Internet ; le mode se lit par api_get firewall/source_nat/get",
-        ],
-        ..Override::new("firewall.source_nat.rule")
-    },
-    Override {
-        aliases: &["firewall.one_to_one"],
-        description: Some("NAT 1:1"),
-        system_rows: true,
-        ..Override::new("firewall.one_to_one.rule")
-    },
-    Override {
-        aliases: &["firewall.npt"],
-        description: Some("NAT IPv6 (NPTv6)"),
-        ..Override::new("firewall.npt.rule")
-    },
     // ---- DNS ----
     Override { aliases: &["unbound.forward"], ..Override::new("unbound.settings.forward") },
     Override {
@@ -185,8 +172,6 @@ pub const OVERRIDES: &[Override] = &[
     // ---- divers ----
     Override { aliases: &["cron.job"], ..Override::new("cron.settings.job") },
     Override { aliases: &["syslog.destination"], ..Override::new("syslog.settings.destination") },
-    Override { aliases: &["firewall.category"], ..Override::new("firewall.category.item") },
-    Override { aliases: &["firewall.group"], ..Override::new("firewall.group.item") },
 ];
 
 /// CRUD d'un [`ManualKind`] (chaîne vide = action absente).

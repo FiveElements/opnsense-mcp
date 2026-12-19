@@ -203,7 +203,6 @@
         "dns_spaceship_api_secret",
         "dns_technitium_token",
         "dns_transip_key",
-        "dns_transip_token_global_key",
         "dns_timeweb_token",
         "dns_udr_password",
         "dns_uno_key",
@@ -294,7 +293,6 @@
         "authorizedkeys",
         "otp_seed",
         "password",
-        "scrambled_password",
         "apikeys"
       ]
     },
@@ -408,7 +406,6 @@
       "apply": "caddy/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "hash_algorithm",
         "basicauthpass"
       ]
     },
@@ -465,10 +462,7 @@
       "toggle": "toggle_layer4",
       "toggle_mode": "target",
       "apply": "caddy/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "FromOpenvpnStaticKey"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "caddy.reverse_proxy.layer4_openvpn",
@@ -918,10 +912,7 @@
       "toggle": "toggle_rule",
       "toggle_mode": "inverted",
       "apply": "firewall/d_nat/apply",
-      "apply_kind": "filter",
-      "secret_fields": [
-        "pass"
-      ]
+      "apply_kind": "filter"
     },
     {
       "id": "firewall.filter.rule",
@@ -1194,7 +1185,6 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "password",
-        "passwordencryption",
         "tunnel_password"
       ]
     },
@@ -1646,10 +1636,7 @@
       "set": "set_item",
       "del": "del_item",
       "apply": "interfaces/lagg_settings/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "lagghash"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "interfaces.loopback_settings.item",
@@ -1774,7 +1761,6 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "wep.keys",
-        "wpa.wpa_key_mgmt",
         "wpa.passphrase",
         "auth_server_shared_secret",
         "auth_server_shared_secret2"
@@ -2384,10 +2370,7 @@
       "set": "setlimit_zone",
       "del": "dellimit_zone",
       "apply": "nginx/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "key"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "nginx.settings.location",
@@ -2658,10 +2641,7 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "cert",
-        "tls_key",
         "password",
-        "auth-gen-token",
-        "auth-gen-token-renewal",
         "auth-gen-token-secret"
       ]
     },
@@ -3028,8 +3008,7 @@
       "apply": "quagga/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "password",
-        "removeprivateas"
+        "password"
       ]
     },
     {
@@ -3241,8 +3220,7 @@
       "apply": "quagga/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "authkey",
-        "authkey_id"
+        "authkey"
       ]
     },
     {
@@ -3379,7 +3357,6 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "secret",
-        "certificateNameCheck",
         "matchCertificateAttribute"
       ]
     },
@@ -3441,7 +3418,6 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "secret",
-        "certificateNameCheck",
         "matchCertificateAttribute"
       ]
     },
@@ -3908,7 +3884,6 @@
       "secret_fields": [
         "crt",
         "prv",
-        "private_key_location",
         "crt_payload",
         "prv_payload"
       ]

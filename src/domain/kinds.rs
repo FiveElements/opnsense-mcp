@@ -438,8 +438,9 @@ impl Registry {
             .filter(|g| !overrides::DENIED_KINDS.contains(&g.id.as_str()))
             .map(KindSpec::from_generated)
             .collect();
-        kinds.extend(overrides::MANUAL.iter().map(KindSpec::from_manual));
-        for o in overrides::OVERRIDES {
+        let domains = overrides::DOMAINS;
+        kinds.extend(overrides::MANUAL.iter().chain(domains.iter().flat_map(|d| d.manual)).map(KindSpec::from_manual));
+        for o in overrides::OVERRIDES.iter().chain(domains.iter().flat_map(|d| d.overrides)) {
             let spec = kinds
                 .iter_mut()
                 .find(|k| k.id == o.id)
