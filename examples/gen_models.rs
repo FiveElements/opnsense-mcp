@@ -363,6 +363,10 @@ const NON_SECRET_TYPES: &[&str] = &[
     "PortField",
 ];
 
+/// Champs nommés comme un secret mais publics par nature, par modèle (`<chemin du modèle>`, champ) : liste de
+/// communautés BGP de FRR (`ASN:valeur`, pas la communauté SNMP).
+const NAME_ONLY_FALSE_POSITIVES: &[(&str, &str)] = &[("OPNsense/Quagga/BGP", "community")];
+
 /// Type de champ propre au module (`.\KeaPoolsField`, dans `models/<module>/FieldTypes`) dont la valeur est une liste
 /// séparée par des retours ligne : son code découpe la valeur (`$data` validé ou valeur interne) sur `"\n"`.
 fn newline_list_type(app_dirs: &[PathBuf], model_dir: &str, field_type: &str) -> bool {
@@ -401,7 +405,9 @@ fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, V
             t.contains("Password")
                 || t.contains("Secret")
                 // un nom évocateur ne suffit pas pour un champ à valeurs fermées (`pass` de d_nat : option de règle associée)
-                || (!NON_SECRET_TYPES.contains(&t.as_str()) && redactor.is_secret_field(n.rsplit('.').next().unwrap_or(n)))
+                || (!NON_SECRET_TYPES.contains(&t.as_str())
+                    && redactor.is_secret_field(n.rsplit('.').next().unwrap_or(n))
+                    && !NAME_ONLY_FALSE_POSITIVES.contains(&(rel.as_str(), n.as_str())))
         })
         .map(|(n, _, _)| n.clone())
         .collect();

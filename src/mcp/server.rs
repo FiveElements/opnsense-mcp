@@ -221,9 +221,12 @@ pub struct ActionArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApiGetArgs {
-    /// Chemin module/controller/command[/args], ex. "routes/gateway/status"
+    /// Chemin module/controller/command[/args], ex. "routes/gateway/status" (sans « ? » : paramètres dans query)
     #[schemars(length(min = 1, max = 512))]
     pub path: String,
+    /// Paramètres de requête (liste blanche) : limit (1 à 500 ; 50 par défaut sur les journaux) et offset partout ;
+    /// current, rowCount (50 au plus, défaut) et searchPhrase sur les search*/query* ; digest sur diagnostics/firewall/log
+    pub query: Option<JsonObject>,
 }
 
 /// uuid au format OPNsense (8-4-4-4-12 hexadécimal).
@@ -307,6 +310,18 @@ fn scrub(e: ServiceError) -> ServiceError {
     }
 }
 
+/// Comme [`respond`], pour un outil de lecture : un échec n'est jamais `indeterminate` (réservé aux écritures).
+pub(super) fn respond_read<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
+    match result {
+        Err(e) => {
+            let e = scrub(e);
+            tracing::debug!(error = %e, "lecture en échec");
+            Ok(CallToolResult::structured_error(e.to_read_json()))
+        }
+        ok => respond(ok),
+    }
+}
+
 pub(super) fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
     Ok(match result {
         Ok(v) => CallToolResult::structured(
@@ -379,7 +394,7 @@ impl OpnsenseMcp {
             full: a.full,
             scope: a.scope.unwrap_or_default(),
         };
-        respond(self.svc.search(a.kind, &opts).await)
+        respond_read(self.svc.search(a.kind, &opts).await)
     }
 
     #[tool(
@@ -391,7 +406,7 @@ impl OpnsenseMcp {
         if uuid.is_empty() && !a.kind.spec().singleton {
             return invalid(format!("uuid requis pour {}", a.kind));
         }
-        respond(self.svc.get(a.kind, &uuid, a.raw).await)
+        respond_read(self.svc.get(a.kind, &uuid, a.raw).await)
     }
 
     #[tool(
@@ -488,7 +503,7 @@ impl OpnsenseMcp {
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn service_status(&self) -> Result<CallToolResult, McpError> {
-        respond(self.svc.services().await)
+        respond_read(self.svc.services().await)
     }
 
     #[tool(
@@ -518,7 +533,7 @@ impl OpnsenseMcp {
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn wireguard_status(&self) -> Result<CallToolResult, McpError> {
-        respond(self.svc.wireguard_status().await)
+        respond_read(self.svc.wireguard_status().await)
     }
 
     #[tool(
@@ -526,7 +541,7 @@ impl OpnsenseMcp {
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn system_status(&self) -> Result<CallToolResult, McpError> {
-        respond(self.svc.system_status().await)
+        respond_read(self.svc.system_status().await)
     }
 
     #[tool(
@@ -547,15 +562,15 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Lecture générique (GET) d'un endpoint du catalogue jugé sans effet de bord (get*/search*/list*/status*/show*…). Sauvegardes et générateurs de clés exclus ; secrets masqués.",
+        description = "Lecture générique (GET) d'un endpoint du catalogue jugé sans effet de bord (get*/search*/list*/status*/show*…). Paramètres dans query (liste blanche : limit, offset ; current/rowCount/searchPhrase des recherches, pages de 50 ; journaux limités à 50 lignes par défaut), jamais de « ? » dans path. Réponse > 64 Ko : corrompue par OPNsense, paginer ou utiliser api_search. Sauvegardes et générateurs de clés exclus ; secrets masqués.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn api_get(&self, Parameters(a): Parameters<ApiGetArgs>) -> Result<CallToolResult, McpError> {
-        respond(self.svc.api_get(&a.path).await)
+        respond_read(self.svc.api_get(&a.path, &a.query.unwrap_or_default()).await)
     }
 
     #[tool(
-        description = "Recherche générique en lecture (POST paginé par 50 côté serveur) sur un endpoint search*/query* du catalogue (ex. unbound/settings/search_forward, diagnostics/firewall/query_states) ou un journal diagnostics/log/<module>/<scope> (ex. core/system, core/firewall). Comptes et sauvegardes exclus ; secrets masqués.",
+        description = "Recherche générique en lecture (POST paginé par 50 côté serveur) sur un endpoint search*/query* du catalogue (ex. unbound/settings/search_forward, diagnostics/firewall/query_states, firewall/filter/search_rule, journal des requêtes DNS unbound/overview/search_queries ; repli GET si OPNsense refuse le POST) ou un journal diagnostics/log/<module>/<scope> (ex. core/system, core/firewall). Comptes et sauvegardes exclus ; secrets masqués.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn api_search(&self, Parameters(a): Parameters<ApiSearchArgs>) -> Result<CallToolResult, McpError> {
@@ -566,7 +581,7 @@ impl OpnsenseMcp {
             return invalid(format!("rows doit être entre 1 et {MAX_ROWS} (reçu {r})"));
         }
         let opts = SearchOptions { phrase: a.phrase, page: a.page, rows: a.rows, full: a.full, ..Default::default() };
-        respond(self.svc.api_search(&a.path, &opts, &a.filters.unwrap_or_default()).await)
+        respond_read(self.svc.api_search(&a.path, &opts, &a.filters.unwrap_or_default()).await)
     }
 
     #[tool(

@@ -503,10 +503,7 @@
       "toggle": "toggle_reverse_proxy",
       "toggle_mode": "target",
       "apply": "caddy/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "CustomCertificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "caddy.reverse_proxy.subdomain",
@@ -544,10 +541,7 @@
       "toggle": "toggle_zone",
       "toggle_mode": "target",
       "apply": "captiveportal/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "certificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "clamav.url.url",
@@ -1334,8 +1328,6 @@
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "ssl_certificates",
-        "ssl_default_certificate",
         "stickiness_counter_key"
       ]
     },
@@ -1466,10 +1458,7 @@
       "toggle": "toggle_server",
       "toggle_mode": "target",
       "apply": "haproxy/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "sslClientCertificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "haproxy.settings.user",
@@ -1588,10 +1577,7 @@
       "set": "set_item",
       "del": "del_item",
       "apply": "interfaces/bridge_settings/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "private"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "interfaces.gif_settings.item",
@@ -2328,10 +2314,7 @@
       "set": "sethttpserver",
       "del": "delhttpserver",
       "apply": "nginx/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "certificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "nginx.settings.ipacl",
@@ -2501,10 +2484,7 @@
       "set": "setstreamserver",
       "del": "delstreamserver",
       "apply": "nginx/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "certificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "nginx.settings.syslog_target",
@@ -2555,11 +2535,7 @@
       "set": "setupstream",
       "del": "delupstream",
       "apply": "nginx/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "tls_client_certificate",
-        "tls_trusted_certificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "nginx.settings.upstreamserver",
@@ -2996,10 +2972,7 @@
       "toggle": "toggle_communitylist",
       "toggle_mode": "flip",
       "apply": "quagga/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "community"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "quagga.bgp.neighbor",
@@ -3368,8 +3341,7 @@
       "apply": "radsecproxy/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "secret",
-        "matchCertificateAttribute"
+        "secret"
       ]
     },
     {
@@ -3429,8 +3401,7 @@
       "apply": "radsecproxy/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
-        "secret",
-        "matchCertificateAttribute"
+        "secret"
       ]
     },
     {
@@ -3450,11 +3421,7 @@
       "toggle": "toggle_item",
       "toggle_mode": "target",
       "apply": "radsecproxy/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "caCertificateRefId",
-        "proxyCertificateRefId"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "radvd.settings.entry",
@@ -3607,10 +3574,7 @@
       "toggle": "toggle_destination",
       "toggle_mode": "target",
       "apply": "syslog/service/reconfigure",
-      "apply_kind": "reconfigure",
-      "secret_fields": [
-        "certificate"
-      ]
+      "apply_kind": "reconfigure"
     },
     {
       "id": "tailscale.settings.subnet",

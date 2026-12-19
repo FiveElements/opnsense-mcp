@@ -19,7 +19,6 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "passphrase",
     "prv",
     "crt",
-    "certificate",
     "seed",
     "community",
     "bindpw",
@@ -57,7 +56,35 @@ const KEY_ALLOWLIST: &[&str] = &[
     "key_name",
     "keyalg",
     "key_alg",
+    // gestion de clés WPA (wpa_key_mgmt : WPA-PSK, SAE…)
+    "key_mgmt",
+    "keymgmt",
 ];
+
+/// Fragments de noms non secrets contenant un fragment secret (« hash », « private »…), retirés du nom avant toute
+/// recherche : algorithme de hachage (Caddy), hachage de LAGG, option BGP « remove-private-AS ».
+const NON_SECRET_FRAGMENTS: &[&str] = &["hash_algorithm", "hashalgorithm", "lagghash", "removeprivateas"];
+
+/// Noms exacts non secrets malgré un fragment secret : membres privés d'un pont (`private` : liste d'interfaces).
+const NON_SECRET_EXACT: &[&str] = &["private"];
+
+/// Communautés BGP bien connues (RFC 1997, 7999, 8326…), valeurs publiques d'un champ `community`.
+const BGP_WELL_KNOWN: &[&str] = &[
+    "internet",
+    "local-as",
+    "no-advertise",
+    "no-export",
+    "no-peer",
+    "graceful-shutdown",
+    "blackhole",
+    "accept-own",
+    "additive",
+    "none",
+];
+
+/// Clés de zone de limitation nginx (`limit_zone.key`) : variables nginx, pas des secrets.
+const NGINX_ZONE_KEYS: &[&str] =
+    &["binary_remote_addr", "remote_addr", "server_name", "host", "http_host", "request_uri", "uri", "remote_user"];
 
 /// Suffixe secret (basicauthpass, smtp_pass…), hors exceptions.
 const PASS_SUFFIX: &str = "pass";
@@ -87,6 +114,10 @@ impl Redactor {
         if Self::is_public_key_field(&n) {
             return self.redact_pubkeys;
         }
+        if NON_SECRET_EXACT.contains(&n.as_str()) {
+            return false;
+        }
+        let n = NON_SECRET_FRAGMENTS.iter().fold(n, |acc, a| acc.replace(a, "_"));
         if SECRET_EXACT.contains(&n.as_str()) || SECRET_FRAGMENTS.iter().any(|f| n.contains(f)) {
             return true;
         }
@@ -99,35 +130,46 @@ impl Redactor {
 
     /// Copie masquée d'une valeur JSON.
     pub fn redact(&self, value: &Value) -> Value {
+        self.redact_with(value, &[])
+    }
+
+    /// Masquage en une seule passe : champ déclaré secret par le modèle (`extra`), sinon nom secret dont la valeur peut
+    /// porter un secret, sinon descente (détection par contenu : PEM, clés base64).
+    fn redact_with(&self, value: &Value, extra: &[String]) -> Value {
         match value {
-            Value::Object(map) => Value::Object(self.redact_map(map)),
-            Value::Array(items) => Value::Array(items.iter().map(|v| self.redact(v)).collect()),
+            // liste d'options d'un select : les clés sont des valeurs possibles (`pass`, `key`…), pas des noms de champs
+            Value::Object(map) if is_option_list(map) => {
+                Value::Object(map.iter().map(|(k, v)| (k.clone(), self.redact_with(v, extra))).collect())
+            }
+            Value::Object(map) => {
+                Value::Object(map.iter().map(|(k, v)| (k.clone(), self.redact_entry(k, v, extra))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.redact_with(v, extra)).collect()),
             Value::String(s) if looks_like_key_material(s) => Value::String(SET.into()),
             other => other.clone(),
         }
     }
 
-    fn redact_map(&self, map: &Map<String, Value>) -> Map<String, Value> {
-        map.iter()
-            .map(|(k, v)| {
-                let v = if self.is_secret_field(k) {
-                    Value::String(mask(v).into())
-                } else if Self::is_public_key_field(&k.to_ascii_lowercase()) {
-                    // Clé publique explicitement nommée : ne pas la confondre avec une clé privée (même format).
-                    v.clone()
-                } else {
-                    self.redact(v)
-                };
-                (k.clone(), v)
-            })
-            .collect()
+    fn redact_entry(&self, name: &str, v: &Value, extra: &[String]) -> Value {
+        // Le modèle fait foi : son type de champ (mot de passe, texte libre…) a été vérifié par le générateur.
+        if is_listed(name, extra) {
+            return Value::String(mask(v).into());
+        }
+        let lower = name.to_ascii_lowercase();
+        if self.is_secret_field(name) && !is_public_value(&lower, v) {
+            return Value::String(mask(v).into());
+        }
+        if Self::is_public_key_field(&lower) {
+            // Clé publique explicitement nommée : ne pas la confondre avec une clé privée (même format).
+            return v.clone();
+        }
+        self.redact_with(v, extra)
     }
 
     /// Comme [`Self::redact`], en masquant aussi les champs secrets connus d'un modèle (`extra` : noms, éventuellement
     /// pointés ; comparés au nom complet ou à son dernier segment).
     pub fn redact_fields(&self, value: &Value, extra: &[String]) -> Value {
-        let redacted = self.redact(value);
-        if extra.is_empty() { redacted } else { mask_named(&redacted, extra) }
+        self.redact_with(value, extra)
     }
 
     /// Le champ est-il secret, par son nom ou parce que le modèle le déclare (`extra`) ?
@@ -232,19 +274,47 @@ fn is_listed(name: &str, extra: &[String]) -> bool {
     extra.iter().any(|f| f == name || f.rsplit('.').next() == Some(name))
 }
 
-fn mask_named(value: &Value, extra: &[String]) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    let v = if is_listed(k, extra) { Value::String(mask(v).into()) } else { mask_named(v, extra) };
-                    (k.clone(), v)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(|v| mask_named(v, extra)).collect()),
-        other => other.clone(),
+/// Valeur d'un champ au nom secret qui ne peut pas porter de secret : nombre ou booléen (compteurs de statistiques,
+/// `dnscrypt.cert` d'Unbound), objet de compteurs, liste d'options d'un select (valeurs fermées), communauté BGP,
+/// variable nginx d'une zone de limitation, option `pass` d'une redirection de port. Le contenu reste soumis à la
+/// détection par forme (PEM, clés base64).
+fn is_public_value(name: &str, v: &Value) -> bool {
+    match v {
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Object(o) => is_option_list(o) || (!o.is_empty() && is_counters(v)),
+        Value::String(s) => {
+            (name.contains("community") && is_bgp_community(s))
+                || (name == "key" && NGINX_ZONE_KEYS.contains(&s.strip_prefix('$').unwrap_or(s)))
+                || (name == "pass" && s == "pass")
+        }
+        _ => false,
     }
+}
+
+/// Liste d'options d'un select OPNsense (`{"opt": {"value": …, "selected": 0|1}}`) : valeurs fermées.
+fn is_option_list(o: &Map<String, Value>) -> bool {
+    !o.is_empty() && o.values().all(|opt| opt.get("selected").is_some() && opt.get("value").is_some())
+}
+
+/// Arbre non vide de nombres et de booléens (statistiques).
+fn is_counters(v: &Value) -> bool {
+    match v {
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::Object(o) => !o.is_empty() && o.values().all(is_counters),
+        Value::Array(a) => !a.is_empty() && a.iter().all(is_counters),
+        _ => false,
+    }
+}
+
+/// Communautés BGP : `ASN:valeur` (standard), `ASN:a:b` (large) ou nom bien connu, séparées par espaces ou virgules.
+fn is_bgp_community(s: &str) -> bool {
+    let numeric = |t: &str| {
+        let parts: Vec<&str> = t.split(':').collect();
+        (2..=3).contains(&parts.len())
+            && parts.iter().all(|p| !p.is_empty() && p.len() <= 10 && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    let mut tokens = s.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).peekable();
+    tokens.peek().is_some() && tokens.all(|t| numeric(t) || BGP_WELL_KNOWN.iter().any(|w| w.eq_ignore_ascii_case(t)))
 }
 
 /// Décode l'échappement HTML appliqué par OPNsense aux lignes de diff (`htmlspecialchars`).
@@ -261,6 +331,8 @@ fn unescape_html(s: &str) -> String {
 pub fn mask(v: &Value) -> &'static str {
     let empty = match v {
         Value::Null => true,
+        // déjà masqué (relecture, double passage) : garder la distinction <set>/<empty>
+        Value::String(s) if s == SET || s == EMPTY => return if s == SET { SET } else { EMPTY },
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty() || is_unselected_options(o),
@@ -525,6 +597,98 @@ mod tests {
 
         let t = r.redact_error(ApiError::Transport(format!("tls: {WG_KEY}")));
         assert!(!t.to_string().contains(WG_KEY));
+    }
+
+    #[test]
+    fn model_secret_keeps_set_and_empty() {
+        // régression : un secret du modèle déjà masqué par son nom repassait de <empty> à <set>
+        let r = Redactor::default();
+        let extra = vec!["privkey".to_owned(), "psk".to_owned(), "tunnel.secret".to_owned()];
+        let out = r.redact_fields(
+            &json!({"privkey": "", "psk": "abc", "tunnel": {"secret": ""}, "other": {"secret": "x"}}),
+            &extra,
+        );
+        assert_eq!(out, json!({"privkey": EMPTY, "psk": SET, "tunnel": {"secret": EMPTY}, "other": {"secret": SET}}));
+        // double passage : la distinction est conservée
+        assert_eq!(r.redact_fields(&out, &extra), out);
+        assert_eq!(mask(&json!(SET)), SET);
+        assert_eq!(mask(&json!(EMPTY)), EMPTY);
+    }
+
+    #[test]
+    fn closed_or_numeric_values_under_secret_names_are_shown() {
+        let r = Redactor::default();
+        let input = json!({
+            "dnscrypt": {"cert": 0, "cleartext": 12},
+            "key": {"cache": {"count": 7}},
+            "hash_algorithm": "sha256",
+            "removeprivateas": "1",
+            "community": "65000:100 65000:1:2, no-export",
+            "limit_zone": {"key": "$binary_remote_addr"},
+            "lagghash": "l2,l3,l4",
+            "private": "lan,opt1",
+            "certificate": "5f3a9c1e2b7d4",
+            "wpa_key_mgmt": "WPA-PSK",
+            "pass": "pass",
+            "enabled_secret": true,
+            "token_lifetime": 3600,
+            "authkey": {"md5": {"value": "MD5", "selected": 1}, "none": {"value": "None", "selected": 0}}
+        });
+        assert_eq!(r.redact(&input), input);
+        for f in ["hash_algorithm", "removeprivateas", "lagghash", "private", "certificate", "wpa_key_mgmt"] {
+            assert!(!r.is_secret_field(f), "{f}");
+        }
+    }
+
+    /// Non-régression : chaque secret réel déjà couvert reste masqué malgré les exceptions ci-dessus.
+    #[test]
+    fn real_secrets_stay_masked() {
+        let r = Redactor::default();
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----";
+        let cases = [
+            ("psk", json!(WG_KEY)),
+            ("privkey", json!("cHJpdg==")),
+            ("privateKey", json!("x")),
+            ("private_key", json!("x")),
+            ("prv", json!("LS0tLS1CRUdJTiBQUklWQVRF")),
+            ("password", json!("hunter2")),
+            ("password", json!("1234")),
+            ("password", json!(["a", "b"])),
+            ("secret", json!({"value": "s3cr3t"})),
+            ("api_key", json!("k")),
+            ("apikey", json!("k")),
+            ("key", json!("$ecret")),
+            ("key", json!("s3cr3t")),
+            ("Key", json!("0x1234")),
+            ("pass", json!("hunter2")),
+            ("smtp_pass", json!("pass")),
+            ("community", json!("public")),
+            ("community", json!("s3cret:community")),
+            ("cert", json!("abc")),
+            ("password_hash", json!("$2y$10$abc")),
+            ("hash", json!("x")),
+            ("otp_seed", json!("JBSWY3DPEHPK3PXP")),
+            ("token", json!("t")),
+            ("hmac", json!("h")),
+            ("salt", json!("s")),
+            ("passphrase", json!("p")),
+            ("bindpw", json!("p")),
+            ("authkey", json!("p")),
+            ("tsig_key", json!("p")),
+        ];
+        for (name, value) in cases {
+            let out = r.redact(&json!({ name: value.clone() }));
+            assert_eq!(out[name], SET, "{name}: {value}");
+        }
+        // par contenu, quel que soit le nom (y compris sous un nom désormais public)
+        for name in ["descr", "community", "private", "certificate", "hash_algorithm", "pass", "key"] {
+            for value in [WG_KEY, pem, "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"] {
+                assert_eq!(r.redact(&json!({ name: value }))[name], SET, "{name}: {value}");
+            }
+        }
+        // vides : <empty>
+        assert_eq!(r.redact(&json!({"psk": ""}))["psk"], EMPTY);
+        assert_eq!(r.redact(&json!({"password": null}))["password"], EMPTY);
     }
 
     #[test]

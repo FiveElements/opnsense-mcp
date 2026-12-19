@@ -32,7 +32,9 @@
 - `core/backup/backups/this` → `{items:[{id, time, time_iso, username, description, filesize}]}` (5 plus récentes, `id` = nom
   de fichier de la révision) ; `core/backup/diff/this/{a}/{b}` → `{items:[lignes de diff unifié]}` du `config.xml` **brut**.
 - Bug 26.7.11 : une réponse de plus d'environ 64 Ko est servie en chunked corrompu → toute recherche est paginée par 50 lignes
-  (`search`, empreintes, vérifications, listes internes).
+  (`search`, empreintes, vérifications, listes internes, `rowCount`/`limit` par défaut d'`api_get`). Un corps interrompu par
+  une erreur de décodage chunked, ou un JSON illisible au-delà de ~60 Ko, devient `ApiError::Oversized` : « réponse > 64 Ko
+  corrompue par OPNsense, paginer ou utiliser api_search ».
 
 ## Sûreté transactionnelle des écritures (`app/changeset`)
 Inspirée de `mechubsec/rustopnsmcp` (MIT). OPNsense n'a ni candidate ni point de retour : `add/set/del_*` écrivent `config.xml`
@@ -207,9 +209,14 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Plugins : HAProxy, nginx, Caddy et FRR (BGP/OSPF/OSPFv3) en SafeDelete ; toggles FRR et frontend HAProxy = bascules ;
   client ACME en `search/get/add/update/del/toggle` nus ; ZeroTier écrit sans apply (`join`/`leave`) et renvoie
   `not_found`/`service_not_enabled` en `result` ; Telegraf, CrowdSec, ntopng n'ont que des réglages globaux.
-- Limites connues : le `Redactor` masque par nom des champs non secrets (`community` BGP, `key` de `limit_zone`
-  nginx, `removeprivateas`, `hash_algorithm` Caddy) ; le générateur hérite de ces noms, sans effet propre. Les clés
-  publiques WireGuard apparaissent masquées dans les diffs (détection par contenu) mais lisibles par `get`.
+- Masquage : par nom, seulement si la valeur peut porter un secret. Restent affichés sous un nom évocateur : nombres et
+  booléens (`dnscrypt.cert` des statistiques Unbound), arbres de compteurs, listes d'options d'un select (valeurs fermées :
+  `d_nat.pass`, `key` de `limit_zone` nginx), communautés BGP (`ASN:n`, `ASN:a:b`, noms bien connus), variables nginx
+  connues, `pass` = `pass`. Noms non secrets : `hash_algorithm`, `lagghash`, `removeprivateas`, `wpa_key_mgmt`,
+  `private` (membres d'un pont), `certificate` (référence de certificat). Les champs déclarés secrets par le modèle sont
+  toujours masqués ; `<set>`/`<empty>` est calculé une seule fois (une valeur vide n'est jamais `<set>`). La détection par
+  contenu (PEM, PEM en base64, clé base64 de 32 octets) s'applique partout, y compris sous ces noms. Les clés publiques
+  WireGuard apparaissent masquées dans les diffs (détection par contenu) mais lisibles par `get`.
 
 ## Lectures et actions génériques
 - **Catalogue** (`data/opnsense_endpoints.json`) : régénéré au tag 26.7.11 en lançant le collecteur de opnsense/docs sur les sources
@@ -223,7 +230,15 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `revert_backup` est une action critique. Limite : un diff de plus de ~64 Ko est servi corrompu par OPNsense (non paginable).
 - **`api_get`** : préfixes de lecture, plus `READ_PATHS` (journal, états et statistiques pf, ressources système, statistiques Unbound,
   diagnostics FRR, état des interfaces…). Restent refusés : flux SSE, exports CSV ou porteurs de secrets, contenu de trafic, cache DNS.
-- **`api_search`** : POST sur `search*`/`query*` acceptant POST, et `diagnostics/log/<module>/<scope>` (un seul argument : ni
+  Paramètres de requête dans `query` (`Catalog::check_query`), jamais de `?` dans le chemin : `limit`/`offset` partout,
+  `current`/`rowCount` (≤ 50)/`searchPhrase` sur les recherches, `QUERY_BY_PATH` (`digest` du journal du pare-feu) ;
+  entiers bornés, jetons alphanumériques, texte d'une ligne ; encodés par le client HTTP. Défauts : `limit` = 50 sur les
+  journaux (`LOG_READS`), `current` = 1 et `rowCount` = 50 sur les recherches.
+- **Échecs de lecture** : jamais `indeterminate` (réservé aux écritures dont la réponse est perdue) ; `respond_read` des
+  outils de lecture.
+- **`api_search`** : POST sur `search*`/`query*` (y compris celles que le catalogue marque GET seulement à tort :
+  `firewall/filter/search_rule`, `unbound/overview/search_queries` ; repli GET avec la pagination en requête si OPNsense
+  répond 405 ou `result: failed`), et `diagnostics/log/<module>/<scope>` (un seul argument : ni
   `clear`, ni `export`, ni `live`). Mêmes refus qu'`api_get`. Corps : pagination imposée par le serveur (`rowCount` = 50 par
   requête, à cause des réponses chunked corrompues au-delà de ~64 Ko) et `filters` (16 au plus, noms simples, scalaires ou listes de
   scalaires, sans écraser `current`/`rowCount`/`searchPhrase`/`sort`).
@@ -250,7 +265,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   dans la confirmation renforcée ; lecture impossible → contrôle déclaré incomplet. La règle anti-lockout automatique
   (filtre ou NAT) supprime l'alerte. Non couvert : contenu des alias, SSH, adresse source du client.
 - Générateur : les types `BooleanField`, `OptionField`, `IntegerField`… ne sont plus marqués secrets d'après leur nom
-  (`NON_SECRET_TYPES` ; faux positifs comme `d_nat.pass`). Le `Redactor` masque toujours par nom à l'exécution.
+  (`NON_SECRET_TYPES` ; faux positifs comme `d_nat.pass`), ni la liste de communautés BGP de FRR
+  (`NAME_ONLY_FALSE_POSITIVES`). À l'exécution, le `Redactor` masque par nom selon la valeur (voir Masquage).
 
 ## Protocole MCP (rmcp 3.16)
 - Annoncé : `2026-07-28` (`ProtocolVersion::LATEST`), toutes les révisions connues acceptées. `initialize` n'existe plus en 2026 :
@@ -312,8 +328,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Non-assouplissement : étendre `check_not_relaxed` aux autres champs (`read_only`, `secret_fields` retirés…).
 - Contrôles métier (plages DHCP hors pool…), `MANUAL` pour les contrôleurs atypiques (`bind/domain` à trois `add`,
   `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`).
-- Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff ;
-  ne plus masquer `d_nat.pass` (option, pas un secret) sans affaiblir le masquage par nom.
+- Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff.
 - Outils MCP pour `transaction` (lot) et `rollback_pending` (déjà dans le service, non exposés).
 - Champ unique par kind (registre) pour retrouver un create indéterminé sans relire toute la collection.
 - `action` et changesets : actions marquées « configuration » dans `RULES` (`set` de réglages, `revert_backup`) intégrées à

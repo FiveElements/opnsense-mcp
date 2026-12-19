@@ -54,7 +54,7 @@ const OVERRIDES: &[Override] = &[
         notes: &[
             "champs imbriqués en noms pointés : source.network, source.port, source.not, destination.network, destination.port, destination.not (ex. item={\"destination.port\": \"443\"})",
             "interface (liste), protocol (tcp, udp, tcp/udp ; les ports n'existent qu'en tcp/udp), target (IP interne) et local-port pour rediriger ; nordr=1 exige target et local-port vides",
-            "pass : règle de filtrage associée ('' = manuelle, 'pass' = règle pass générée) ; masqué par son nom (<set> = pass)",
+            "pass : règle de filtrage associée ('' = manuelle, 'pass' = règle pass générée) ; option affichée telle quelle, pas un secret",
             "toggle : paramètre $disabled d'OPNsense (1 = désactiver), traduit par le serveur",
             "règles automatiques (uuid automatic_…, dont l'anti-lockout no rdr) en lecture seule",
             "expose un service interne : vérifier qu'aucune redirection ne masque la WebGUI, l'API ou SSH",

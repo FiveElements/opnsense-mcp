@@ -82,6 +82,21 @@ fn merge_report(v: &mut Value, report: &ApplyReport) {
 }
 
 impl ServiceError {
+    /// Échec d'une lecture (search, get, api_get…) : jamais `indeterminate`, drapeau réservé aux écritures dont la
+    /// réponse est perdue. Une lecture qui échoue est un échec simple, sans effet, qu'on peut relancer.
+    pub fn to_read_json(&self) -> Value {
+        match self {
+            ServiceError::Api(api) => api.to_read_json(),
+            other => {
+                let mut v = other.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("indeterminate");
+                }
+                v
+            }
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_json(),

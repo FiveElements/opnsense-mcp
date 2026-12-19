@@ -118,6 +118,41 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
 ];
 /// Préfixes des recherches POST lues par `api_search` (`searchBase` : `current`, `rowCount`, `searchPhrase`, `sort`).
 const SEARCH_PREFIXES: &[&str] = &["search", "query"];
+
+/// Lignes par page des lectures paginées (bug chunked d'OPNsense 26.7 au-delà d'environ 64 Ko).
+pub const PAGE_ROWS: u64 = 50;
+/// `limit` maximal d'une lecture GET (journaux).
+pub const MAX_QUERY_LIMIT: u64 = 500;
+
+/// Forme attendue de la valeur d'un paramètre de requête d'`api_get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryValue {
+    /// Entier décimal borné.
+    Int { min: u64, max: u64 },
+    /// Jeton alphanumérique (`-`, `_` et `.` permis), longueur bornée.
+    Token { max: usize },
+    /// Texte libre imprimable sur une ligne, longueur bornée.
+    Text { max: usize },
+}
+
+/// Paramètres de requête acceptés par toute lecture GET.
+const QUERY_GENERIC: &[(&str, QueryValue)] = &[
+    ("limit", QueryValue::Int { min: 1, max: MAX_QUERY_LIMIT }),
+    ("offset", QueryValue::Int { min: 0, max: 1_000_000 }),
+];
+/// Paramètres de pagination d'une recherche `search*`/`query*` lue en GET (`searchBase` lit aussi la requête).
+const QUERY_SEARCH: &[(&str, QueryValue)] = &[
+    ("current", QueryValue::Int { min: 1, max: 1_000_000 }),
+    ("rowCount", QueryValue::Int { min: 1, max: PAGE_ROWS }),
+    ("searchPhrase", QueryValue::Text { max: 200 }),
+];
+/// Paramètres propres à un endpoint : (module, contrôleur, commande, clé, forme).
+const QUERY_BY_PATH: &[(&str, &str, &str, &str, QueryValue)] = &[
+    // journal du pare-feu : `limit` lignes, `digest` = dernière ligne déjà lue (lecture incrémentale)
+    ("diagnostics", "firewall", "log", "digest", QueryValue::Token { max: 128 }),
+];
+/// Journaux lus par GET : `limit` de 50 par défaut (OPNsense renvoie sinon 1000 lignes, bien au-delà de 64 Ko).
+const LOG_READS: &[(&str, &str, &str)] = &[("diagnostics", "firewall", "log")];
 /// Contrôleurs exclus (exposeraient la configuration complète et ses secrets).
 const DENIED_CONTROLLERS: &[(&str, &str)] = &[("core", "backup")];
 /// Lectures GET d'un contrôleur exclu, autorisées une à une : liste des sauvegardes (horodatage, auteur, taille),
@@ -251,16 +286,81 @@ impl Catalog {
         let e = self
             .lookup(module, controller, command)
             .ok_or_else(|| format!("{module}/{controller}/{command} absent du catalogue"))?;
-        if !e.verb.split(',').any(|v| v == "POST") {
-            return Err(format!("{} n'accepte pas POST : utiliser api_get", e.path()));
-        }
         if Self::is_denied(module, controller, command) {
             return Err(format!("{} est exclu (secrets ou effets de bord)", e.path()));
         }
         if !SEARCH_PREFIXES.iter().any(|p| command.starts_with(p)) {
             return Err(format!("{} n'est pas une recherche (search*/query*)", e.path()));
         }
+        // Le catalogue marque à tort certaines recherches GET seulement (firewall/filter/search_rule,
+        // unbound/overview/search_queries) : `searchBase` lit la requête quel que soit le verbe, POST est donc tenté
+        // d'abord, avec repli GET (`search_get_fallback`).
+        if !e.verb.split(',').any(|v| v == "POST" || v == "GET") {
+            return Err(format!("{} n'accepte ni POST ni GET", e.path()));
+        }
         Ok(())
+    }
+
+    /// Recherche marquée GET seulement par le catalogue : repli GET (pagination en paramètres de requête) si
+    /// OPNsense refuse le POST.
+    pub fn search_get_fallback(&self, path: &crate::opnsense::ApiPath) -> bool {
+        self.lookup(path.module(), path.controller(), path.command())
+            .is_some_and(|e| e.allows_get() && !e.verb.split(',').any(|v| v == "POST"))
+    }
+
+    /// Paramètres de requête d'un GET d'`api_get` : clés de la liste blanche (génériques, de recherche ou propres à
+    /// l'endpoint), valeurs validées, puis valeurs par défaut (`limit` = 50 sur les journaux, `rowCount` = 50 et
+    /// `current` = 1 sur les recherches). Triés par clé. Jamais de « ? » dans le chemin : la requête est encodée par
+    /// le client HTTP.
+    pub fn check_query(
+        module: &str,
+        controller: &str,
+        command: &str,
+        query: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let search = SEARCH_PREFIXES.iter().any(|p| command.starts_with(p));
+        let allowed = |key: &str| -> Option<QueryValue> {
+            QUERY_GENERIC
+                .iter()
+                .chain(if search { QUERY_SEARCH } else { &[] })
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+                .or_else(|| {
+                    QUERY_BY_PATH
+                        .iter()
+                        .find(|(m, c, cmd, k, _)| (*m, *c, *cmd, *k) == (module, controller, command, key))
+                        .map(|(.., v)| *v)
+                })
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for (key, value) in query {
+            let shown: String = key.chars().take(64).filter(|c| !c.is_control()).collect();
+            let Some(kind) = allowed(key) else {
+                let mut keys: Vec<&str> = QUERY_GENERIC.iter().map(|(k, _)| *k).collect();
+                if search {
+                    keys.extend(QUERY_SEARCH.iter().map(|(k, _)| *k));
+                }
+                keys.extend(
+                    QUERY_BY_PATH
+                        .iter()
+                        .filter(|(m, c, cmd, ..)| (*m, *c, *cmd) == (module, controller, command))
+                        .map(|(.., k, _)| *k),
+                );
+                return Err(format!(
+                    "paramètre de requête « {shown} » non autorisé ici (acceptés : {})",
+                    keys.join(", ")
+                ));
+            };
+            out.insert(key.clone(), query_value(&shown, value, kind)?);
+        }
+        if LOG_READS.contains(&(module, controller, command)) {
+            out.entry("limit".into()).or_insert_with(|| PAGE_ROWS.to_string());
+        }
+        if search {
+            out.entry("current".into()).or_insert_with(|| "1".into());
+            out.entry("rowCount".into()).or_insert_with(|| PAGE_ROWS.to_string());
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// Un endpoint peut-il être appelé par l'outil générique de lecture ?
@@ -282,6 +382,39 @@ impl Catalog {
             return Err(format!("{} n'est pas une lecture reconnue", e.path()));
         }
         Ok(e)
+    }
+}
+
+/// Valide la valeur d'un paramètre de requête (nombre JSON ou chaîne) et la rend sous forme de texte.
+fn query_value(key: &str, value: &serde_json::Value, kind: QueryValue) -> Result<String, String> {
+    use serde_json::Value;
+    let text = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err(format!("paramètre « {key} » : nombre ou chaîne attendu")),
+    };
+    match kind {
+        QueryValue::Int { min, max } => match text.trim().parse::<u64>() {
+            Ok(n) if (min..=max).contains(&n) => Ok(n.to_string()),
+            _ => Err(format!("paramètre « {key} » : entier de {min} à {max} attendu")),
+        },
+        QueryValue::Token { max } => {
+            let ok = !text.is_empty()
+                && text.len() <= max
+                && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if ok {
+                Ok(text)
+            } else {
+                Err(format!("paramètre « {key} » : jeton alphanumérique de {max} caractères au plus"))
+            }
+        }
+        QueryValue::Text { max } => {
+            if text.chars().count() <= max && !text.chars().any(char::is_control) {
+                Ok(text)
+            } else {
+                Err(format!("paramètre « {key} » : texte d'une ligne de {max} caractères au plus"))
+            }
+        }
     }
 }
 
@@ -366,6 +499,71 @@ mod tests {
         assert!(c.is_safe_search(&p("core/system/reboot")).is_err());
         assert!(c.is_safe_search(&p("kea/dhcpv4/add_reservation")).is_err());
         assert!(c.is_safe_search(&p("nope/nope/search")).is_err());
+    }
+
+    #[test]
+    fn get_only_searches_are_searchable_with_get_fallback() {
+        // le catalogue marque ces recherches GET seulement : api_search les accepte (POST, repli GET)
+        let c = Catalog::embedded();
+        let p = |s: &str| crate::opnsense::ApiPath::parse(s).unwrap();
+        for path in ["firewall/filter/search_rule", "unbound/overview/search_queries"] {
+            assert!(c.is_safe_search(&p(path)).is_ok(), "{path}: {:?}", c.is_safe_search(&p(path)));
+            assert!(c.search_get_fallback(&p(path)), "{path}");
+        }
+        assert!(!c.search_get_fallback(&p("unbound/settings/search_forward")), "POST connu : pas de repli");
+        // journal des requêtes DNS : ouvert en lecture (décision de l'utilisateur), en api_get aussi
+        assert!(c.is_safe_read("unbound", "overview", "search_queries").is_ok());
+    }
+
+    #[test]
+    fn query_whitelist_and_defaults() {
+        let q = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
+        // journal : limit 50 par défaut, digest propre à l'endpoint
+        assert_eq!(
+            Catalog::check_query("diagnostics", "firewall", "log", &q(serde_json::json!({}))).unwrap(),
+            pairs(&[("limit", "50")])
+        );
+        assert_eq!(
+            Catalog::check_query(
+                "diagnostics",
+                "firewall",
+                "log",
+                &q(serde_json::json!({"limit": "20", "digest": "ab12"}))
+            )
+            .unwrap(),
+            pairs(&[("digest", "ab12"), ("limit", "20")])
+        );
+        // recherche en GET : pages de 50
+        assert_eq!(
+            Catalog::check_query("firewall", "filter", "search_rule", &q(serde_json::json!({"current": 2}))).unwrap(),
+            pairs(&[("current", "2"), ("rowCount", "50")])
+        );
+        // lecture simple : rien par défaut
+        assert!(Catalog::check_query("core", "system", "status", &q(serde_json::json!({}))).unwrap().is_empty());
+        // refus : clé inconnue, clé d'un autre endpoint, valeurs hors bornes ou mal formées
+        for (cmd, bad) in [
+            ("log", serde_json::json!({"cmd": "x"})),
+            ("log", serde_json::json!({"limit": 0})),
+            ("log", serde_json::json!({"limit": 501})),
+            ("log", serde_json::json!({"limit": "10&x=1"})),
+            ("log", serde_json::json!({"limit": true})),
+            ("log", serde_json::json!({"digest": "a/../b"})),
+            ("log", serde_json::json!({"digest": "a b"})),
+            ("log", serde_json::json!({"rowCount": 10})),
+        ] {
+            assert!(Catalog::check_query("diagnostics", "firewall", cmd, &q(bad.clone())).is_err(), "{bad}");
+        }
+        assert!(Catalog::check_query("core", "system", "status", &q(serde_json::json!({"digest": "ab"}))).is_err());
+        assert!(
+            Catalog::check_query("firewall", "filter", "search_rule", &q(serde_json::json!({"rowCount": 500})))
+                .is_err(),
+            "pages de 50 au plus"
+        );
+        assert!(
+            Catalog::check_query("firewall", "filter", "search_rule", &q(serde_json::json!({"searchPhrase": "a\nb"})))
+                .is_err()
+        );
     }
 
     #[test]

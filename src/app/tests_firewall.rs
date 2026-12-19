@@ -321,14 +321,20 @@ async fn automatic_nat_rules_are_read_only() {
 }
 
 #[tokio::test]
-async fn port_forward_pass_option_stays_masked_by_name() {
-    let api = FakeApi::new().on(
-        &format!("firewall/d_nat/get_rule/{UUID}"),
-        json!({"rule": {"pass": sel(&[("", false), ("pass", true)]), "descr": "web"}}),
-    );
+async fn port_forward_pass_option_is_not_a_secret() {
+    let search = KindId::of("firewall.d_nat").spec().search_path().unwrap().to_string();
+    let api = FakeApi::new()
+        .on(
+            &format!("firewall/d_nat/get_rule/{UUID}"),
+            json!({"rule": {"pass": sel(&[("", false), ("pass", true)]), "descr": "web"}}),
+        )
+        .on(&search, json!({"rows": [{"uuid": UUID, "pass": "pass", "descr": "web"}], "total": 1}));
     let (svc, _, _) = service(api);
+    // option d'un select (valeurs fermées) : affichée, plus masquée par son nom
     let item = svc.get(KindId::of("firewall.d_nat"), UUID, false).await.unwrap();
-    assert_eq!(item["pass"], "<set>", "nom reconnu comme secret par le Redactor : documenté dans les notes du kind");
+    assert_eq!(item["pass"], "pass");
+    let page = svc.search(KindId::of("firewall.d_nat"), &SearchOptions::default()).await.unwrap();
+    assert_eq!(page.rows[0]["pass"], "pass");
 }
 
 // ---------- anti-lockout ----------

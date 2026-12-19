@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     backup::memory::MemoryBackupStore,
     domain::{actions::ActionRisk, kinds::KindId},
-    opnsense::fake::FakeApi,
+    opnsense::{ApiError, ApiPath, OpnsenseApi, fake::FakeApi},
 };
 
 const XML: &str = "<?xml version=\"1.0\"?><opnsense></opnsense>";
@@ -452,10 +452,10 @@ async fn api_get_enforces_catalog_policy_and_redacts() {
     let api =
         FakeApi::new().on("wireguard/client/get", json!({"client": {"clients": {"client": {"u": {"psk": "x"}}}}}));
     let (svc, api, _) = service(api, false);
-    let v = svc.api_get("/api/wireguard/client/get").await.unwrap();
+    let v = svc.api_get("/api/wireguard/client/get", &Map::new()).await.unwrap();
     assert_eq!(v["client"]["clients"]["client"]["u"]["psk"], "<set>");
-    assert!(svc.api_get("core/backup/download/this").await.is_err());
-    assert!(svc.api_get("core/system/reboot").await.is_err());
+    assert!(svc.api_get("core/backup/download/this", &Map::new()).await.is_err());
+    assert!(svc.api_get("core/system/reboot", &Map::new()).await.is_err());
     assert_eq!(api.calls().len(), 1);
 }
 
@@ -1180,4 +1180,159 @@ async fn critical_apply_uses_reinforced_message() {
     let no = ScriptedConfirmer::new(Confirmation::Declined);
     let _ = svc.apply(KindId::of("routes.static"), &no).await;
     assert!(no.asked.lock().unwrap()[0].starts_with("OPÉRATION CRITIQUE"));
+}
+
+// ---------- retours des tests réels en lecture seule (26.7.11) ----------
+
+/// Recherche marquée GET seulement par le catalogue : POST refusé par OPNsense (405), pages servies en GET.
+#[derive(Default)]
+struct GetOnlySearch {
+    queries: Mutex<Vec<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl OpnsenseApi for GetOnlySearch {
+    async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.get_query(path, &[]).await
+    }
+    async fn get_query(&self, _path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
+        self.queries.lock().unwrap().push(query.to_vec());
+        Ok(json!({"rows": [{"uuid": "r1", "description": "web"}], "total": 1}))
+    }
+    async fn post(&self, _path: &ApiPath, _body: Option<&Value>) -> Result<Value, ApiError> {
+        Err(ApiError::Http { status: 405, message: "Method Not Allowed".into() })
+    }
+    async fn download(&self, _path: &ApiPath) -> Result<Vec<u8>, ApiError> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn api_search_accepts_searches_the_catalog_marks_get_only() {
+    // point 1 : firewall/filter/search_rule et unbound/overview/search_queries passent par api_search (POST)
+    let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": [{"uuid": "r1"}], "total": 1})).on(
+        "unbound/overview/search_queries",
+        json!({"rows": [{"client": "10.0.0.5", "domain": "example.org"}], "total": 1}),
+    );
+    let (svc, api, _) = service(api, false);
+    for path in ["firewall/filter/search_rule", "unbound/overview/search_queries"] {
+        let page = svc.api_search(path, &SearchOptions::default(), &Map::new()).await.unwrap();
+        assert_eq!(page.rows.len(), 1, "{path}");
+        assert_eq!(page.rows_per_page, 50);
+    }
+    let calls = api.calls();
+    assert!(calls.iter().all(|c| c.method == "POST" && c.body.as_ref().unwrap()["rowCount"] == 50), "{calls:?}");
+    // point 6 : le journal des requêtes DNS est lisible, par pages de 50
+    assert_eq!(calls[1].path, "unbound/overview/search_queries");
+}
+
+#[tokio::test]
+async fn api_search_falls_back_to_get_when_post_is_refused() {
+    let api = Arc::new(GetOnlySearch::default());
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: false, redact_pubkeys: false },
+    );
+    let opts = SearchOptions { phrase: Some("web".into()), ..Default::default() };
+    let page = svc.api_search("firewall/filter/search_rule", &opts, &Map::new()).await.unwrap();
+    assert_eq!(page.rows[0]["uuid"], "r1");
+    let q = api.queries.lock().unwrap().clone();
+    assert_eq!(q.len(), 1);
+    for kv in [("current", "1"), ("rowCount", "50"), ("searchPhrase", "web")] {
+        assert!(q[0].contains(&(kv.0.to_owned(), kv.1.to_owned())), "{kv:?} absent de {:?}", q[0]);
+    }
+    // pas de repli pour une recherche que le catalogue sait POST
+    let err = svc.api_search("unbound/settings/search_forward", &opts, &Map::new()).await.unwrap_err();
+    assert!(err.to_string().contains("405"), "{err}");
+}
+
+#[tokio::test]
+async fn api_get_sends_whitelisted_query_and_never_a_question_mark() {
+    // point 2 : paramètre query séparé, liste blanche, limit 50 par défaut sur les journaux
+    let api = FakeApi::new()
+        .on("diagnostics/firewall/log", json!([{"rid": "x", "action": "block"}]))
+        .on("firewall/filter/search_rule", json!({"rows": [], "total": 0}))
+        .on("core/system/status", json!({"ok": 1}));
+    let (svc, api, _) = service(api, false);
+    let q = |v: Value| v.as_object().unwrap().clone();
+    svc.api_get("diagnostics/firewall/log", &Map::new()).await.unwrap();
+    svc.api_get("diagnostics/firewall/log", &q(json!({"limit": 10, "digest": "abc123"}))).await.unwrap();
+    svc.api_get("firewall/filter/search_rule", &q(json!({"current": 3}))).await.unwrap();
+    svc.api_get("core/system/status", &Map::new()).await.unwrap();
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
+    let sent = api.queries.lock().unwrap().clone();
+    assert_eq!(sent[0], ("diagnostics/firewall/log".into(), pairs(&[("limit", "50")])));
+    assert_eq!(sent[1].1, pairs(&[("digest", "abc123"), ("limit", "10")]));
+    assert_eq!(sent[2].1, pairs(&[("current", "3"), ("rowCount", "50")]));
+    assert!(sent[3].1.is_empty());
+    let before = api.calls().len();
+    for (path, query) in [
+        ("diagnostics/firewall/log?limit=5", json!({})),
+        ("diagnostics/firewall/log", json!({"limit": 100_000})),
+        ("diagnostics/firewall/log", json!({"cmd": "x"})),
+        ("diagnostics/firewall/log", json!({"limit": "5&digest=x"})),
+        ("core/system/status", json!({"digest": "ab"})),
+    ] {
+        let err = svc.api_get(path, &q(query.clone())).await.unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{path} {query}: {err}");
+    }
+    assert_eq!(api.calls().len(), before, "refus avant tout appel");
+}
+
+#[tokio::test]
+async fn oversized_read_gives_the_chunked_bug_error_and_is_not_indeterminate() {
+    // points 2 et 3 : erreur claire, et jamais « indeterminate » sur une lecture
+    let api = FakeApi::new()
+        .on_fault("firewall/filter/search_rule", crate::opnsense::fake::Fault::Oversized)
+        .on_fault("core/system/status", crate::opnsense::fake::Fault::Interrupted);
+    let (svc, _, _) = service(api, false);
+    let err = svc.api_get("firewall/filter/search_rule", &Map::new()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search"),
+        "{err}"
+    );
+    let json = err.to_read_json();
+    assert!(json.get("indeterminate").is_none(), "{json}");
+    let err = svc.api_get("core/system/status", &Map::new()).await.unwrap_err();
+    let json = err.to_read_json();
+    assert!(json.get("indeterminate").is_none(), "{json}");
+    assert!(!json["error"].as_str().unwrap().contains("issue inconnue"), "{json}");
+    assert!(svc.system_status().await.unwrap_err().to_read_json().get("indeterminate").is_none());
+}
+
+#[tokio::test]
+async fn empty_model_secret_reads_empty_not_set() {
+    // point 4 : privkey vide de wireguard.client → <empty> (secret du modèle et du nom), psk renseignée → <set>
+    let api = FakeApi::new()
+        .on(
+            &format!("wireguard/client/get_client/{UUID}"),
+            json!({"client": {"name": "phone", "privkey": "", "psk": "c2VjcmV0", "pubkey": "PUB="}}),
+        )
+        .on("wireguard/client/search_client", json!({"rows": [{"uuid": UUID, "privkey": "", "psk": "x"}], "total": 1}));
+    let (svc, _, _) = service(api, false);
+    let kind = KindId::of("wireguard.client");
+    assert!(kind.spec().secret_fields.iter().any(|f| f == "privkey"));
+    let item = svc.get(kind, UUID, false).await.unwrap();
+    assert_eq!(item["privkey"], "<empty>");
+    assert_eq!(item["psk"], "<set>");
+    assert_eq!(item["pubkey"], "PUB=");
+    let raw = svc.get(kind, UUID, true).await.unwrap();
+    assert_eq!(raw["privkey"], "<empty>");
+    let page = svc.search(kind, &SearchOptions { full: true, ..Default::default() }).await.unwrap();
+    assert_eq!(page.rows[0]["privkey"], "<empty>");
+    assert_eq!(page.rows[0]["psk"], "<set>");
+}
+
+#[tokio::test]
+async fn unbound_stats_counters_are_not_masked() {
+    // point 5 : dnscrypt.cert d'unbound/diagnostics/stats est un compteur
+    let api = FakeApi::new().on(
+        "unbound/diagnostics/stats",
+        json!({"data": {"dnscrypt": {"cert": 3, "cleartext": 0, "crypted": 0}, "key": {"cache": {"count": 12}}, "total": {"num": {"queries": 42}}}}),
+    );
+    let (svc, _, _) = service(api, false);
+    let v = svc.api_get("unbound/diagnostics/stats", &Map::new()).await.unwrap();
+    assert_eq!(v["data"]["dnscrypt"]["cert"], 3);
+    assert_eq!(v["data"]["key"]["cache"]["count"], 12);
 }

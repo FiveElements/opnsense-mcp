@@ -11,6 +11,15 @@ use crate::config::SecretString;
 pub trait OpnsenseApi: Send + Sync {
     /// GET JSON. Les réponses décrivant un échec sont converties en erreur.
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError>;
+    /// GET JSON avec paramètres de requête (`?k=v`, encodés par le client ; jamais dans le chemin). Les clés et
+    /// valeurs sont validées en amont (`Catalog::check_query`).
+    async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
+        if query.is_empty() {
+            self.get(path).await
+        } else {
+            Err(ApiError::InvalidPath(format!("{path} : paramètres de requête non pris en charge par ce client")))
+        }
+    }
     /// POST JSON (corps optionnel). Les réponses décrivant un échec sont converties en erreur.
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
     /// GET brut (ex. sauvegarde XML de la configuration).
@@ -38,6 +47,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// Taille maximale d'un téléchargement brut (sauvegarde `config.xml`).
 pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Au-delà de cette taille, un corps interrompu ou un JSON tronqué relève du bug chunked d'OPNsense 26.7 (~64 Ko).
+pub const CHUNKED_BUG_BYTES: usize = 60 * 1024;
 /// Pause avant l'unique nouvel essai d'un GET en échec de connexion.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -159,7 +170,7 @@ impl HttpClient {
         let value: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
             Value::Null
         } else {
-            serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))?
+            serde_json::from_slice(&bytes).map_err(|e| decode_error(bytes.len(), e.to_string()))?
         };
         if check {
             outcome::check(&value)?;
@@ -182,6 +193,21 @@ fn classify(e: reqwest::Error) -> ApiError {
     }
 }
 
+/// JSON illisible : au-delà de ~60 Ko, c'est le corps tronqué du bug chunked d'OPNsense (erreur explicite).
+fn decode_error(received: usize, detail: String) -> ApiError {
+    if received >= CHUNKED_BUG_BYTES { ApiError::Oversized { received, detail } } else { ApiError::Decode(detail) }
+}
+
+/// Erreur en cours de lecture du corps : un décodage chunked en échec (`error decoding response body`) ou une coupure
+/// au-delà de ~60 Ko est le bug d'OPNsense sur les grandes réponses ; un délai dépassé reste une interruption.
+fn body_error(received: usize, timeout: bool, decode: bool, detail: String) -> ApiError {
+    if !timeout && (decode || received >= CHUNKED_BUG_BYTES) {
+        ApiError::Oversized { received, detail }
+    } else {
+        ApiError::Interrupted(detail)
+    }
+}
+
 /// Lit le corps en refusant de dépasser `limit` octets (protège la mémoire et le contexte de l'agent).
 async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
     let too_big = || ApiError::Decode(format!("réponse trop volumineuse (plus de {} Kio)", limit / 1024));
@@ -189,7 +215,15 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
         return Err(too_big());
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Interrupted(e.without_url().to_string()))? {
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                let (timeout, decode) = (e.is_timeout(), e.is_decode());
+                return Err(body_error(buf.len(), timeout, decode, e.without_url().to_string()));
+            }
+        };
         if buf.len() + chunk.len() > limit {
             return Err(too_big());
         }
@@ -245,6 +279,16 @@ impl OpnsenseApi for HttpClient {
         self.json(|| self.http.get(&url), path, true, false).await
     }
 
+    async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
+        let mut url =
+            reqwest::Url::parse(&self.url(path)).map_err(|e| ApiError::InvalidPath(format!("{path}: {e}")))?;
+        if !query.is_empty() {
+            // encodé par le constructeur d'URL (application/x-www-form-urlencoded), jamais concaténé au chemin
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        self.json(|| self.http.get(url.clone()), path, true, false).await
+    }
+
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
         // OPNsense attend un corps JSON (éventuellement vide) sur les POST. Jamais retenté (écriture possible).
         let empty = Value::Object(Default::default());
@@ -269,6 +313,17 @@ mod tests {
         assert_eq!(error_message(r#"{"errorMessage":"Endpoint not found"}"#), "Endpoint not found");
         assert_eq!(error_message("plain"), "plain");
         assert_eq!(error_message(&"x".repeat(1000)).len(), 300);
+    }
+
+    #[test]
+    fn large_corrupted_bodies_get_the_chunked_bug_error() {
+        let detail = || "error decoding response body".to_owned();
+        assert!(matches!(body_error(10, false, true, detail()), ApiError::Oversized { received: 10, .. }));
+        assert!(matches!(body_error(70_000, false, false, detail()), ApiError::Oversized { .. }));
+        assert!(matches!(body_error(70_000, true, false, detail()), ApiError::Interrupted(_)), "délai dépassé");
+        assert!(matches!(body_error(100, false, false, detail()), ApiError::Interrupted(_)));
+        assert!(matches!(decode_error(65_536, detail()), ApiError::Oversized { .. }));
+        assert!(matches!(decode_error(100, detail()), ApiError::Decode(_)));
     }
 
     #[test]

@@ -20,6 +20,12 @@ pub enum ApiError {
     Http { status: u16, message: String },
     #[error("réponse OPNsense illisible: {0}")]
     Decode(String),
+    /// Bug d'OPNsense 26.7 : au-delà d'environ 64 Ko, le corps chunked arrive corrompu (`error decoding response body`,
+    /// JSON tronqué). `received` : octets reçus avant l'erreur.
+    #[error(
+        "réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search (query limit/rowCount/current d'api_get ; {received} octets reçus : {detail})"
+    )]
+    Oversized { received: usize, detail: String },
     #[error("{}", rejected_message(result, validations))]
     Rejected {
         /// Valeur du champ `result` / `status` (ex. `failed`).
@@ -50,6 +56,7 @@ impl ApiError {
             ApiError::Unauthorized(s) => ApiError::Unauthorized(s),
             ApiError::Http { status, message } => ApiError::Http { status, message: f(&message) },
             ApiError::Decode(m) => ApiError::Decode(f(&m)),
+            ApiError::Oversized { received, detail } => ApiError::Oversized { received, detail: f(&detail) },
             ApiError::Rejected { result, validations } => ApiError::Rejected {
                 result: f(&result),
                 validations: validations.into_iter().map(|(k, v)| (f(&k), f(&v))).collect(),
@@ -66,9 +73,31 @@ impl ApiError {
     /// et tout refus explicite d'OPNsense (validations, 4xx, 500).
     pub fn is_indeterminate(&self) -> bool {
         match self {
-            ApiError::Interrupted(_) | ApiError::Decode(_) => true,
+            ApiError::Interrupted(_) | ApiError::Decode(_) | ApiError::Oversized { .. } => true,
             ApiError::Http { status, .. } => matches!(status, 502..=504),
             _ => false,
+        }
+    }
+
+    /// Message pour une lecture : l'issue d'un GET n'est jamais « inconnue » (aucun effet), l'échec est simple.
+    pub fn read_message(&self) -> String {
+        match self {
+            ApiError::Interrupted(m) => {
+                format!("lecture interrompue (aucune modification, nouvel essai possible): {m}")
+            }
+            other => other.to_string(),
+        }
+    }
+
+    /// Représentation structurée d'un échec de lecture : jamais `indeterminate` (drapeau réservé aux écritures).
+    pub fn to_read_json(&self) -> Value {
+        match self {
+            ApiError::Rejected { .. } => {
+                let mut v = self.to_json();
+                v["error"] = Value::String(self.read_message());
+                v
+            }
+            other => serde_json::json!({ "error": other.read_message() }),
         }
     }
 
@@ -106,5 +135,27 @@ mod tests {
         assert!(!ApiError::Unauthorized(403).is_indeterminate());
         assert!(!ApiError::Rejected { result: "failed".into(), validations: BTreeMap::new() }.is_indeterminate());
         assert_eq!(ApiError::Interrupted("x".into()).to_json()["indeterminate"], true);
+    }
+
+    #[test]
+    fn read_failures_are_never_indeterminate() {
+        for e in [
+            ApiError::Interrupted("timeout".into()),
+            ApiError::Decode("eof".into()),
+            ApiError::Oversized { received: 70_000, detail: "error decoding response body".into() },
+            ApiError::Http { status: 504, message: String::new() },
+        ] {
+            let v = e.to_read_json();
+            assert!(v.get("indeterminate").is_none(), "{v}");
+            assert!(!v["error"].as_str().unwrap().contains("issue inconnue"), "{v}");
+        }
+    }
+
+    #[test]
+    fn oversized_message_is_actionable() {
+        let e = ApiError::Oversized { received: 65_536, detail: "error decoding response body".into() };
+        let msg = e.to_string();
+        assert!(msg.starts_with("réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search"), "{msg}");
+        assert!(e.is_indeterminate(), "après un POST, la réponse est perdue");
     }
 }

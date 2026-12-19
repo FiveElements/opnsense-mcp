@@ -242,6 +242,25 @@ const MAX_FILTERS: usize = 16;
 /// Paramètres réservés à la pagination (fixés par le serveur).
 const RESERVED_FILTERS: &[&str] = &["current", "rowCount", "searchPhrase", "sort"];
 
+/// Corps de recherche (`current`, `rowCount`, `searchPhrase`, filtres) en paramètres de requête d'un GET : scalaires
+/// tels quels, listes en `clé[]` répétée (forme lue par PHP), `sort` vide omis.
+fn query_pairs(body: &Value) -> Vec<(String, String)> {
+    let scalar = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_owned()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (k, v) in body.as_object().into_iter().flatten() {
+        match v {
+            Value::Array(items) => out.extend(items.iter().filter_map(scalar).map(|s| (format!("{k}[]"), s))),
+            other => out.extend(scalar(other).map(|s| (k.clone(), s))),
+        }
+    }
+    out
+}
+
 /// Filtres d'`api_search` : noms simples, valeurs scalaires ou listes de scalaires, sans écraser la pagination.
 fn check_filters(filters: &Map<String, Value>) -> Result<(), ServiceError> {
     if filters.len() > MAX_FILTERS {
@@ -399,6 +418,20 @@ impl OpnsenseService {
         offset: u64,
         count: u64,
     ) -> Result<(Vec<Value>, u64), ServiceError> {
+        self.fetch_rows_via(path, phrase, filters, offset, count, false).await
+    }
+
+    /// Comme [`Self::fetch_rows`] ; `get` : pagination en paramètres de requête d'un GET (recherche marquée GET
+    /// seulement par le catalogue, quand OPNsense refuse le POST).
+    async fn fetch_rows_via(
+        &self,
+        path: &ApiPath,
+        phrase: &str,
+        filters: &Map<String, Value>,
+        offset: u64,
+        count: u64,
+        get: bool,
+    ) -> Result<(Vec<Value>, u64), ServiceError> {
         let mut rows = Vec::new();
         let mut total = None;
         let first = offset / FETCH_CHUNK;
@@ -416,7 +449,11 @@ impl OpnsenseService {
                     o.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            let resp = self.api.post(path, Some(&body)).await?;
+            let resp = if get {
+                self.api.get_query(path, &query_pairs(&body)).await?
+            } else {
+                self.api.post(path, Some(&body)).await?
+            };
             let chunk: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
             let n = chunk.len() as u64;
             fetched += n;
@@ -439,8 +476,10 @@ impl OpnsenseService {
             return self.settings_get(spec, uuid, raw).await;
         }
         let current = self.fetch(spec, uuid).await?;
-        let shown = if raw { current } else { item::flatten_with(&current, &|f| spec.separator(f)) };
-        Ok(self.redactor.redact_fields(&shown, &spec.secret_fields))
+        // Masquage sur la forme brute : un select (liste d'options, valeurs fermées) n'est jamais un secret, même
+        // sous un nom évocateur (`key` d'une zone nginx) ; l'aplatissement vient après.
+        let redacted = self.redactor.redact_fields(&current, &spec.secret_fields);
+        Ok(if raw { redacted } else { item::flatten_with(&redacted, &|f| spec.separator(f)) })
     }
 
     async fn fetch(&self, spec: &'static KindSpec, uuid: &str) -> Result<Value, ServiceError> {
@@ -453,12 +492,21 @@ impl OpnsenseService {
         }
     }
 
-    pub async fn api_get(&self, raw_path: &str) -> Result<Value, ServiceError> {
+    /// Lecture GET générique ; `query` : paramètres de requête de la liste blanche (`Catalog::check_query` :
+    /// `limit`, `offset`, pagination des recherches, filtres propres à l'endpoint), jamais dans le chemin.
+    pub async fn api_get(&self, raw_path: &str, query: &Map<String, Value>) -> Result<Value, ServiceError> {
+        if raw_path.contains('?') {
+            return Err(ServiceError::InvalidInput(
+                "pas de « ? » dans le chemin : passer les paramètres dans query (ex. {\"limit\": 50})".into(),
+            ));
+        }
         let path = ApiPath::parse(raw_path)?;
         Catalog::embedded()
             .is_safe_read(path.module(), path.controller(), path.command())
             .map_err(ServiceError::InvalidInput)?;
-        let resp = self.api.get(&path).await?;
+        let query = Catalog::check_query(path.module(), path.controller(), path.command(), query)
+            .map_err(ServiceError::InvalidInput)?;
+        let resp = self.api.get_query(&path, &query).await?;
         if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
             return Ok(self.redactor.redact_config_diff(&resp));
         }
@@ -474,13 +522,22 @@ impl OpnsenseService {
         filters: &Map<String, Value>,
     ) -> Result<ApiSearchPage, ServiceError> {
         let path = ApiPath::parse(raw_path)?;
-        Catalog::embedded().is_safe_search(&path).map_err(ServiceError::InvalidInput)?;
+        let catalog = Catalog::embedded();
+        catalog.is_safe_search(&path).map_err(ServiceError::InvalidInput)?;
         check_filters(filters)?;
         let page = opts.page.unwrap_or(1).max(1);
         let rows_per_page = opts.rows.unwrap_or(50).clamp(1, MAX_ROWS);
         let offset = (page - 1).saturating_mul(rows_per_page);
-        let (rows, total) =
-            self.fetch_rows(&path, opts.phrase.as_deref().unwrap_or_default(), filters, offset, rows_per_page).await?;
+        let phrase = opts.phrase.as_deref().unwrap_or_default();
+        let (rows, total) = match self.fetch_rows(&path, phrase, filters, offset, rows_per_page).await {
+            // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → même pagination en GET
+            Err(ServiceError::Api(ApiError::Http { status: 405, .. } | ApiError::Rejected { .. }))
+                if catalog.search_get_fallback(&path) =>
+            {
+                self.fetch_rows_via(&path, phrase, filters, offset, rows_per_page, true).await?
+            }
+            other => other?,
+        };
         let rows = rows
             .iter()
             .map(|r| {

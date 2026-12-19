@@ -33,6 +33,8 @@ pub enum Fault {
     Http(u16),
     /// Refus explicite d'OPNsense (`result: failed`).
     Rejected(&'static str),
+    /// Réponse de plus de ~64 Ko corrompue par OPNsense (bug chunked de 26.7).
+    Oversized,
 }
 
 impl Fault {
@@ -41,6 +43,7 @@ impl Fault {
             Fault::Interrupted => ApiError::Interrupted("operation timed out".into()),
             Fault::Connect => ApiError::Connect("connection refused".into()),
             Fault::Http(status) => ApiError::Http { status: *status, message: "Bad Gateway".into() },
+            Fault::Oversized => ApiError::Oversized { received: 65_536, detail: "error decoding response body".into() },
             Fault::Rejected(m) => ApiError::Rejected {
                 result: "failed".into(),
                 validations: BTreeMap::from([("_message".to_owned(), (*m).to_owned())]),
@@ -49,11 +52,16 @@ impl Fault {
     }
 }
 
+/// GET avec paramètres de requête : (chemin, paramètres).
+pub type QueryCall = (String, Vec<(String, String)>);
+
 /// Réponses programmées par chemin exact ; enregistre tous les appels.
 #[derive(Default)]
 pub struct FakeApi {
     responses: Mutex<HashMap<String, Result<Value, Fault>>>,
     pub calls: Mutex<Vec<Call>>,
+    /// Paramètres de requête des GET (`get_query`), par appel : (chemin, paramètres).
+    pub queries: Mutex<Vec<QueryCall>>,
     endpoint: Option<(String, u16)>,
 }
 
@@ -120,6 +128,10 @@ impl FakeApi {
 #[async_trait]
 impl OpnsenseApi for FakeApi {
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.respond("GET", path, None)
+    }
+    async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
+        self.queries.lock().unwrap().push((path.to_string(), query.to_vec()));
         self.respond("GET", path, None)
     }
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {

@@ -418,16 +418,16 @@ async fn backups_list_and_masked_diff_are_readable_but_not_downloads() {
             json!({"items": ["-  &lt;password&gt;hunter2&lt;/password&gt;", "+  &lt;password&gt;s3cret&lt;/password&gt;", " &lt;hostname&gt;fw&lt;/hostname&gt;"]}),
         );
     let (svc, api, _) = service(api);
-    let list = svc.api_get("core/backup/backups/this").await.unwrap();
+    let list = svc.api_get("core/backup/backups/this", &Map::new()).await.unwrap();
     assert_eq!(list["items"][0]["id"], "config-1.xml");
-    let diff = svc.api_get("core/backup/diff/this/config-1.xml/config-2.xml").await.unwrap();
+    let diff = svc.api_get("core/backup/diff/this/config-1.xml/config-2.xml", &Map::new()).await.unwrap();
     assert_eq!(
         diff["items"],
         json!(["-  <password><set></password>", "+  <password><set></password>", " <hostname>fw</hostname>"])
     );
     assert!(!diff.to_string().contains("hunter2") && !diff.to_string().contains("s3cret"));
     for refused in ["core/backup/download/this", "core/backup/delete_backup/config-1.xml"] {
-        assert!(svc.api_get(refused).await.is_err(), "{refused}");
+        assert!(svc.api_get(refused, &Map::new()).await.is_err(), "{refused}");
     }
     assert_eq!(api.calls().len(), 2);
 }
@@ -464,8 +464,8 @@ async fn firmware_reads_are_free_updates_and_reboot_are_critical() {
         assert_eq!(out.risk, ActionRisk::None, "{p}");
     }
     assert!(nobody.asked().is_empty());
-    svc.api_get("core/firmware/info").await.unwrap();
-    svc.api_get("core/firmware/upgradestatus").await.unwrap();
+    svc.api_get("core/firmware/info", &Map::new()).await.unwrap();
+    svc.api_get("core/firmware/upgradestatus", &Map::new()).await.unwrap();
     for p in ["core/firmware/update", "core/firmware/upgrade", "core/firmware/reboot", "core/system/reboot"] {
         let err = svc.action(p, None, false, &nobody).await.unwrap_err();
         assert!(matches!(err, ServiceError::Declined), "{p}");
@@ -492,7 +492,7 @@ async fn system_diagnostics_are_plain_reads() {
     let api = paths.iter().fold(FakeApi::new(), |a, p| a.on(p, json!({"ok": 1, "secret": "x"})));
     let (svc, api, _) = service(api);
     for p in paths {
-        let v = svc.api_get(p).await.unwrap();
+        let v = svc.api_get(p, &Map::new()).await.unwrap();
         assert_eq!(v["secret"], "<set>", "{p}");
     }
     assert_eq!(api.calls().len(), paths.len());
@@ -518,7 +518,7 @@ async fn private_keys_are_never_exported() {
     for p in [format!("trust/cert/generate_file/{UUID}/prv"), format!("trust/ca/generate_file/{UUID}/pkcs12")] {
         let err = svc.action(&p, None, false, &yes).await.unwrap_err();
         assert!(err.to_string().contains("jamais"), "{p}: {err}");
-        assert!(svc.api_get(&p).await.is_err());
+        assert!(svc.api_get(&p, &Map::new()).await.is_err());
     }
     assert!(yes.asked().is_empty());
     assert_eq!(api.calls().len(), 1);

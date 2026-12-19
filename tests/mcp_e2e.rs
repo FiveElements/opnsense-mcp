@@ -983,6 +983,56 @@ async fn api_search_reads_paged_and_masked() {
 }
 
 #[tokio::test]
+async fn api_get_passes_query_separately_and_reports_oversized_bodies() {
+    let (opn, server, _dir) = setup(false).await;
+    // journal du pare-feu : limit=50 par défaut, encodé par le client (jamais dans le chemin)
+    Mock::given(method("GET"))
+        .and(path("/api/diagnostics/firewall/log"))
+        .and(wiremock::matchers::query_param("limit", "50"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"rid": "r1", "action": "block"}])))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/diagnostics/firewall/log"))
+        .and(wiremock::matchers::query_param("limit", "5"))
+        .and(wiremock::matchers::query_param("digest", "ab12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    // plus de 64 Ko de JSON tronqué : le bug chunked d'OPNsense 26.7
+    let truncated = format!("{{\"rows\": [{}", "{\"uuid\": \"x\"},".repeat(5000));
+    Mock::given(method("GET"))
+        .and(path("/api/firewall/filter/search_rule"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(truncated, "application/json"))
+        .mount(&opn)
+        .await;
+    let client = connect(server).await;
+    let ok = call(&client, "api_get", json!({"path": "diagnostics/firewall/log"})).await;
+    assert_ne!(ok.is_error, Some(true), "{ok:?}");
+    let ok =
+        call(&client, "api_get", json!({"path": "diagnostics/firewall/log", "query": {"limit": 5, "digest": "ab12"}}))
+            .await;
+    assert_ne!(ok.is_error, Some(true), "{ok:?}");
+    for bad in [
+        json!({"path": "diagnostics/firewall/log?limit=5"}),
+        json!({"path": "diagnostics/firewall/log", "query": {"exec": "x"}}),
+        json!({"path": "diagnostics/firewall/log", "query": {"limit": "5&exec=x"}}),
+    ] {
+        let res = call(&client, "api_get", bad.clone()).await;
+        assert_eq!(res.is_error, Some(true), "{bad}");
+    }
+    let res = call(&client, "api_get", json!({"path": "firewall/filter/search_rule"})).await;
+    assert_eq!(res.is_error, Some(true));
+    let s = res.structured_content.unwrap();
+    let msg = s["error"].as_str().unwrap();
+    assert!(msg.contains("réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search"), "{msg}");
+    assert!(s.get("indeterminate").is_none(), "lecture : jamais indeterminate ({s})");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn forbidden_action_never_reaches_opnsense() {
     let (opn, server, _dir) = setup_with(true, true).await;
     Mock::given(path("/api/core/system/halt")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&opn).await;
