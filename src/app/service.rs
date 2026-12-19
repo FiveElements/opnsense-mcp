@@ -27,10 +27,10 @@ use crate::{
         actions::{self, ActionPolicy, ActionRisk},
         catalog::Catalog,
         item::{self, FieldChange},
-        kinds::{Apply, Crud, CrudVerb, KindId, KindSpec, Risk, ToggleMode},
+        kinds::{Apply, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
         redact::Redactor,
     },
-    opnsense::{ApiPath, OpnsenseApi},
+    opnsense::{ApiError, ApiPath, OpnsenseApi},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -338,7 +338,8 @@ impl OpnsenseService {
             if scoped { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
         let (all, server_total) = self
             .fetch_rows(&search_path, opts.phrase.as_deref().unwrap_or_default(), &Map::new(), offset, count)
-            .await?;
+            .await
+            .map_err(|e| module_missing(spec, e))?;
         let kept: Vec<&Value> = all
             .iter()
             .filter(|r| match scope {
@@ -445,7 +446,7 @@ impl OpnsenseService {
     async fn fetch(&self, spec: &'static KindSpec, uuid: &str) -> Result<Value, ServiceError> {
         let crud = spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
         let path = crud_path(spec, CrudVerb::Get)?.arg(uuid)?;
-        let resp = self.api.get(&path).await?;
+        let resp = self.api.get(&path).await.map_err(|e| module_missing(spec, e.into()))?;
         match resp.get(crud.body_key.as_str()) {
             Some(v @ Value::Object(m)) if !m.is_empty() => Ok(v.clone()),
             _ => Err(ServiceError::NotFound { kind: spec.id.as_str(), uuid: uuid.into() }),
@@ -1070,8 +1071,16 @@ impl OpnsenseService {
         confirmer: &dyn Confirmer,
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
-        let (op, changes, ignored_fields) = Self::prepare_create(spec, &item, &self.redactor)?;
+        let (mut op, mut changes, ignored_fields) = Self::prepare_create(spec, &item, &self.redactor)?;
+        let keygen = keygen_request(spec, &op.sent)?;
         if dry_run {
+            let next_step = match keygen {
+                Some(kg) => format!(
+                    "relancer avec dry_run=false pour créer ; la clé sera générée par {} après confirmation, sans être affichée",
+                    kg.endpoint
+                ),
+                None => "relancer avec dry_run=false pour créer".into(),
+            };
             return Ok(WriteOutcome {
                 kind: spec.id.as_str(),
                 action: "create",
@@ -1083,27 +1092,36 @@ impl OpnsenseService {
                 ignored_fields,
                 response: Value::Null,
                 warnings: vec![],
-                next_step: "relancer avec dry_run=false pour créer".into(),
+                next_step,
             });
         }
         self.ensure_writable(spec)?;
         let _guard = self.write_lock.lock().await;
-        if spec.critical_writes {
+        if spec.critical_writes || keygen.is_some() {
             let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
             self.require_confirmation(
                 confirmer,
-                &format!(
+                (format!(
                     "Créer {} ({}) ? Champs : {}.{}",
                     spec.id,
                     summarize(&self.redactor.redact_fields(&Value::Object(op.sent.clone()), &spec.secret_fields)),
                     sanitize(&fields.join(", ")),
                     Self::write_warning(spec)
-                ),
+                ) + &keygen_warning(keygen))
+                    .as_str(),
             )
             .await?;
         }
-        let (backup, reference) = self.pre_write(spec).await?;
-        let done = self.commit(op).await?;
+        if let Some(kg) = keygen {
+            // Clé générée après l'accord : envoyée à OPNsense, jamais renvoyée ni journalisée (secret masqué dans
+            // le diff ; une création n'a pas de pre-image).
+            self.generate_keys(spec, kg, None, &mut op.sent).await?;
+            let key = spec.crud.as_ref().map_or("item", |c| c.body_key.as_str());
+            op.body = Some(json!({ key: op.sent.clone() }));
+            changes = self.diff(spec, &Value::Object(Map::new()), &op.sent);
+        }
+        let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
+        let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             kind: spec.id.as_str(),
             action: "create",
@@ -1140,6 +1158,7 @@ impl OpnsenseService {
         let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
         let current = self.fetch_writable(spec, uuid).await?;
         item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
+        let keygen = keygen_request(spec, &patch)?;
         let changes = self.diff(spec, &current, &patch);
         let base = WriteOutcome {
             kind: spec.id.as_str(),
@@ -1158,25 +1177,39 @@ impl OpnsenseService {
             return Ok(WriteOutcome { next_step: "aucun changement".into(), ..base });
         }
         if dry_run {
-            return Ok(WriteOutcome { next_step: "relancer avec dry_run=false pour enregistrer".into(), ..base });
+            let next_step = match keygen {
+                Some(kg) => format!(
+                    "relancer avec dry_run=false pour enregistrer ; la clé sera générée par {} après confirmation, sans être affichée",
+                    kg.endpoint
+                ),
+                None => "relancer avec dry_run=false pour enregistrer".into(),
+            };
+            return Ok(WriteOutcome { next_step, ..base });
         }
-        if spec.critical_writes {
+        if spec.critical_writes || keygen.is_some() {
             let fields: Vec<&str> = base.changes.iter().map(|c| c.field.as_str()).collect();
             self.require_confirmation(
                 confirmer,
-                &format!(
+                &(format!(
                     "Modifier {} {uuid} ({}) ? Champs : {}.{}",
                     spec.id,
                     self.summary(spec, &current),
                     sanitize(&fields.join(", ")),
                     Self::write_warning(spec)
-                ),
+                ) + &keygen_warning(keygen)),
             )
             .await?;
         }
+        let mut patch = patch;
+        let mut base = base;
+        if let Some(kg) = keygen {
+            // La pre-image reste l'objet d'avant (ancienne clé) : la clé générée n'y figure jamais.
+            self.generate_keys(spec, kg, Some(&current), &mut patch).await?;
+            base.changes = self.diff(spec, &current, &patch);
+        }
         let op = Self::prepare_update(kind, uuid, patch, &current)?;
-        let (backup, reference) = self.pre_write(spec).await?;
-        let done = self.commit(op).await?;
+        let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
+        let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             backup: Some(backup),
             reference_backup: Some(reference),
@@ -1642,6 +1675,10 @@ impl OpnsenseService {
         steps.event(EventLevel::Info, &format!("sauvegarde {} prise avant apply de {}", backup.file, spec.id)).await;
         let resp = match self.api.post(&ApiPath::new(module, controller, command), None).await {
             Ok(resp) => resp,
+            // Plugin absent : rien n'a été chargé ; les écritures (s'il y en a) restent en attente.
+            Err(e @ ApiError::Http { status: 404, .. }) if spec.group == "plugins" => {
+                return Err(module_missing(spec, ServiceError::Api(e)));
+            }
             Err(e) => {
                 steps
                     .event(EventLevel::Error, &format!("échec de {module}/{controller}/{command} pour {}", spec.id))
@@ -1656,6 +1693,51 @@ impl OpnsenseService {
         steps.finish(&format!("{module}/{controller}/{command} appliqué")).await;
         steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
         Ok(self.applied(spec, backup, detail, report).await)
+    }
+
+    /// Génère la clé demandée par `<generate>` (après confirmation) et la place dans `target` ; la réponse de
+    /// l'endpoint n'est jamais renvoyée ni journalisée.
+    async fn generate_keys(
+        &self,
+        spec: &'static KindSpec,
+        kg: KeyGen,
+        current: Option<&Value>,
+        target: &mut Map<String, Value>,
+    ) -> Result<(), ServiceError> {
+        let endpoint = Endpoint3::parse(kg.endpoint)
+            .ok_or_else(|| ServiceError::Unexpected(format!("générateur invalide pour {}", spec.id)))?;
+        let mut path = endpoint.path();
+        if !kg.arg_field.is_empty() {
+            let chosen = target
+                .get(kg.arg_field)
+                .map(item::as_text)
+                .or_else(|| current.and_then(|c| item::flatten(c).get(kg.arg_field).map(item::as_text)))
+                .filter(|s| !s.is_empty());
+            let arg = match chosen {
+                Some(v) => kg.arg_map.iter().find(|(k, _)| *k == v).map(|(_, a)| *a).ok_or_else(|| {
+                    ServiceError::InvalidInput(format!(
+                        "{} : pas de génération de clé pour {}={}",
+                        spec.id,
+                        kg.arg_field,
+                        sanitize(&v)
+                    ))
+                })?,
+                None => kg.arg_map.first().map(|(_, a)| *a).unwrap_or_default(),
+            };
+            path = path.arg(arg)?;
+        }
+        let resp = self.api.get(&path).await.map_err(|e| ServiceError::Api(self.redactor.redact_error(e)))?;
+        for (from, to) in kg.fields {
+            let value =
+                resp.get(*from).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    ServiceError::Unexpected(format!(
+                        "{} n'a pas renvoyé {from} : rien n'a été enregistré",
+                        kg.endpoint
+                    ))
+                })?;
+            target.insert((*to).to_owned(), Value::String(value.to_owned()));
+        }
+        Ok(())
     }
 
     /// Rechargement du pare-feu (OPNsense ≥ 26.x : plus de savepoint/rollback automatique côté API).
@@ -1981,12 +2063,14 @@ impl OpnsenseService {
             BatchOp::Create { kind, item } => {
                 let spec = kind.spec();
                 let (w, _, _) = Self::prepare_create(spec, &item, &self.redactor)?;
+                refuse_keygen_in_batch(spec, &w.sent)?;
                 let shown = summarize(&self.redactor.redact(&Value::Object(w.sent.clone())));
                 Ok((Some(w), format!("créer {} ({shown})", spec.id)))
             }
             BatchOp::Update { kind, uuid, patch } => {
                 let spec = kind.spec();
                 let (patch, _) = Self::prepare_patch(spec, &patch)?;
+                refuse_keygen_in_batch(spec, &patch)?;
                 let current = self.fetch_writable(spec, &uuid).await?;
                 item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
                 let changes = item::diff_with(&current, &patch, &self.redactor, &|f| spec.separator(f));
@@ -2136,6 +2220,63 @@ fn toggle_verb(enabled: Option<bool>) -> &'static str {
         Some(true) => "Activer",
         Some(false) => "Désactiver",
         None => "Basculer (activer/désactiver)",
+    }
+}
+
+/// Génération de clé demandée par le patch (valeur `<generate>`), refusée hors du champ prévu par le kind.
+fn keygen_request(spec: &'static KindSpec, patch: &Map<String, Value>) -> Result<Option<KeyGen>, ServiceError> {
+    let Some(field) = patch.iter().find(|(_, v)| v.as_str() == Some(KeyGen::TRIGGER)).map(|(k, _)| k) else {
+        return Ok(None);
+    };
+    match spec.keygen {
+        Some(kg) if kg.trigger_field() == field => Ok(Some(kg)),
+        Some(kg) => Err(ServiceError::InvalidInput(format!(
+            "{} : « {} » n'est accepté que pour le champ {}",
+            spec.id,
+            KeyGen::TRIGGER,
+            kg.trigger_field()
+        ))),
+        None => Err(ServiceError::InvalidInput(format!(
+            "{} : « {} » n'est pas pris en charge (aucune génération de clé par l'API pour ce type)",
+            spec.id,
+            KeyGen::TRIGGER
+        ))),
+    }
+}
+
+/// Lot transactionnel : pas de génération de clé (elle suit une confirmation propre, hors du lot).
+fn refuse_keygen_in_batch(spec: &'static KindSpec, patch: &Map<String, Value>) -> Result<(), ServiceError> {
+    match keygen_request(spec, patch)? {
+        Some(kg) => Err(ServiceError::InvalidInput(format!(
+            "{} : « {} » ({}) n'est pas accepté dans un lot ; faire create/update unitaire",
+            spec.id,
+            KeyGen::TRIGGER,
+            kg.endpoint
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn keygen_warning(keygen: Option<KeyGen>) -> String {
+    keygen.map_or_else(String::new, |kg| {
+        format!(
+            " Une nouvelle clé sera générée par OPNsense ({}) et enregistrée sans être affichée ; une clé existante est remplacée.",
+            kg.endpoint
+        )
+    })
+}
+
+/// Erreur d'un endpoint absent (HTTP 404) d'un kind de plugin : le plugin n'est pas installé.
+fn module_missing(spec: &'static KindSpec, err: ServiceError) -> ServiceError {
+    match err {
+        ServiceError::Api(ApiError::Http { status: 404, .. }) if spec.group == "plugins" => {
+            ServiceError::ModuleMissing {
+                kind: spec.id.as_str(),
+                module: spec.module.as_str(),
+                package: crate::domain::overrides::vpn_plugins::plugin_package(&spec.module),
+            }
+        }
+        other => other,
     }
 }
 

@@ -172,6 +172,32 @@ pub enum Apply {
 /// jamais envoyé à OPNsense : les chemins get/set d'un singleton n'ont pas d'argument.
 pub const SETTINGS_ROW: &str = "settings";
 
+/// Génération de matériel secret par l'API OPNsense (`wireguard/server/key_pair`, `openvpn/instances/gen_key`…) :
+/// déclenchée par la valeur [`KeyGen::TRIGGER`] dans le premier champ cible d'un create/update, toujours confirmée
+/// par l'humain ; la clé générée part directement dans l'objet et n'est jamais renvoyée (seuls les champs non secrets,
+/// comme la clé publique, apparaissent dans le diff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyGen {
+    /// `module/controller/command` (GET, sans effet de bord persistant).
+    pub endpoint: &'static str,
+    /// Champ de l'objet qui choisit l'argument de l'endpoint (vide = sans argument).
+    pub arg_field: &'static str,
+    /// Valeur du champ → argument ; la première entrée vaut pour un champ absent (défaut du modèle).
+    pub arg_map: &'static [(&'static str, &'static str)],
+    /// (champ de la réponse, champ de l'objet) ; le premier champ de l'objet porte le déclencheur.
+    pub fields: &'static [(&'static str, &'static str)],
+}
+
+impl KeyGen {
+    /// Valeur à donner au champ cible pour demander une génération côté OPNsense.
+    pub const TRIGGER: &'static str = "<generate>";
+
+    /// Champ de l'objet qui porte le déclencheur.
+    pub fn trigger_field(&self) -> &'static str {
+        self.fields.first().map_or("", |(_, to)| to)
+    }
+}
+
 /// Suppression en cascade : les objets du kind `kind` dont le champ `field` vaut l'uuid supprimé disparaissent aussi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cascade {
@@ -212,6 +238,8 @@ pub struct KindSpec {
     pub notes: Vec<String>,
     /// Kind « settings » : modèle unique du contrôleur (`get`/`set` sans uuid, set partiel par champs pointés).
     pub singleton: bool,
+    /// Génération de clé par l'API (voir [`KeyGen`]).
+    pub keygen: Option<KeyGen>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +348,7 @@ impl KindSpec {
             preserve_fields: vec![],
             notes: vec![],
             singleton: false,
+            keygen: None,
         };
         spec.derive_risk();
         spec
@@ -360,6 +389,7 @@ impl KindSpec {
             preserve_fields: vec![],
             notes: vec![],
             singleton: false,
+            keygen: None,
         };
         spec.derive_risk();
         spec
@@ -395,6 +425,7 @@ impl KindSpec {
             preserve_fields: vec![],
             notes: s.notes.iter().map(|n| (*n).to_owned()).collect(),
             singleton: true,
+            keygen: None,
         };
         spec.derive_risk();
         // Réglages globaux : tout le module en dépend, chaque modification est confirmée.
@@ -463,6 +494,9 @@ impl KindSpec {
         }
         self.preserve_fields.extend(o.preserve_fields.iter().map(|s| (*s).to_owned()));
         self.notes.extend(o.notes.iter().map(|s| (*s).to_owned()));
+        if o.keygen.is_some() {
+            self.keygen = o.keygen;
+        }
         if let (Some(mode), Some(crud)) = (o.toggle_mode, self.crud.as_mut())
             && let Some(t) = crud.toggle.as_mut()
         {

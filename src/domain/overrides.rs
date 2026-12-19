@@ -19,16 +19,17 @@ use serde_json::{Map, Value};
 
 use super::{
     actions::Rule,
-    kinds::{Cascade, Risk, ToggleMode},
+    kinds::{Cascade, KeyGen, Risk, ToggleMode},
 };
 use crate::opnsense::ApiPath;
 
 mod dns_dhcp;
 mod firewall;
 pub mod system;
+pub mod vpn_plugins;
 
 /// Domaines enregistrés : une ligne par fichier `overrides/<domaine>.rs`.
-pub const DOMAINS: &[Domain] = &[firewall::DOMAIN, dns_dhcp::DOMAIN, system::DOMAIN];
+pub const DOMAINS: &[Domain] = &[firewall::DOMAIN, dns_dhcp::DOMAIN, system::DOMAIN, vpn_plugins::DOMAIN];
 
 /// Contrôle des paramètres d'une action : `None` = action hors du domaine, `Some(Err)` = refus avant confirmation.
 pub type BodyCheck = fn(&ApiPath, Option<&Map<String, Value>>) -> Option<Result<(), String>>;
@@ -137,6 +138,8 @@ pub struct Override {
     /// Exception explicite (surcharge de domaine seulement) : justification qui autorise à assouplir une décision
     /// centrale (risque d'apply abaissé, confirmation retirée, `apply_none`).
     pub relax: Option<&'static str>,
+    /// Génération de clé par l'API (déclencheur `<generate>`, toujours confirmée).
+    pub keygen: Option<KeyGen>,
 }
 
 impl Override {
@@ -158,6 +161,7 @@ impl Override {
             apply: None,
             notes: &[],
             relax: None,
+            keygen: None,
         }
     }
 }

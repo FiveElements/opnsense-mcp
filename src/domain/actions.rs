@@ -208,7 +208,11 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
     }
     if let Some((r, central)) = find_rule(path) {
         // Une règle de domaine seule n'ouvre pas un endpoint exclu (sauf exception explicite).
-        if !central && r.relax.is_none() && Catalog::is_denied(path.module(), path.controller(), path.command()) {
+        if !central
+            && r.relax.is_none()
+            && r.risk != ActionRisk::Forbidden
+            && Catalog::is_denied(path.module(), path.controller(), path.command())
+        {
             return Ok(ActionPolicy {
                 method,
                 ..forbidden("module ou endpoint exclu (comptes, secrets, effets de bord)")

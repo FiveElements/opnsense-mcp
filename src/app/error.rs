@@ -56,6 +56,11 @@ pub enum ServiceError {
         state: ChangesetState,
         report: Box<ApplyReport>,
     },
+    /// Endpoint d'un plugin absent (HTTP 404) : le plugin n'est pas installé sur l'instance.
+    #[error(
+        "{kind} : le module « {module} » ne répond pas (HTTP 404) — plugin {package} non installé ? L'installer depuis System > Firmware > Plugins, ou ne pas utiliser ce type"
+    )]
+    ModuleMissing { kind: &'static str, module: &'static str, package: String },
     #[error("{0}")]
     Unexpected(String),
 }

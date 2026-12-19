@@ -22,3 +22,5 @@ mod tests;
 mod tests_firewall;
 #[cfg(test)]
 mod tests_system;
+#[cfg(test)]
+mod tests_vpn_plugins;

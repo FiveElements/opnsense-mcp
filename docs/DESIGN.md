@@ -136,6 +136,14 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   Unbound, les plages dnsmasq, les sous-réseaux, pools de préfixes et pairs HA Kea demandent une confirmation à l'écriture ;
   `dnsmasq.settings.option` renvoie toujours son `type` (le contrôleur vide `set_tag` ou `tag` selon le type posté) ;
   dnsmasq et Kea sont en SafeDelete. Le vidage du cache Unbound reste interdit (historique de résolution, réponse non paginée).
+- **Génération de clé** (`keygen`, champ `KeyGen`) : la valeur `<generate>` dans le champ cible d'un create/update
+  (`privkey` d'une instance WireGuard, `psk` d'un pair, `key` d'une clé statique OpenVPN) fait appeler le générateur
+  d'OPNsense (`key_pair`, `psk`, `gen_key/<type>` choisi par `mode`) **après** la confirmation de l'humain (toujours
+  demandée, même pour un type non critique ; rien n'est appelé en dry_run, en refus ou au premier tour MRTR) ; la clé
+  est injectée dans le corps envoyé, jamais renvoyée (diff masqué). `<generate>` ailleurs est refusé. Les générateurs
+  restent interdits à `action` et `api_get`.
+- **Plugin absent** : un HTTP 404 sur un kind du groupe `plugins` (recherche, lecture, création, apply) devient
+  `ServiceError::ModuleMissing` (module et paquet `os-…` cités) ; un 404 du cœur reste une erreur HTTP.
 - **Découverte** : `list_kinds` sans argument renvoie les modules (nombre de types) et les alias ; avec `module` et/ou `query`
   (tous les mots dans l'id, les alias ou la description), des fiches limitées à `limit` (50 par défaut, 200 au plus).
 
@@ -153,6 +161,18 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   que `setNodes` applique partiellement. Puis `apply` du module, confirmé comme les autres.
 - Outils MCP : `uuid` devient optionnel dans `get` et `update` ; obligatoire (et validé) pour les autres kinds,
   refusé pour un kind settings.
+
+## Domaine VPN et plugins (`overrides/vpn_plugins.rs`)
+- WireGuard : `setClientAction` repart de `servers=[]` (préservé) ; `delClientAction` retire le pair des `peers` ;
+  `privkey` d'instance obligatoire (`<generate>`). OpenVPN : `gen_key` accepte `secret`, `tls-auth`, `tls-crypt`,
+  `tls-crypt-v2-server` ; clés statiques sans toggle. IPsec : `delConnectionAction` supprime locals, remotes et
+  children (la cascade comptée est celle des children) ; `get_connection` ajoute `uuid`/`org_uuid`.
+- Plugins : HAProxy, nginx, Caddy et FRR (BGP/OSPF/OSPFv3) en SafeDelete ; toggles FRR et frontend HAProxy = bascules ;
+  client ACME en `search/get/add/update/del/toggle` nus ; ZeroTier écrit sans apply (`join`/`leave`) et renvoie
+  `not_found`/`service_not_enabled` en `result` ; Telegraf, CrowdSec, ntopng n'ont que des réglages globaux.
+- Limites connues : le `Redactor` masque par nom des champs non secrets (`community` BGP, `key` de `limit_zone`
+  nginx, `removeprivateas`, `hash_algorithm` Caddy) ; le générateur hérite de ces noms, sans effet propre. Les clés
+  publiques WireGuard apparaissent masquées dans les diffs (détection par contenu) mais lisibles par `get`.
 
 ## Lectures et actions génériques
 - **Catalogue** (`data/opnsense_endpoints.json`) : régénéré au tag 26.7.11 en lançant le collecteur de opnsense/docs sur les sources
