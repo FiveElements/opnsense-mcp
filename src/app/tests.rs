@@ -30,8 +30,16 @@ impl Confirmer for ScriptedConfirmer {
     }
 }
 
+/// Réponses par défaut : collections vides (empreintes de départ) et historique de révisions vide.
+fn with_defaults(mut api: FakeApi) -> FakeApi {
+    for k in KindId::ALL {
+        api = api.or_on(&k.spec().search_path().to_string(), json!({"rows": [], "total": 0}));
+    }
+    api.or_on("core/backup/backups/this", json!({"items": []}))
+}
+
 fn service(api: FakeApi, allow_writes: bool) -> (OpnsenseService, Arc<FakeApi>, Arc<MemoryBackupStore>) {
-    let api = Arc::new(api.on("core/backup/download/this", json!(XML)));
+    let api = Arc::new(with_defaults(api).on("core/backup/download/this", json!(XML)));
     let backups = Arc::new(MemoryBackupStore::default());
     let svc = OpnsenseService::new(api.clone(), backups.clone(), ServicePolicy { allow_writes, redact_pubkeys: false });
     (svc, api, backups)
@@ -148,11 +156,16 @@ async fn update_backs_up_then_posts_wrapped_body() {
         vec![
             format!("GET kea/dhcpv4/get_reservation/{UUID}"),
             "GET core/backup/download/this".to_string(),
+            // Première écriture non appliquée : révision de référence, puis empreinte de la collection.
+            "GET core/backup/backups/this".to_string(),
+            "POST kea/dhcpv4/search_reservation".to_string(),
             format!("POST kea/dhcpv4/set_reservation/{UUID}"),
         ]
     );
-    assert_eq!(api.calls()[2].body, Some(json!({"reservation": {"description": "TV"}})));
+    assert_eq!(api.calls()[3].body.as_ref().unwrap()["rowCount"], 50);
+    assert_eq!(api.calls()[4].body, Some(json!({"reservation": {"description": "TV"}})));
     assert_eq!(backups.stored.lock().unwrap().len(), 1);
+    assert_eq!(*backups.pinned.lock().unwrap(), vec!["mem-1".to_owned()], "référence protégée de la rotation");
     assert!(out.backup.is_some());
     assert!(out.next_step.contains("apply"));
 }
@@ -243,7 +256,8 @@ async fn toggle_with_state_and_without() {
     svc.toggle(KindId::FirewallRule, UUID, Some(false), &yes()).await.unwrap();
     svc.toggle(KindId::WireguardClient, UUID, None, &yes()).await.unwrap();
     svc.toggle(KindId::WireguardClient, UUID, Some(true), &yes()).await.unwrap();
-    let posts: Vec<String> = api.paths().into_iter().filter(|p| p.starts_with("POST")).collect();
+    let posts: Vec<String> =
+        api.paths().into_iter().filter(|p| p.starts_with("POST") && !p.contains("/search_")).collect();
     assert_eq!(
         posts,
         vec![
@@ -660,17 +674,20 @@ async fn reference_backup_spans_pending_writes_and_resets_after_apply() {
         .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}))
         .on("kea/dhcpv4/add_reservation", json!({"result": "saved", "uuid": "n"}))
         .on("kea/service/reconfigure", json!({"status": "ok"}));
-    let (svc, _, _) = service(api, true);
+    let (svc, api, backups) = service(api, true);
     let patch = || json!({"description": "x"}).as_object().unwrap().clone();
     let w1 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
     let w2 = svc.create(KindId::KeaSubnet, patch(), false).await;
     assert!(w2.is_err(), "pas de réponse programmée pour add_subnet");
     let w3 = svc.create(KindId::KeaReservation, patch(), false).await.unwrap();
+    // La collection relue à l'apply contient l'objet créé : pas de dérive.
+    api.set("kea/dhcpv4/search_reservation", json!({"rows": [{"uuid": "n", "description": "x"}], "total": 1}));
     assert_eq!(w1.reference_backup.as_ref().unwrap().file, "mem-1");
     assert_eq!(w3.backup.as_ref().unwrap().file, "mem-3");
     assert_eq!(w3.reference_backup.as_ref().unwrap().file, "mem-1", "même service Kea : même référence");
     let applied = svc.apply(KindId::KeaReservation, &yes()).await.unwrap();
     assert_eq!(applied.reference_backup.unwrap().file, "mem-1");
+    assert!(backups.pinned.lock().unwrap().is_empty(), "référence rendue à la rotation après apply");
     let w4 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
     assert_eq!(w4.reference_backup.unwrap().file, w4.backup.unwrap().file, "nouvelle référence après apply");
 }
@@ -681,15 +698,21 @@ async fn failed_reconfigure_cites_reference_backup() {
         .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
         .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}))
         .on("kea/service/reconfigure", json!({"result": "failed"}));
-    let (svc, _, _) = service(api, true);
+    let (svc, api, _) = service(api, true);
     let patch = json!({"description": "x"}).as_object().unwrap().clone();
     svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
     let err = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
     assert!(err.to_string().contains("mem-1"), "{err}");
-    assert_eq!(err.to_json()["reference_backup"], "mem-1");
-    // la référence reste valable tant que l'apply n'a pas réussi
+    let json = err.to_json();
+    assert_eq!(json["reference_backup"], "mem-1");
+    // Apply refusé par OPNsense : l'écriture est défaite (pre-image rejouée), rien n'a été chargé.
+    assert_eq!(json["status"], "not_loaded");
+    assert_eq!(json["mutations"][0]["rollback"]["status"], "rolled_back");
+    let posts: Vec<String> = api.paths().into_iter().filter(|p| p.contains("set_reservation")).collect();
+    assert_eq!(posts.len(), 2, "écriture puis rejeu de la pre-image");
+    // Tout est défait : plus de référence ni d'écriture en attente.
     let err2 = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
-    assert!(err2.to_string().contains("mem-1"));
+    assert!(err2.to_string().contains("aucune sauvegarde de référence"), "{err2}");
 }
 
 /// Confirmeur qui tente une écriture concurrente pendant la question : elle doit attendre le verrou.

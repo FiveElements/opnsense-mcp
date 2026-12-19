@@ -27,7 +27,7 @@ use rmcp::{
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, path_regex},
 };
 
 const POLL: Duration = Duration::from_millis(50);
@@ -35,8 +35,26 @@ const UUID: &str = "3f0c6c1e-8a43-4f6b-9b1e-2d6a7c9e0f11";
 const SERVICES: &str = "opnsense://status/services";
 const XML: &str = "<?xml version=\"1.0\"?><opnsense><secret>TOPSECRET</secret></opnsense>";
 
+/// Réponses par défaut (priorité basse) : collections vides pour les empreintes de départ, historique de
+/// révisions vide.
+async fn mount_defaults(opn: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/[^/]+/[^/]+/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rows": [], "total": 0})))
+        .with_priority(10)
+        .mount(opn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/core/backup/backups/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": []})))
+        .with_priority(10)
+        .mount(opn)
+        .await;
+}
+
 async fn setup(allow_writes: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDir) {
     let opn = MockServer::start().await;
+    mount_defaults(&opn).await;
     let client = HttpClient::new(HttpClientOptions {
         base_url: opn.uri(),
         api_key: SecretString::new("k"),

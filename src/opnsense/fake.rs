@@ -1,10 +1,19 @@
 //! Faux OPNsense en mémoire pour les tests unitaires de la couche applicative.
-use std::{collections::HashMap, sync::Mutex};
+//!
+//! - [`FakeApi`] : réponses programmées par chemin exact ;
+//! - [`ModelApi`] : OPNsense « à état » (collections CRUD, révisions de `config.xml`, pannes programmées
+//!   avant ou après l'effet), pour les tests de dérive, de rollback et d'écritures indéterminées.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiPath, OpnsenseApi, outcome};
+use crate::domain::kinds::KindSpec;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -13,10 +22,37 @@ pub struct Call {
     pub body: Option<Value>,
 }
 
+/// Panne simulée.
+#[derive(Debug, Clone)]
+pub enum Fault {
+    /// Réponse perdue (délai dépassé, corps interrompu) : issue inconnue.
+    Interrupted,
+    /// Connexion impossible : rien n'est parti.
+    Connect,
+    /// Erreur HTTP (502/503/504 : mandataire ; 500 : refus).
+    Http(u16),
+    /// Refus explicite d'OPNsense (`result: failed`).
+    Rejected(&'static str),
+}
+
+impl Fault {
+    fn error(&self) -> ApiError {
+        match self {
+            Fault::Interrupted => ApiError::Interrupted("operation timed out".into()),
+            Fault::Connect => ApiError::Connect("connection refused".into()),
+            Fault::Http(status) => ApiError::Http { status: *status, message: "Bad Gateway".into() },
+            Fault::Rejected(m) => ApiError::Rejected {
+                result: "failed".into(),
+                validations: BTreeMap::from([("_message".to_owned(), (*m).to_owned())]),
+            },
+        }
+    }
+}
+
 /// Réponses programmées par chemin exact ; enregistre tous les appels.
 #[derive(Default)]
 pub struct FakeApi {
-    responses: Mutex<HashMap<String, Result<Value, String>>>,
+    responses: Mutex<HashMap<String, Result<Value, Fault>>>,
     pub calls: Mutex<Vec<Call>>,
 }
 
@@ -28,12 +64,21 @@ impl FakeApi {
         self.responses.lock().unwrap().insert(path.into(), Ok(response));
         self
     }
+    /// Programme une réponse seulement si le chemin n'en a pas encore (valeurs par défaut des tests).
+    pub fn or_on(self, path: &str, response: Value) -> Self {
+        self.responses.lock().unwrap().entry(path.into()).or_insert(Ok(response));
+        self
+    }
     /// Reprogramme une réponse sur un faux déjà partagé (simule un changement concurrent).
     pub fn set(&self, path: &str, response: Value) {
         self.responses.lock().unwrap().insert(path.into(), Ok(response));
     }
-    pub fn on_error(self, path: &str, message: &str) -> Self {
-        self.responses.lock().unwrap().insert(path.into(), Err(message.into()));
+    /// Réponse perdue (issue inconnue).
+    pub fn on_error(self, path: &str, _message: &str) -> Self {
+        self.on_fault(path, Fault::Interrupted)
+    }
+    pub fn on_fault(self, path: &str, fault: Fault) -> Self {
+        self.responses.lock().unwrap().insert(path.into(), Err(fault));
         self
     }
     pub fn calls(&self) -> Vec<Call> {
@@ -50,7 +95,7 @@ impl FakeApi {
                 outcome::check(v)?;
                 Ok(v.clone())
             }
-            Some(Err(m)) => Err(ApiError::Transport(m.clone())),
+            Some(Err(f)) => Err(f.error()),
             None => Err(ApiError::Http { status: 404, message: format!("pas de réponse programmée pour {key}") }),
         }
     }
@@ -58,6 +103,315 @@ impl FakeApi {
 
 #[async_trait]
 impl OpnsenseApi for FakeApi {
+    async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.respond("GET", path, None)
+    }
+    async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        self.respond("POST", path, body)
+    }
+    async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
+        self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
+    }
+}
+
+// ---------- faux à état ----------
+
+pub const MODEL_XML: &str = "<?xml version=\"1.0\"?><opnsense></opnsense>";
+pub const MCP_USER: &str = "mcp@10.0.0.2";
+
+struct Collection {
+    /// `module/controller`
+    prefix: String,
+    noun: String,
+    body_key: String,
+    search: String,
+    rows: BTreeMap<String, Map<String, Value>>,
+}
+
+/// `(module/controller, noun)` d'une collection.
+type CollectionKey = (String, String);
+
+struct Scheduled {
+    path: String,
+    fault: Fault,
+    /// La panne survient après l'effet (écriture faite, réponse perdue).
+    after_effect: bool,
+    remaining: usize,
+}
+
+#[derive(Default)]
+struct Model {
+    collections: Vec<Collection>,
+    statics: HashMap<String, Value>,
+    faults: Vec<Scheduled>,
+    revisions: Vec<Value>,
+    /// Suppressions en cascade : (parent, enfant, champ de l'enfant portant l'uuid du parent).
+    cascades: Vec<(CollectionKey, CollectionKey, String)>,
+    diff: Option<Value>,
+    next: u64,
+    base_time: u64,
+}
+
+/// OPNsense en mémoire : `search_*` paginé, `get/add/set/del/toggle_*`, une révision de configuration par
+/// écriture (`core/backup/backups/this`, 5 plus récentes), pannes programmées par chemin.
+pub struct ModelApi {
+    model: Mutex<Model>,
+    pub calls: Mutex<Vec<Call>>,
+}
+
+impl Default for ModelApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelApi {
+    pub fn new() -> Self {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mut model = Model { base_time: now.saturating_sub(7200), ..Default::default() };
+        model.statics.insert("core/backup/download/this".into(), json!(MODEL_XML));
+        Self { model: Mutex::new(model), calls: Mutex::new(vec![]) }
+    }
+
+    /// Déclare la collection d'un type CRUD.
+    pub fn collection(self, spec: &KindSpec) -> Self {
+        let crud = spec.crud.as_ref().expect("type CRUD");
+        self.model.lock().unwrap().collections.push(Collection {
+            prefix: format!("{}/{}", spec.module, spec.controller),
+            noun: crud.noun.into(),
+            body_key: crud.body_key.into(),
+            search: spec.search_command.into(),
+            rows: BTreeMap::new(),
+        });
+        self
+    }
+
+    /// Ajoute un objet existant (sans révision).
+    pub fn row(self, spec: &KindSpec, uuid: &str, fields: Value) -> Self {
+        let mut m = self.model.lock().unwrap();
+        let c = find(&mut m.collections, spec);
+        c.rows.insert(uuid.into(), fields.as_object().cloned().unwrap_or_default());
+        drop(m);
+        self
+    }
+
+    pub fn on(self, path: &str, response: Value) -> Self {
+        self.model.lock().unwrap().statics.insert(path.into(), response);
+        self
+    }
+
+    /// `del` d'un parent supprime aussi les enfants dont `field` vaut son uuid (alias d'une surcharge Unbound).
+    pub fn cascade(self, parent: &KindSpec, child: &KindSpec, field: &str) -> Self {
+        let key = |s: &KindSpec| {
+            (format!("{}/{}", s.module, s.controller), s.crud.as_ref().map(|c| c.noun).unwrap_or_default().to_owned())
+        };
+        self.model.lock().unwrap().cascades.push((key(parent), key(child), field.to_owned()));
+        self
+    }
+
+    /// Lignes renvoyées par `core/backup/diff/this/{a}/{b}`.
+    pub fn diff(self, lines: &[&str]) -> Self {
+        self.model.lock().unwrap().diff = Some(json!({ "items": lines }));
+        self
+    }
+
+    /// Panne au prochain appel du chemin, avant tout effet.
+    pub fn fail(&self, path: &str, fault: Fault) {
+        self.schedule(path, fault, false, 1);
+    }
+
+    /// Effet appliqué puis réponse perdue au prochain appel du chemin.
+    pub fn fail_after_effect(&self, path: &str, fault: Fault) {
+        self.schedule(path, fault, true, 1);
+    }
+
+    /// Panne permanente sur un chemin.
+    pub fn fail_always(&self, path: &str, fault: Fault) {
+        self.schedule(path, fault, false, usize::MAX);
+    }
+
+    fn schedule(&self, path: &str, fault: Fault, after_effect: bool, remaining: usize) {
+        self.model.lock().unwrap().faults.push(Scheduled { path: path.into(), fault, after_effect, remaining });
+    }
+
+    /// Modification faite par un tiers (GUI) : enregistrée avec une révision à son nom.
+    pub fn external_set(&self, spec: &KindSpec, uuid: &str, field: &str, value: &str, user: &str) {
+        let mut m = self.model.lock().unwrap();
+        find(&mut m.collections, spec).rows.entry(uuid.into()).or_default().insert(field.into(), json!(value));
+        push_revision(&mut m, user, "modification GUI");
+    }
+
+    /// Révision enregistrée par un tiers sans toucher aux collections.
+    pub fn external_revision(&self, user: &str, description: &str) {
+        push_revision(&mut self.model.lock().unwrap(), user, description);
+    }
+
+    pub fn rows(&self, spec: &KindSpec) -> BTreeMap<String, Map<String, Value>> {
+        find(&mut self.model.lock().unwrap().collections, spec).rows.clone()
+    }
+
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub fn posts(&self) -> Vec<String> {
+        self.calls().into_iter().filter(|c| c.method == "POST").map(|c| c.path).collect()
+    }
+
+    fn respond(&self, method: &'static str, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        let key = path.to_string();
+        self.calls.lock().unwrap().push(Call { method, path: key.clone(), body: body.cloned() });
+        let mut m = self.model.lock().unwrap();
+        let mut after = None;
+        if let Some(s) = m.faults.iter_mut().find(|s| s.path == key && s.remaining > 0) {
+            s.remaining = s.remaining.saturating_sub(1);
+            if !s.after_effect {
+                return Err(s.fault.error());
+            }
+            after = Some(s.fault.clone());
+        }
+        let value = route(&mut m, path, body)?;
+        drop(m);
+        if let Some(f) = after {
+            return Err(f.error());
+        }
+        outcome::check(&value)?;
+        Ok(value)
+    }
+}
+
+fn find<'a>(collections: &'a mut [Collection], spec: &KindSpec) -> &'a mut Collection {
+    let prefix = format!("{}/{}", spec.module, spec.controller);
+    let noun = spec.crud.as_ref().map(|c| c.noun).unwrap_or_default();
+    collections.iter_mut().find(|c| c.prefix == prefix && c.noun == noun).expect("collection déclarée")
+}
+
+fn push_revision(m: &mut Model, user: &str, description: &str) {
+    m.next += 1;
+    let n = m.next;
+    m.revisions.push(json!({
+        "time": format!("{}.{:02}", m.base_time + n * 60, n % 100),
+        "time_iso": "",
+        "description": description,
+        "username": user,
+        "filesize": 1000,
+        "id": format!("config-{}.xml", m.base_time + n * 60),
+    }));
+}
+
+fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+    let key = path.to_string();
+    if let Some(v) = m.statics.get(&key) {
+        return Ok(v.clone());
+    }
+    if key == "core/backup/backups/this" {
+        let items: Vec<Value> = m.revisions.iter().rev().take(5).cloned().collect();
+        return Ok(json!({ "items": items }));
+    }
+    if key.starts_with("core/backup/diff/this/") {
+        return m.diff.clone().ok_or_else(|| ApiError::Http { status: 404, message: "pas de diff".into() });
+    }
+    let prefix = format!("{}/{}", path.module(), path.controller());
+    let cmd = path.command().to_owned();
+    let args = path.args().to_vec();
+    let Some(idx) = m.collections.iter().position(|c| {
+        c.prefix == prefix && (c.search == cmd || cmd.strip_suffix(&c.noun).is_some_and(|v| v.ends_with('_')))
+    }) else {
+        return Err(ApiError::Http { status: 404, message: format!("pas de réponse programmée pour {key}") });
+    };
+    let mut revision = false;
+    let c = &mut m.collections[idx];
+    let verb = cmd.strip_suffix(&c.noun).map(|v| v.trim_end_matches('_').to_owned());
+    let uuid = args.first().cloned().unwrap_or_default();
+    let fields =
+        || body.and_then(|b| b.get(c.body_key.as_str())).and_then(Value::as_object).cloned().unwrap_or_default();
+    let resp = if c.search == cmd {
+        let current = body.and_then(|b| b.get("current")).and_then(Value::as_u64).unwrap_or(1).max(1);
+        let count = body.and_then(|b| b.get("rowCount")).and_then(Value::as_u64).unwrap_or(10);
+        let all: Vec<Value> = c
+            .rows
+            .iter()
+            .map(|(u, f)| {
+                let mut row = f.clone();
+                row.insert("uuid".into(), json!(u));
+                Value::Object(row)
+            })
+            .collect();
+        let skip = usize::try_from((current - 1) * count).unwrap_or(usize::MAX);
+        let page: Vec<Value> = all.iter().skip(skip).take(usize::try_from(count).unwrap_or(0)).cloned().collect();
+        json!({ "rows": page, "total": all.len(), "rowCount": count, "current": current })
+    } else {
+        match verb.as_deref() {
+            Some("get") => match c.rows.get(&uuid) {
+                Some(f) => json!({ c.body_key.clone(): f }),
+                None => json!([]),
+            },
+            Some("add") => {
+                let f = fields();
+                if let Some((k, _)) = f.iter().find(|(_, v)| *v == "INVALID") {
+                    json!({"result": "failed", "validations": { format!("{}.{k}", c.body_key): "valeur invalide" }})
+                } else {
+                    m.next += 1;
+                    let c = &mut m.collections[idx];
+                    let new = format!("{}-{:04}", c.noun, m.next);
+                    c.rows.insert(new.clone(), f);
+                    revision = true;
+                    json!({"result": "saved", "uuid": new})
+                }
+            }
+            Some("set") => match c.rows.get_mut(&uuid) {
+                Some(row) => {
+                    let f = fields();
+                    if f.values().any(|v| v == "INVALID") {
+                        json!({"result": "failed", "validations": { format!("{}.x", c.body_key): "valeur invalide" }})
+                    } else {
+                        row.extend(f);
+                        revision = true;
+                        json!({"result": "saved"})
+                    }
+                }
+                None => json!({"result": "failed"}),
+            },
+            Some("del") => {
+                if c.rows.remove(&uuid).is_some() {
+                    let me = (c.prefix.clone(), c.noun.clone());
+                    let rules: Vec<_> = m.cascades.iter().filter(|r| r.0 == me).cloned().collect();
+                    for (_, child, field) in rules {
+                        if let Some(cc) = m.collections.iter_mut().find(|x| x.prefix == child.0 && x.noun == child.1) {
+                            cc.rows.retain(|_, r| r.get(&field).and_then(Value::as_str) != Some(uuid.as_str()));
+                        }
+                    }
+                    revision = true;
+                    json!({"result": "deleted"})
+                } else {
+                    json!({"result": "not found"})
+                }
+            }
+            Some("toggle") => match c.rows.get_mut(&uuid) {
+                Some(row) => {
+                    let now = row.get("enabled").and_then(Value::as_str) == Some("1");
+                    let target = match args.get(1).map(String::as_str) {
+                        Some("1") => true,
+                        Some("0") => false,
+                        _ => !now,
+                    };
+                    row.insert("enabled".into(), json!(if target { "1" } else { "0" }));
+                    revision = true;
+                    json!({"result": if target { "Enabled" } else { "Disabled" }, "changed": true})
+                }
+                None => json!({"result": "failed"}),
+            },
+            _ => return Err(ApiError::Http { status: 404, message: format!("commande inconnue {key}") }),
+        }
+    };
+    if revision {
+        push_revision(m, MCP_USER, &format!("/api/{key} made changes"));
+    }
+    Ok(resp)
+}
+
+#[async_trait]
+impl OpnsenseApi for ModelApi {
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
         self.respond("GET", path, None)
     }

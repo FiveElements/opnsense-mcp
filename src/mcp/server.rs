@@ -21,7 +21,7 @@ use super::{
     prompts, resources, tasks,
 };
 use crate::{
-    app::{OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError},
+    app::{ApplyOptions, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError},
     domain::{catalog::Catalog, kinds::KindId, redact::Redactor},
 };
 
@@ -128,6 +128,10 @@ pub struct ToggleArgs {
 pub struct KindArgs {
     /// Type d'objet dont le module est appliqué (voir list_kinds)
     pub kind: KindId,
+    /// Charger aussi les changements faits hors de ce MCP (GUI, autre client) depuis la première écriture non
+    /// appliquée ; sans cela l'apply est refusé (refused_stale). La dérive est montrée à l'humain qui confirme.
+    #[serde(default)]
+    pub accept_drift: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -364,7 +368,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain pour les types marqués apply_needs_confirmation dans list_kinds : règles et alias du pare-feu, Unbound, Kea (redémarrage complet du DHCP) et WireGuard (tunnels renégociés). Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x).",
+        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain pour les types marqués apply_needs_confirmation dans list_kinds : règles et alias du pare-feu, Unbound, Kea (redémarrage complet du DHCP) et WireGuard (tunnels renégociés). Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x). Refusé (refused_stale) si la configuration a changé hors de ce MCP depuis la première écriture non appliquée (accept_drift=true pour l'accepter). Si OPNsense refuse l'apply, les écritures en attente sont défaites (pre-images rejouées en ordre inverse) : status not_loaded ou partial_rollback_failed, avec mutations, diff masqué et autres cibles en attente (pending_targets).",
         // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -372,14 +376,15 @@ impl OpnsenseMcp {
         // Observateur pris sur la requête d'origine : son progressToken reste valable pendant toute la tâche.
         let observer = self.observer(&round.ctx);
         let svc = self.svc.clone();
+        let opts = ApplyOptions { accept_drift: a.accept_drift };
         let op: tasks::TaskOperation = Box::new(move |c| {
-            Box::pin(async move { tool_result(svc.apply_observed(a.kind, c.as_ref(), &observer).await) })
+            Box::pin(async move { tool_result(svc.apply_with(a.kind, opts, c.as_ref(), &observer).await) })
         });
         if let Some(task) = self.as_task(&round, &format!("apply {}", a.kind.spec().id), op) {
             return Ok(task);
         }
         let gate = self.gate(&round);
-        gate.respond(self.svc.apply_observed(a.kind, gate.confirmer(), &self.observer(&round.ctx)).await)
+        gate.respond(self.svc.apply_with(a.kind, opts, gate.confirmer(), &self.observer(&round.ctx)).await)
     }
 
     #[tool(

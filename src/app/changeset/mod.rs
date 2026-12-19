@@ -1,0 +1,331 @@
+//! Sûreté transactionnelle des écritures (inspirée de `mechubsec/rustopnsmcp`, MIT).
+//!
+//! OPNsense n'a ni configuration candidate ni point de retour : `add/set/del_*` écrivent `config.xml`
+//! immédiatement, seul `apply` (reconfigure) charge le résultat dans le service. Un *changeset* regroupe les
+//! écritures non appliquées d'une **cible d'apply** (ex. `kea/service/reconfigure`, partagé par
+//! `kea.subnet` et `kea.reservation`) :
+//! - la **sauvegarde de référence** (avant la première écriture, protégée de la rotation, avec sa révision
+//!   OPNsense) ;
+//! - l'**empreinte** de chaque collection touchée, prise avant sa première écriture ([`fingerprint`]) :
+//!   à l'apply, la collection relue doit être celle de départ modifiée par nos seules mutations ;
+//! - les **pre-images** : objet complet (brut, non masqué, en mémoire seulement, jamais journalisé) avant
+//!   chaque update/delete, uuid créé après chaque create ; en cas d'échec, elles sont rejouées en ordre
+//!   inverse ([`rollback`]).
+//!
+//! Limite : une modification faite dans la GUI, enregistrée mais non appliquée **avant** notre première
+//! écriture, fait partie de l'état de départ et sera chargée par l'apply ; elle est seulement signalée quand
+//! l'historique des révisions montre une révision récente d'un autre compte que celui du MCP.
+pub mod fingerprint;
+pub mod revisions;
+mod rollback;
+mod verify;
+
+use std::{collections::BTreeMap, fmt};
+
+use serde::Serialize;
+use serde_json::Value;
+
+pub use fingerprint::{DriftItem, Snapshot};
+pub use revisions::ConfigDiff;
+pub(crate) use rollback::rollback_all;
+pub(crate) use verify::{Verified, fetch_raw, verify_create, verify_delete, verify_toggle, verify_update};
+
+use crate::{
+    backup::{BackupRecord, ConfigRevision},
+    domain::kinds::KindSpec,
+};
+use fingerprint::Expectations;
+
+/// Objet complet tel qu'OPNsense le renvoyait avant notre écriture. Contient des secrets en clair : gardé en
+/// mémoire seulement, jamais sérialisé ni journalisé (`Debug` masqué).
+#[derive(Clone)]
+pub(crate) struct Preimage(Value);
+
+impl Preimage {
+    pub(crate) fn new(v: Value) -> Self {
+        Self(v)
+    }
+    pub(crate) fn value(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Preimage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Preimage(<masquée>)")
+    }
+}
+
+/// Action d'écriture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteAction {
+    Create,
+    Update,
+    Delete,
+    Toggle,
+}
+
+impl WriteAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WriteAction::Create => "create",
+            WriteAction::Update => "update",
+            WriteAction::Delete => "delete",
+            WriteAction::Toggle => "toggle",
+        }
+    }
+}
+
+/// Objet supprimé en cascade avec son parent (ex. alias d'une surcharge d'hôte Unbound) : recréé après le
+/// parent lors d'un rollback, rattaché au nouvel uuid du parent.
+#[derive(Debug, Clone)]
+pub(crate) struct CascadeChild {
+    pub spec: &'static KindSpec,
+    pub uuid: String,
+    pub preimage: Preimage,
+    pub parent_field: &'static str,
+}
+
+/// Écriture enregistrée (réussie, ou d'issue inconnue) d'un changeset.
+#[derive(Debug, Clone)]
+pub(crate) struct Mutation {
+    pub spec: &'static KindSpec,
+    pub action: WriteAction,
+    /// uuid visé, ou créé ; `None` pour une création d'issue inconnue.
+    pub uuid: Option<String>,
+    pub preimage: Option<Preimage>,
+    pub cascade: Vec<CascadeChild>,
+    /// `false` : écriture indéterminée (réponse perdue, relecture non concluante).
+    pub certain: bool,
+}
+
+/// Écritures non appliquées d'une cible d'apply.
+#[derive(Debug)]
+pub(crate) struct Changeset {
+    pub reference: BackupRecord,
+    pub baselines: BTreeMap<&'static str, (&'static KindSpec, Snapshot)>,
+    pub mutations: Vec<Mutation>,
+    pub warnings: Vec<String>,
+}
+
+impl Changeset {
+    pub(crate) fn new(reference: BackupRecord) -> Self {
+        Self { reference, baselines: BTreeMap::new(), mutations: Vec::new(), warnings: Vec::new() }
+    }
+
+    /// Ce que nos mutations autorisent à avoir changé dans la collection d'un type.
+    pub(crate) fn expectations(&self, kind: &str) -> Expectations {
+        let mut exp = Expectations::default();
+        for m in &self.mutations {
+            for c in m.cascade.iter().filter(|c| c.spec.id == kind) {
+                exp.deleted.insert(c.uuid.clone());
+            }
+            if m.spec.id != kind {
+                continue;
+            }
+            match (m.action, &m.uuid) {
+                (WriteAction::Create | WriteAction::Delete, Some(u)) if !m.certain => {
+                    exp.uncertain.insert(u.clone());
+                }
+                (WriteAction::Create, Some(u)) => {
+                    exp.created.insert(u.clone());
+                }
+                (WriteAction::Create, None) => exp.unknown_creates += 1,
+                (WriteAction::Update | WriteAction::Toggle, Some(u)) => {
+                    exp.updated.insert(u.clone());
+                }
+                (WriteAction::Delete, Some(u)) => {
+                    exp.deleted.insert(u.clone());
+                }
+                _ => {}
+            }
+        }
+        // Créé puis supprimé par nous : ni l'un ni l'autre n'est attendu.
+        let both: Vec<String> = exp.created.intersection(&exp.deleted).cloned().collect();
+        for u in both {
+            exp.created.remove(&u);
+        }
+        exp
+    }
+
+    pub(crate) fn kinds(&self) -> Vec<&'static str> {
+        let mut kinds: Vec<&'static str> = self.mutations.iter().map(|m| m.spec.id).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    pub(crate) fn report_mutations(&self) -> Vec<MutationReport> {
+        self.mutations
+            .iter()
+            .map(|m| MutationReport {
+                kind: m.spec.id,
+                action: m.action,
+                uuid: m.uuid.clone(),
+                status: if m.certain { MutationStatus::Succeeded } else { MutationStatus::Indeterminate },
+                error: None,
+                rollback: None,
+            })
+            .collect()
+    }
+}
+
+/// État final d'un apply ou d'un lot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangesetState {
+    /// Toutes les écritures sont faites et l'apply a réussi.
+    Applied,
+    /// Une écriture du lot a échoué : les précédentes ont été défaites (rollback complet) ; rien n'a été appliqué.
+    Partial,
+    /// Un rollback a échoué : `config.xml` est dans un état intermédiaire (voir la sauvegarde de référence).
+    PartialRollbackFailed,
+    /// L'apply a été refusé par OPNsense : les écritures ont été défaites, rien n'a été chargé.
+    NotLoaded,
+    /// La configuration a changé hors de ce processus depuis la première écriture : rien n'a été fait.
+    RefusedStale,
+    /// La réponse de l'apply a été perdue : il a pu avoir lieu. Rien n'est défait ni relancé.
+    Indeterminate,
+    /// Pare-feu rechargé mais API injoignable ensuite.
+    ApiUnreachable,
+}
+
+impl ChangesetState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangesetState::Applied => "applied",
+            ChangesetState::Partial => "partial",
+            ChangesetState::PartialRollbackFailed => "partial_rollback_failed",
+            ChangesetState::NotLoaded => "not_loaded",
+            ChangesetState::RefusedStale => "refused_stale",
+            ChangesetState::Indeterminate => "indeterminate",
+            ChangesetState::ApiUnreachable => "api_unreachable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationStatus {
+    Succeeded,
+    Failed,
+    NotAttempted,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackStatus {
+    RolledBack,
+    RollbackFailed,
+}
+
+/// Résultat du rejeu d'une pre-image.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RollbackStep {
+    pub status: RollbackStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Objet supprimé puis recréé : OPNsense attribue un nouvel uuid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_uuid: Option<String>,
+}
+
+/// Une mutation dans le compte rendu (sans aucune valeur d'objet).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MutationReport {
+    pub kind: &'static str,
+    pub action: WriteAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    pub status: MutationStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<RollbackStep>,
+}
+
+/// Autre cible d'apply avec des écritures non appliquées (non chargées par l'apply demandé).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PendingTarget {
+    pub target: String,
+    pub kinds: Vec<&'static str>,
+    pub writes: usize,
+    pub reference_backup: String,
+}
+
+/// Empreinte d'une collection gouvernée : au départ et relue.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FingerprintReport {
+    pub kind: &'static str,
+    pub baseline: String,
+    pub current: String,
+}
+
+/// Compte rendu transactionnel d'un apply (succès ou échec) ou d'un lot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ApplyReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mutations: Vec<MutationReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<DriftItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<FingerprintReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_targets: Vec<PendingTarget>,
+    /// Révisions enregistrées par un autre compte que celui du MCP depuis la sauvegarde de référence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub foreign_revisions: Vec<ConfigRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_diff: Option<ConfigDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl ApplyReport {
+    pub fn is_empty(&self) -> bool {
+        *self == ApplyReport::default()
+    }
+}
+
+/// État d'arrivée après un rollback : `ok` si tout est défait, sinon `partial_rollback_failed`.
+pub(crate) fn state_after_rollback(steps: &[RollbackStep], ok: ChangesetState) -> ChangesetState {
+    if steps.iter().all(|s| s.status == RollbackStatus::RolledBack) {
+        ok
+    } else {
+        ChangesetState::PartialRollbackFailed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preimage_never_shows_its_content() {
+        let p = Preimage::new(serde_json::json!({"psk": "TOPSECRET"}));
+        assert_eq!(format!("{p:?}"), "Preimage(<masquée>)");
+        let m = Mutation {
+            spec: crate::domain::kinds::KindId::WireguardClient.spec(),
+            action: WriteAction::Update,
+            uuid: Some("u".into()),
+            preimage: Some(p),
+            cascade: vec![],
+            certain: true,
+        };
+        assert!(!format!("{m:?}").contains("TOPSECRET"));
+        assert_eq!(
+            serde_json::to_value(MutationReport {
+                kind: "k",
+                action: WriteAction::Toggle,
+                uuid: None,
+                status: MutationStatus::NotAttempted,
+                error: None,
+                rollback: None,
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "k", "action": "toggle", "status": "not_attempted"})
+        );
+    }
+}

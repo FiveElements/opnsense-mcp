@@ -28,8 +28,33 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, path_regex},
 };
+
+/// Réponses par défaut (priorité basse) : collections vides pour les empreintes de départ, historique de
+/// révisions vide.
+/// Sauvegardes `config.xml` du répertoire (sans les marqueurs `.keep` des sauvegardes de référence protégées).
+fn backup_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".xml"))
+        .count()
+}
+
+async fn mount_defaults(opn: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/[^/]+/[^/]+/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rows": [], "total": 0})))
+        .with_priority(10)
+        .mount(opn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/core/backup/backups/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": []})))
+        .with_priority(10)
+        .mount(opn)
+        .await;
+}
 
 async fn setup(allow_writes: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDir) {
     setup_with(allow_writes, false).await
@@ -37,6 +62,7 @@ async fn setup(allow_writes: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDi
 
 async fn setup_with(allow_writes: bool, skip_confirmation: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDir) {
     let opn = MockServer::start().await;
+    mount_defaults(&opn).await;
     let client = HttpClient::new(HttpClientOptions {
         base_url: opn.uri(),
         api_key: SecretString::new("k"),
@@ -291,7 +317,12 @@ async fn delete_proceeds_when_human_confirms() {
     let client = connect_as(server, Human(true)).await;
     let res = client.call_tool(delete_call()).await.unwrap();
     assert_ne!(res.is_error, Some(true), "{res:?}");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "une sauvegarde prise");
+    assert_eq!(backup_count(dir.path()), 1, "une sauvegarde prise");
+    let markers = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".xml.keep"))
+        .count();
+    assert_eq!(markers, 1, "sauvegarde de référence protégée de la rotation tant que rien n'est appliqué");
     client.cancel().await.unwrap();
 }
 
@@ -588,7 +619,7 @@ async fn mrtr_delete_proceeds_once_when_human_confirms() {
     let res = client.call_tool(delete_call()).await.unwrap();
     assert_ne!(res.is_error, Some(true), "{res:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1, "une seule question à l'humain");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "une sauvegarde prise, après l'accord");
+    assert_eq!(backup_count(dir.path()), 1, "une sauvegarde prise, après l'accord");
     client.cancel().await.unwrap();
 }
 
@@ -600,7 +631,7 @@ async fn mrtr_delete_stops_when_human_declines() {
     let res = client.call_tool(delete_call()).await.unwrap();
     assert_eq!(res.is_error, Some(true));
     assert!(res.structured_content.unwrap()["error"].as_str().unwrap().contains("pas confirmé"));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "aucune sauvegarde");
+    assert_eq!(backup_count(dir.path()), 0, "aucune sauvegarde");
     client.cancel().await.unwrap();
 }
 
@@ -729,7 +760,7 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
     let TaskPayload::InputRequired { input_requests } = &waiting.payload else { panic!("{waiting:?}") };
     let req = serde_json::to_value(&input_requests["confirm-0"]).unwrap();
     assert!(req["params"]["message"].as_str().unwrap().contains("pare-feu"), "{req}");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "rien avant l'accord");
+    assert_eq!(backup_count(dir.path()), 0, "rien avant l'accord");
     client
         .peer()
         .update_task(UpdateTaskParams::new(
@@ -743,7 +774,7 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
     let result: CallToolResult = serde_json::from_value(Value::Object(result)).unwrap();
     assert_ne!(result.is_error, Some(true), "{result:?}");
     assert_eq!(result.structured_content.unwrap()["status"], "applied");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "sauvegarde avant rechargement");
+    assert_eq!(backup_count(dir.path()), 1, "sauvegarde avant rechargement");
     // notifications/tasks : au moins input_required puis completed (au mieux, sur une session).
     for _ in 0..50 {
         if notes.load(Ordering::SeqCst) >= 2 {
@@ -768,7 +799,7 @@ async fn task_cancelled_before_confirmation_applies_nothing() {
     client.peer().cancel_task(CancelTaskParams::new(id.clone())).await.unwrap();
     let done = wait_for(&client, &id, |t| t.status().is_terminal()).await;
     assert_eq!(done.status(), TaskStatus::Cancelled);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(backup_count(dir.path()), 0);
     client.cancel().await.unwrap();
 }
 
@@ -845,7 +876,7 @@ async fn mrtr_over_sessionless_streamable_http() {
     let res = client.call_tool(delete_call()).await.unwrap();
     assert_ne!(res.is_error, Some(true), "{res:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(backup_count(dir.path()), 1);
     client.cancel().await.unwrap();
     ct.cancel();
 }

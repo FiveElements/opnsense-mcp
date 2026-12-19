@@ -16,6 +16,31 @@ pub struct BackupRecord {
     /// Nom du fichier seulement (le répertoire n'est pas exposé à l'agent).
     pub file: String,
     pub bytes: usize,
+    /// Révision OPNsense (`core/backup/backups/this`) en vigueur quand la sauvegarde a été prise, si connue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<ConfigRevision>,
+}
+
+/// Révision de `config.xml` dans l'historique d'OPNsense (`/conf/backup`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConfigRevision {
+    /// Identifiant (nom de fichier de la révision, ex. `config-1797673979.33.xml`).
+    pub id: String,
+    /// Horodatage Unix (secondes, décimales possibles) tel que renvoyé par OPNsense.
+    pub time: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub time_iso: String,
+    /// Compte qui a enregistré la révision (« root@10.0.0.2 », compte de la clé API…).
+    pub username: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+impl ConfigRevision {
+    /// Horodatage en secondes, si lisible.
+    pub fn epoch(&self) -> Option<f64> {
+        self.time.trim().parse().ok()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +54,16 @@ pub enum BackupError {
 #[async_trait]
 pub trait BackupStore: Send + Sync {
     async fn store(&self, config_xml: &[u8]) -> Result<BackupRecord, BackupError>;
+
+    /// Protège une sauvegarde contre la rotation (sauvegarde de référence d'écritures non appliquées).
+    async fn pin(&self, _file: &str) -> Result<(), BackupError> {
+        Ok(())
+    }
+
+    /// Lève la protection : la sauvegarde redevient soumise à la rotation.
+    async fn unpin(&self, _file: &str) -> Result<(), BackupError> {
+        Ok(())
+    }
 }
 
 /// Stockage dans un répertoire local avec rotation.
@@ -39,6 +74,10 @@ pub struct FsBackupStore {
 }
 
 const PREFIX: &str = "opnsense-config-";
+const EXTENSION: &str = ".xml";
+/// Marqueur d'une sauvegarde protégée de la rotation : `<fichier>.keep` (sur disque, donc respecté par toutes
+/// les instances qui partagent le répertoire).
+const PIN_SUFFIX: &str = ".keep";
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Crée le répertoire en accès propriétaire seul (0700 sous Unix ; sous Windows, %LOCALAPPDATA% est déjà privé).
@@ -74,11 +113,16 @@ impl FsBackupStore {
         Self { dir: dir.into(), keep: keep.max(1) }
     }
 
+    /// Supprime les sauvegardes les plus anciennes au-delà de `keep`. Les sauvegardes protégées
+    /// (marqueur `.keep`) ne sont jamais supprimées et ne comptent pas dans `keep`.
     fn rotate(dir: &Path, keep: usize) -> std::io::Result<()> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREFIX)))
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(EXTENSION))
+            })
+            .filter(|p| !pin_marker(p).exists())
             .collect();
         files.sort();
         let excess = files.len().saturating_sub(keep);
@@ -87,6 +131,27 @@ impl FsBackupStore {
         }
         Ok(())
     }
+
+    /// Chemin d'une sauvegarde de ce magasin ; refuse tout nom qui n'en est pas une (séparateurs, `..`).
+    fn backup_path(&self, file: &str) -> Result<PathBuf, BackupError> {
+        let valid = file.starts_with(PREFIX)
+            && file.ends_with(EXTENSION)
+            && file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !file.contains("..");
+        if !valid {
+            return Err(BackupError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "nom de sauvegarde invalide",
+            )));
+        }
+        Ok(self.dir.join(file))
+    }
+}
+
+fn pin_marker(backup: &Path) -> PathBuf {
+    let mut name = backup.as_os_str().to_owned();
+    name.push(PIN_SUFFIX);
+    PathBuf::from(name)
 }
 
 pub fn looks_like_config(bytes: &[u8]) -> bool {
@@ -111,10 +176,38 @@ impl BackupStore for FsBackupStore {
             let name = format!("{PREFIX}{:013}-{:06}-{seq:06}.xml", now.as_millis(), std::process::id());
             write_private(&dir.join(&name), &data)?;
             Self::rotate(&dir, keep)?;
-            Ok(BackupRecord { file: name, bytes: data.len() })
+            Ok(BackupRecord { file: name, bytes: data.len(), revision: None })
         })
         .await
         .map_err(|e| BackupError::Io(std::io::Error::other(e)))?
+    }
+
+    async fn pin(&self, file: &str) -> Result<(), BackupError> {
+        let path = self.backup_path(file)?;
+        tokio::task::spawn_blocking(move || {
+            if !path.exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "sauvegarde à protéger introuvable"));
+            }
+            let marker = pin_marker(&path);
+            if !marker.exists() {
+                write_private(&marker, b"")?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| BackupError::Io(std::io::Error::other(e)))??;
+        Ok(())
+    }
+
+    async fn unpin(&self, file: &str) -> Result<(), BackupError> {
+        let marker = pin_marker(&self.backup_path(file)?);
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .await
+        .map_err(|e| BackupError::Io(std::io::Error::other(e)))??;
+        Ok(())
     }
 }
 
@@ -128,6 +221,8 @@ pub mod memory {
     #[derive(Default)]
     pub struct MemoryBackupStore {
         pub stored: Mutex<Vec<Vec<u8>>>,
+        /// Sauvegardes actuellement protégées de la rotation.
+        pub pinned: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -138,7 +233,20 @@ pub mod memory {
             }
             let mut s = self.stored.lock().unwrap();
             s.push(config_xml.to_vec());
-            Ok(BackupRecord { file: format!("mem-{}", s.len()), bytes: config_xml.len() })
+            Ok(BackupRecord { file: format!("mem-{}", s.len()), bytes: config_xml.len(), revision: None })
+        }
+
+        async fn pin(&self, file: &str) -> Result<(), BackupError> {
+            let mut p = self.pinned.lock().unwrap();
+            if !p.iter().any(|f| f == file) {
+                p.push(file.to_owned());
+            }
+            Ok(())
+        }
+
+        async fn unpin(&self, file: &str) -> Result<(), BackupError> {
+            self.pinned.lock().unwrap().retain(|f| f != file);
+            Ok(())
         }
     }
 }
@@ -193,6 +301,51 @@ mod tests {
         let mode = std::fs::metadata(sub.join(rec.file)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    /// La sauvegarde de référence (écritures non appliquées) survit à la rotation, sans compter dans `keep`.
+    #[tokio::test]
+    async fn pinned_backup_survives_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(dir.path(), 2);
+        let reference = store.store(XML).await.unwrap();
+        store.pin(&reference.file).await.unwrap();
+        let mut newest = Vec::new();
+        for _ in 0..5 {
+            newest.push(store.store(XML).await.unwrap().file);
+        }
+        let xml_files = |d: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.ends_with(".xml"))
+                .collect();
+            v.sort();
+            v
+        };
+        let mut expected = vec![reference.file.clone(), newest[3].clone(), newest[4].clone()];
+        expected.sort();
+        assert_eq!(xml_files(dir.path()), expected, "référence protégée + 2 plus récentes");
+        // Une autre instance partageant le répertoire respecte aussi la protection (marqueur sur disque).
+        let other = FsBackupStore::new(dir.path(), 1);
+        other.store(XML).await.unwrap();
+        assert!(dir.path().join(&reference.file).exists());
+        // Sans protection, elle repart en rotation.
+        store.unpin(&reference.file).await.unwrap();
+        store.unpin(&reference.file).await.unwrap();
+        store.store(XML).await.unwrap();
+        assert!(!dir.path().join(&reference.file).exists());
+        assert!(!dir.path().join(format!("{}.keep", reference.file)).exists());
+    }
+
+    #[tokio::test]
+    async fn pin_rejects_foreign_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(dir.path(), 2);
+        for bad in ["../x.xml", "opnsense-config-../../a.xml", "other.xml", "opnsense-config-1/2.xml"] {
+            assert!(store.pin(bad).await.is_err(), "{bad}");
+        }
+        assert!(store.pin("opnsense-config-0000000000001-000001-000001.xml").await.is_err(), "inexistante");
     }
 
     #[tokio::test]
