@@ -86,7 +86,7 @@ pub fn wireguard_peer(a: &WireguardPeerArgs) -> String {
 - La clé privée du pair est générée côté appareil (ou via le Peer generator de l'interface OPNsense) et n'est JAMAIS stockée ni affichée ici.\n\
 - Utiliser un PSK, keepalive 25.\n\
 1. search(kind=\"wireguard.server\", phrase=\"{s}\") pour obtenir l'uuid de l'instance.\n\
-2. create(kind=\"wireguard.client\", item={{name: \"{n}\", pubkey, psk, tunneladdress: \"{t}\", keepalive: \"25\", servers: <uuid instance>}}, dry_run=true), puis dry_run=false.\n\
+2. create(kind=\"wireguard.client\", item={{name: \"{n}\", pubkey, psk, tunneladdress: \"{t}\", keepalive: \"25\", servers: \"<uuid instance>\" (chaîne, uuids séparés par des virgules)}}, dry_run=true), puis dry_run=false.\n\
 3. apply(kind=\"wireguard.client\"), puis vérifier la resource opnsense://status/wireguard après la première connexion.\n\
 Le PSK n'est jamais relu : les secrets apparaissent comme <set>.",
         n = a.name,
@@ -100,8 +100,10 @@ pub fn rotate_psk(a: &RotatePskArgs) -> String {
         "Objectif : faire tourner le PSK du pair {p}.\n\
 1. search(kind=\"wireguard.client\", phrase=\"{p}\") → uuid.\n\
 2. Générer un nouveau PSK hors de ce contexte (wg genpsk côté utilisateur) ; ne jamais l'écrire dans la conversation au-delà de l'appel.\n\
-3. update(kind=\"wireguard.client\", uuid, item={{psk: <nouveau>}}, dry_run=true) puis dry_run=false.\n\
-4. apply(kind=\"wireguard.client\") et rappeler à l'utilisateur de mettre à jour l'appareil ; vérifier le handshake via opnsense://status/wireguard.",
+3. get(kind=\"wireguard.client\", uuid) : relever le champ servers (instances du pair, ex. \"u1,u2\").\n\
+4. update(kind=\"wireguard.client\", uuid, item={{psk: <nouveau>, servers: \"<valeur relevée>\"}}, dry_run=true) puis dry_run=false. \
+Sans servers, OPNsense détacherait le pair de toutes ses instances (le serveur MCP réinjecte la valeur courante, mais la passer explicitement reste plus sûr) ; servers est une chaîne séparée par des virgules, jamais un tableau.\n\
+5. apply(kind=\"wireguard.client\") (confirmation de l'utilisateur ; coupure possible des tunnels) et rappeler à l'utilisateur de mettre à jour l'appareil ; vérifier le handshake via opnsense://status/wireguard.",
         p = a.peer,
     )
 }
@@ -118,6 +120,13 @@ mod tests {
         a.iot_alias = Some("IOT".into());
         let text = add_device(&a);
         assert!(text.contains("IOT") && text.contains("firewall.alias"));
+    }
+
+    #[test]
+    fn rotate_psk_keeps_peer_servers() {
+        let text = rotate_psk(&RotatePskArgs { peer: "p".into() });
+        assert!(text.contains("servers"), "{text}");
+        assert!(!text.contains("item={psk: <nouveau>}"), "un update {{psk}} seul détacherait le pair");
     }
 
     #[test]

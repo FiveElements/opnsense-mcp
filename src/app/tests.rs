@@ -37,6 +37,10 @@ fn service(api: FakeApi, allow_writes: bool) -> (OpnsenseService, Arc<FakeApi>, 
     (svc, api, backups)
 }
 
+fn yes() -> ScriptedConfirmer {
+    ScriptedConfirmer::new(Confirmation::Approved)
+}
+
 fn reservation() -> Value {
     json!({"reservation": {
         "hostname": "tv",
@@ -91,7 +95,7 @@ async fn writes_are_refused_in_read_only_mode() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, backups) = service(api, false);
     let patch = json!({"description": "TV"}).as_object().unwrap().clone();
-    let err = svc.update(KindId::KeaReservation, UUID, patch, false).await.unwrap_err();
+    let err = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::WritesDisabled));
     assert!(backups.stored.lock().unwrap().is_empty());
     assert!(api.paths().iter().all(|p| p.starts_with("GET")));
@@ -102,7 +106,7 @@ async fn dry_run_update_shows_diff_without_writing() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, _) = service(api, false);
     let patch = json!({"description": "TV salon", "hostname": "tv"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, true).await.unwrap();
+    let out = svc.update(KindId::KeaReservation, UUID, patch, true, &yes()).await.unwrap();
     assert!(out.dry_run);
     assert_eq!(out.changes.len(), 1);
     assert_eq!(out.changes[0].field, "description");
@@ -116,7 +120,7 @@ async fn update_backs_up_then_posts_wrapped_body() {
         .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}));
     let (svc, api, backups) = service(api, true);
     let patch = json!({"description": "TV"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, false).await.unwrap();
+    let out = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(
         api.paths(),
         vec![
@@ -136,7 +140,7 @@ async fn update_without_changes_is_a_no_op() {
     let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
     let (svc, api, _) = service(api, true);
     let patch = json!({"hostname": "tv"}).as_object().unwrap().clone();
-    let out = svc.update(KindId::KeaReservation, UUID, patch, false).await.unwrap();
+    let out = svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
     assert!(out.changes.is_empty());
     assert_eq!(api.calls().len(), 1);
 }
@@ -214,9 +218,9 @@ async fn toggle_with_state_and_without() {
         .on(&format!("wireguard/client/toggle_client/{UUID}"), json!({"result": "Enabled"}))
         .on(&format!("wireguard/client/toggle_client/{UUID}/1"), json!({"result": "Enabled"}));
     let (svc, api, _) = service(api, true);
-    svc.toggle(KindId::FirewallRule, UUID, Some(false)).await.unwrap();
-    svc.toggle(KindId::WireguardClient, UUID, None).await.unwrap();
-    svc.toggle(KindId::WireguardClient, UUID, Some(true)).await.unwrap();
+    svc.toggle(KindId::FirewallRule, UUID, Some(false), &yes()).await.unwrap();
+    svc.toggle(KindId::WireguardClient, UUID, None, &yes()).await.unwrap();
+    svc.toggle(KindId::WireguardClient, UUID, Some(true), &yes()).await.unwrap();
     let posts: Vec<String> = api.paths().into_iter().filter(|p| p.starts_with("POST")).collect();
     assert_eq!(
         posts,
@@ -231,7 +235,7 @@ async fn toggle_with_state_and_without() {
 #[tokio::test]
 async fn toggle_refused_for_kinds_without_toggle_before_backup() {
     let (svc, api, backups) = service(FakeApi::new(), true);
-    let err = svc.toggle(KindId::KeaReservation, UUID, None).await.unwrap_err();
+    let err = svc.toggle(KindId::KeaReservation, UUID, None, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::InvalidInput(_)));
     assert!(api.calls().is_empty());
     assert!(backups.stored.lock().unwrap().is_empty());
@@ -241,10 +245,10 @@ async fn toggle_refused_for_kinds_without_toggle_before_backup() {
 async fn toggle_on_automatic_rule_is_not_found_before_backup() {
     let api = FakeApi::new().on("firewall/filter/get_rule/lockout_1", json!([]));
     let (svc, api, backups) = service(api, true);
-    let err = svc.toggle(KindId::FirewallRule, "lockout_1", Some(false)).await.unwrap_err();
+    let err = svc.toggle(KindId::FirewallRule, "lockout_1", Some(false), &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::NotFound { .. }));
     assert!(backups.stored.lock().unwrap().is_empty());
-    assert!(api.paths().iter().all(|p| p.starts_with("GET firewall")));
+    assert!(api.paths().iter().all(|p| !p.contains("toggle_rule") && !p.contains("backup")));
 }
 
 #[tokio::test]
@@ -255,18 +259,23 @@ async fn read_only_kinds_reject_writes() {
 }
 
 #[tokio::test]
-async fn apply_reconfigure_and_confirmation_for_unbound() {
+async fn apply_reconfigure_requires_confirmation_for_every_service() {
     let api = FakeApi::new()
         .on("kea/service/reconfigure", json!({"status": "ok"}))
+        .on("wireguard/service/reconfigure", json!({"status": "ok"}))
         .on("unbound/service/reconfigure", json!({"status": "ok"}));
-    let (svc, _, _) = service(api, true);
+    let (svc, api, _) = service(api, true);
     let never = ScriptedConfirmer::new(Confirmation::Declined);
-    // Kea : pas de confirmation requise.
-    let out = svc.apply(KindId::KeaReservation, &never).await.unwrap();
+    for k in [KindId::KeaReservation, KindId::KeaSubnet, KindId::WireguardClient, KindId::UnboundHostOverride] {
+        assert!(matches!(svc.apply(k, &never).await, Err(ServiceError::Declined)), "{k:?}");
+    }
+    assert!(api.calls().is_empty(), "rien d'envoyé sans accord");
+    let asked = never.asked.lock().unwrap().clone();
+    assert!(asked[0].contains("DHCP"), "{}", asked[0]);
+    assert!(asked[2].contains("WireGuard"), "{}", asked[2]);
+    let yes = yes();
+    let out = svc.apply(KindId::KeaReservation, &yes).await.unwrap();
     assert_eq!(out.status, "applied");
-    assert!(never.asked.lock().unwrap().is_empty());
-    // Unbound : confirmation requise.
-    assert!(matches!(svc.apply(KindId::UnboundHostOverride, &never).await, Err(ServiceError::Declined)));
 }
 
 fn firewall_api() -> FakeApi {
@@ -296,19 +305,51 @@ async fn firewall_apply_declined_touches_nothing() {
 }
 
 #[tokio::test]
-async fn firewall_apply_lost_api_points_to_backup() {
-    let api = firewall_api().on_error("core/system/status", "timeout");
-    let (svc, _, _) = service(api, true);
-    let out = svc.apply(KindId::FirewallRule, &ScriptedConfirmer::new(Confirmation::Approved)).await.unwrap();
+async fn firewall_apply_lost_api_points_to_reference_backup() {
+    let api = firewall_api()
+        .on_error("core/system/status", "timeout")
+        .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "r", "enabled": "1"}}))
+        .on(&format!("firewall/filter/set_rule/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api, true);
+    let patch = json!({"description": "r2"}).as_object().unwrap().clone();
+    let w = svc.update(KindId::FirewallRule, UUID, patch, false, &yes()).await.unwrap();
+    assert_eq!(w.reference_backup.as_ref().unwrap().file, "mem-1");
+    let out = svc.apply(KindId::FirewallRule, &yes()).await.unwrap();
     assert_eq!(out.status, "api_unreachable");
-    assert!(out.detail.contains("mem-1"));
+    assert!(out.detail.contains("de référence mem-1"), "{}", out.detail);
+    assert!(out.detail.contains("mem-2"), "la sauvegarde d'apply contient déjà le changement");
+    assert_eq!(out.reference_backup.unwrap().file, "mem-1");
+    let probes = api.paths().iter().filter(|p| p.ends_with("core/system/status")).count();
+    assert_eq!(probes, 3, "plusieurs sondes");
 }
 
 #[tokio::test]
-async fn firewall_apply_error_status_fails() {
-    let api = FakeApi::new().on("firewall/filter/apply", json!({"status": "error"}));
+async fn firewall_apply_requires_ok_status() {
+    for status in ["error", "", "pending"] {
+        let api = firewall_api().on("firewall/filter/apply", json!({"status": status}));
+        let (svc, _, _) = service(api, true);
+        let err = svc.apply(KindId::FirewallRule, &yes()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::ApplyFailed { .. }), "{status}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn firewall_apply_post_failure_still_probes_and_cites_reference() {
+    let api = firewall_api()
+        .on_error("firewall/filter/apply", "connexion coupée")
+        .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "r"}}))
+        .on(&format!("firewall/filter/toggle_rule/{UUID}/1"), json!({"result": "Enabled"}));
+    let (svc, api, _) = service(api, true);
+    svc.toggle(KindId::FirewallRule, UUID, Some(true), &yes()).await.unwrap();
+    let err = svc.apply(KindId::FirewallRule, &yes()).await.unwrap_err();
+    assert!(api.paths().last().unwrap().ends_with("core/system/status"), "sonde malgré l'échec du POST");
+    let ServiceError::ApplyFailed { reference, .. } = &err else { panic!("{err}") };
+    assert_eq!(reference.as_deref(), Some("mem-1"));
+    assert_eq!(err.to_json()["reference_backup"], "mem-1");
+    // POST en échec et API muette : api_unreachable
+    let api = firewall_api().on_error("firewall/filter/apply", "x").on_error("core/system/status", "timeout");
     let (svc, _, _) = service(api, true);
-    assert!(svc.apply(KindId::FirewallRule, &ScriptedConfirmer::new(Confirmation::Approved)).await.is_err());
+    assert_eq!(svc.apply(KindId::FirewallRule, &yes()).await.unwrap().status, "api_unreachable");
 }
 
 #[tokio::test]
@@ -323,6 +364,34 @@ async fn backup_failure_aborts_write() {
     let err = svc.create(KindId::FirewallAlias, item, false).await.unwrap_err();
     assert!(matches!(err, ServiceError::Backup(_)));
     assert!(!api.paths().iter().any(|p| p.contains("add_item")));
+}
+
+#[tokio::test]
+async fn service_control_refuses_protected_services() {
+    let (svc, api, _) = service(FakeApi::new().on("core/service/start/webgui", json!({"result": "ok"})), true);
+    let yes = yes();
+    for (name, action) in [
+        ("webgui", ServiceAction::Restart),
+        ("configd", ServiceAction::Stop),
+        ("pf", ServiceAction::Stop),
+        ("syslog-ng", ServiceAction::Restart),
+        ("openssh", ServiceAction::Stop),
+        ("login", ServiceAction::Restart),
+    ] {
+        let err = svc.service_control(name, None, action, &yes).await.unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{name}");
+    }
+    assert!(yes.asked.lock().unwrap().is_empty());
+    assert!(api.calls().is_empty());
+    svc.service_control("webgui", None, ServiceAction::Start, &yes).await.unwrap();
+}
+
+#[tokio::test]
+async fn service_control_warns_for_critical_services() {
+    let (svc, _, _) = service(FakeApi::new().on("core/service/restart/kea", json!({"result": "ok"})), true);
+    let yes = yes();
+    svc.service_control("kea", None, ServiceAction::Restart, &yes).await.unwrap();
+    assert!(yes.asked.lock().unwrap()[0].contains("ATTENTION"));
 }
 
 #[tokio::test]
@@ -448,4 +517,294 @@ async fn wireguard_orphan_peer_is_pending() {
     let v = svc.wireguard_status().await.unwrap();
     assert_eq!(v["peers"][0]["pending"], true);
     assert_eq!(v["pending_changes"][0]["public-key"], "PK");
+}
+
+fn wg_client() -> Value {
+    json!({"client": {
+        "name": "phone",
+        "psk": "OLD",
+        "enabled": "1",
+        "servers": {"s1": {"value": "wg0", "selected": 1}, "s2": {"value": "wg1", "selected": 1}, "s3": {"value": "wg2", "selected": 0}}
+    }})
+}
+
+#[tokio::test]
+async fn wireguard_client_update_keeps_servers() {
+    let api = FakeApi::new()
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on(&format!("wireguard/client/set_client/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api, true);
+    let patch = json!({"psk": "NEW"}).as_object().unwrap().clone();
+    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    assert_eq!(out.changes.len(), 1, "servers inchangé : absent du diff");
+    let body = api.calls().last().unwrap().body.clone().unwrap();
+    assert_eq!(body, json!({"client": {"psk": "NEW", "servers": "s1,s2"}}));
+    // servers explicite (tableau) : normalisé en chaîne, non écrasé
+    let patch = json!({"servers": ["s3"]}).as_object().unwrap().clone();
+    svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    assert_eq!(api.calls().last().unwrap().body.clone().unwrap(), json!({"client": {"servers": "s3"}}));
+}
+
+#[tokio::test]
+async fn update_normalizes_values_before_sending() {
+    let api = FakeApi::new()
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on(&format!("wireguard/client/set_client/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api, true);
+    let patch = json!({"enabled": false, "keepalive": 25, "tunneladdress": ["10.0.0.2/32", "fd00::2/128"]})
+        .as_object()
+        .unwrap()
+        .clone();
+    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    let body = api.calls().last().unwrap().body.clone().unwrap();
+    assert_eq!(body["client"]["enabled"], "0");
+    assert_eq!(body["client"]["keepalive"], "25");
+    assert_eq!(body["client"]["tunneladdress"], "10.0.0.2/32,fd00::2/128");
+    let enabled = out.changes.iter().find(|c| c.field == "enabled").unwrap();
+    assert_eq!(enabled.after, "0", "le diff montre exactement ce qui est envoyé");
+    let bad = json!({"name": {"nested": 1}}).as_object().unwrap().clone();
+    assert!(matches!(
+        svc.update(KindId::WireguardClient, UUID, bad, true, &yes()).await,
+        Err(ServiceError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn create_normalizes_values() {
+    let api = FakeApi::new().on("wireguard/client/add_client", json!({"result": "saved", "uuid": "n"}));
+    let (svc, api, _) = service(api, true);
+    let item = json!({"name": "p", "enabled": true, "servers": ["s1", "s2"]}).as_object().unwrap().clone();
+    svc.create(KindId::WireguardClient, item, false).await.unwrap();
+    assert_eq!(
+        api.calls().last().unwrap().body.clone().unwrap(),
+        json!({"client": {"name": "p", "enabled": "1", "servers": "s1,s2"}})
+    );
+}
+
+fn alias() -> Value {
+    json!({"alias": {
+        "name": "IOT",
+        "type": {"host": {"value": "Host(s)", "selected": 1}, "network": {"value": "Network(s)", "selected": 0}},
+        "content": {"10.0.0.1": {"value": "10.0.0.1", "selected": 1}, "10.0.0.2": {"value": "10.0.0.2", "selected": 1}}
+    }})
+}
+
+#[tokio::test]
+async fn firewall_alias_content_uses_newlines() {
+    let api = FakeApi::new()
+        .on(&format!("firewall/alias/get_item/{UUID}"), alias())
+        .on(&format!("firewall/alias/set_item/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api, true);
+    let shown = svc.get(KindId::FirewallAlias, UUID, false).await.unwrap();
+    assert_eq!(shown["content"], "10.0.0.1\n10.0.0.2");
+    // Renvoyer la valeur lue : aucun changement.
+    let same = json!({"content": shown["content"]}).as_object().unwrap().clone();
+    assert!(svc.update(KindId::FirewallAlias, UUID, same, false, &yes()).await.unwrap().changes.is_empty());
+    // Liste : jointe par retour ligne.
+    let patch = json!({"content": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]}).as_object().unwrap().clone();
+    svc.update(KindId::FirewallAlias, UUID, patch, false, &yes()).await.unwrap();
+    assert_eq!(api.calls().last().unwrap().body.clone().unwrap()["alias"]["content"], "10.0.0.1\n10.0.0.2\n10.0.0.3");
+}
+
+#[tokio::test]
+async fn masked_placeholders_are_not_written_back() {
+    let api = FakeApi::new()
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on(&format!("wireguard/client/set_client/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api, true);
+    let patch = json!({"psk": "<set>", "name": "phone2"}).as_object().unwrap().clone();
+    let out = svc.update(KindId::WireguardClient, UUID, patch, false, &yes()).await.unwrap();
+    assert_eq!(out.ignored_fields, vec!["psk"]);
+    let body = api.calls().last().unwrap().body.clone().unwrap();
+    assert!(body["client"].get("psk").is_none());
+}
+
+#[tokio::test]
+async fn dry_run_secret_always_reported_changed() {
+    let api = FakeApi::new().on(&format!("wireguard/client/get_client/{UUID}"), wg_client());
+    let (svc, _, _) = service(api, false);
+    let same = json!({"psk": "OLD"}).as_object().unwrap().clone();
+    let other = json!({"psk": "NEW"}).as_object().unwrap().clone();
+    let a = svc.update(KindId::WireguardClient, UUID, same, true, &yes()).await.unwrap();
+    let b = svc.update(KindId::WireguardClient, UUID, other, true, &yes()).await.unwrap();
+    assert_eq!(a.changes, b.changes, "pas d'oracle d'égalité");
+    assert_eq!(a.changes.len(), 1);
+}
+
+#[tokio::test]
+async fn reference_backup_spans_pending_writes_and_resets_after_apply() {
+    let api = FakeApi::new()
+        .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
+        .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}))
+        .on("kea/dhcpv4/add_reservation", json!({"result": "saved", "uuid": "n"}))
+        .on("kea/service/reconfigure", json!({"status": "ok"}));
+    let (svc, _, _) = service(api, true);
+    let patch = || json!({"description": "x"}).as_object().unwrap().clone();
+    let w1 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
+    let w2 = svc.create(KindId::KeaSubnet, patch(), false).await;
+    assert!(w2.is_err(), "pas de réponse programmée pour add_subnet");
+    let w3 = svc.create(KindId::KeaReservation, patch(), false).await.unwrap();
+    assert_eq!(w1.reference_backup.as_ref().unwrap().file, "mem-1");
+    assert_eq!(w3.backup.as_ref().unwrap().file, "mem-3");
+    assert_eq!(w3.reference_backup.as_ref().unwrap().file, "mem-1", "même service Kea : même référence");
+    let applied = svc.apply(KindId::KeaReservation, &yes()).await.unwrap();
+    assert_eq!(applied.reference_backup.unwrap().file, "mem-1");
+    let w4 = svc.update(KindId::KeaReservation, UUID, patch(), false, &yes()).await.unwrap();
+    assert_eq!(w4.reference_backup.unwrap().file, w4.backup.unwrap().file, "nouvelle référence après apply");
+}
+
+#[tokio::test]
+async fn failed_reconfigure_cites_reference_backup() {
+    let api = FakeApi::new()
+        .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
+        .on(&format!("kea/dhcpv4/set_reservation/{UUID}"), json!({"result": "saved"}))
+        .on("kea/service/reconfigure", json!({"result": "failed"}));
+    let (svc, _, _) = service(api, true);
+    let patch = json!({"description": "x"}).as_object().unwrap().clone();
+    svc.update(KindId::KeaReservation, UUID, patch, false, &yes()).await.unwrap();
+    let err = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("mem-1"), "{err}");
+    assert_eq!(err.to_json()["reference_backup"], "mem-1");
+    // la référence reste valable tant que l'apply n'a pas réussi
+    let err2 = svc.apply(KindId::KeaReservation, &yes()).await.unwrap_err();
+    assert!(err2.to_string().contains("mem-1"));
+}
+
+/// Confirmeur qui tente une écriture concurrente pendant la question : elle doit attendre le verrou.
+struct RacingConfirmer {
+    svc: Arc<OpnsenseService>,
+    blocked: Mutex<Option<bool>>,
+}
+
+#[async_trait]
+impl Confirmer for RacingConfirmer {
+    async fn confirm(&self, _message: &str) -> Confirmation {
+        let item = json!({"name": "x"}).as_object().unwrap().clone();
+        let race = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            self.svc.create(KindId::FirewallAlias, item, false),
+        )
+        .await;
+        *self.blocked.lock().unwrap() = Some(race.is_err());
+        Confirmation::Declined
+    }
+}
+
+#[tokio::test]
+async fn write_lock_is_held_during_confirmation() {
+    let api = Arc::new(
+        FakeApi::new()
+            .on("core/backup/download/this", json!(XML))
+            .on("firewall/alias/add_item", json!({"result": "saved"})),
+    );
+    let svc = Arc::new(OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    ));
+    let racer = RacingConfirmer { svc: svc.clone(), blocked: Mutex::new(None) };
+    assert!(matches!(svc.apply(KindId::FirewallRule, &racer).await, Err(ServiceError::Declined)));
+    assert_eq!(*racer.blocked.lock().unwrap(), Some(true), "l'écriture concurrente attend la décision");
+    assert!(api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn delete_host_override_warns_about_cascading_aliases() {
+    let api = FakeApi::new()
+        .on(&format!("unbound/settings/get_host_override/{UUID}"), json!({"host": {"hostname": "nas", "domain": "lan"}}))
+        .on(
+            "unbound/settings/search_host_alias",
+            json!({"rows": [{"uuid": "a1", "host": UUID}, {"uuid": "a2", "host": UUID}, {"uuid": "a3", "host": "other"}], "total": 3}),
+        );
+    let (svc, _, _) = service(api, true);
+    let no = ScriptedConfirmer::new(Confirmation::Declined);
+    let _ = svc.delete(KindId::UnboundHostOverride, UUID, &no).await;
+    let msg = no.asked.lock().unwrap()[0].clone();
+    assert!(msg.contains("2 alias") && msg.contains("cascade"), "{msg}");
+}
+
+#[tokio::test]
+async fn delete_aborts_when_object_changed_during_confirmation() {
+    struct Mutating(Arc<FakeApi>);
+    #[async_trait]
+    impl Confirmer for Mutating {
+        async fn confirm(&self, _: &str) -> Confirmation {
+            self.0.set(&format!("kea/dhcpv4/get_reservation/{UUID}"), json!({"reservation": {"hostname": "autre"}}));
+            Confirmation::Approved
+        }
+    }
+    let api = FakeApi::new()
+        .on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation())
+        .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
+    let (svc, api, backups) = service(api, true);
+    let err = svc.delete(KindId::KeaReservation, UUID, &Mutating(api.clone())).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Unexpected(_)), "{err}");
+    assert!(!api.paths().iter().any(|p| p.contains("del_")));
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn critical_updates_and_disabling_toggles_need_confirmation() {
+    let api = FakeApi::new()
+        .on(&format!("kea/dhcpv4/get_subnet/{UUID}"), json!({"subnet4": {"subnet": "10.0.3.0/24", "description": ""}}))
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on(&format!("wireguard/server/get_server/{UUID}"), json!({"server": {"name": "wg0"}}));
+    let (svc, api, _) = service(api, true);
+    let no = ScriptedConfirmer::new(Confirmation::Declined);
+    let patch = json!({"description": "LAN"}).as_object().unwrap().clone();
+    assert!(matches!(svc.update(KindId::KeaSubnet, UUID, patch, false, &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(svc.toggle(KindId::WireguardClient, UUID, Some(false), &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(svc.toggle(KindId::WireguardClient, UUID, None, &no).await, Err(ServiceError::Declined)));
+    assert!(matches!(svc.toggle(KindId::WireguardServer, UUID, Some(true), &no).await, Err(ServiceError::Declined)));
+    assert_eq!(no.asked.lock().unwrap().len(), 4);
+    assert!(api.paths().iter().all(|p| p.starts_with("GET") && !p.contains("backup")));
+    // Activer un pair ordinaire : pas de question.
+    let api = FakeApi::new()
+        .on(&format!("wireguard/client/get_client/{UUID}"), wg_client())
+        .on(&format!("wireguard/client/toggle_client/{UUID}/1"), json!({"result": "Enabled"}));
+    let (svc, _, _) = service(api, true);
+    svc.toggle(KindId::WireguardClient, UUID, Some(true), &no).await.unwrap();
+}
+
+#[tokio::test]
+async fn system_rules_are_refused_explicitly() {
+    let api = FakeApi::new()
+        .on("firewall/filter/get_rule/lockout_1", json!([]))
+        .on(
+            "firewall/filter/search_rule",
+            json!({"rows": [{"uuid": "lockout_1", "description": "anti-lockout", "is_automatic": true}], "total": 1}),
+        )
+        .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "x", "legacy": "1"}}));
+    let (svc, api, backups) = service(api, true);
+    let err = svc.toggle(KindId::FirewallRule, "lockout_1", Some(false), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("lecture seule"), "{err}");
+    let patch = json!({"description": "y"}).as_object().unwrap().clone();
+    let err = svc.update(KindId::FirewallRule, UUID, patch, true, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("lecture seule"), "{err}");
+    let err = svc.delete(KindId::FirewallRule, UUID, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("lecture seule"), "{err}");
+    assert!(backups.stored.lock().unwrap().is_empty());
+    assert!(!api.paths().iter().any(|p| p.contains("toggle_rule") || p.contains("set_rule") || p.contains("del_rule")));
+}
+
+#[tokio::test]
+async fn firewall_rule_scope_filters_then_paginates_locally() {
+    let rows: Vec<Value> = (1..=5)
+        .map(|i| json!({"uuid": format!("u{i}"), "description": format!("r{i}")}))
+        .chain([json!({"uuid": "auto", "is_automatic": true})])
+        .collect();
+    let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": rows, "total": "6"}));
+    let (svc, api, _) = service(api, false);
+    let opts = SearchOptions { page: Some(2), rows: Some(2), ..Default::default() };
+    let page = svc.search(KindId::FirewallRule, &opts).await.unwrap();
+    assert_eq!(page.total, 5);
+    assert_eq!(page.rows.iter().map(|r| r["uuid"].clone()).collect::<Vec<_>>(), vec![json!("u3"), json!("u4")]);
+    assert_eq!(page.hidden_rows, 1);
+    assert!(!page.truncated);
+    let body = api.calls()[0].body.clone().unwrap();
+    assert_eq!((body["current"].clone(), body["rowCount"].clone()), (json!(1), json!(500)));
+    // total serveur au-delà de ce qui a été chargé : signalé
+    let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": [], "total": 900}));
+    let (svc, _, _) = service(api, false);
+    assert!(svc.search(KindId::FirewallRule, &SearchOptions::default()).await.unwrap().truncated);
 }
