@@ -39,6 +39,25 @@ const DENIED_MODULES: &[&str] = &["auth"];
 const INHERITED: &[(&str, &str, &str)] = &[("kea", "leases4", "leases"), ("kea", "leases6", "leases")];
 /// Commandes GET qui génèrent ou exposent du matériel secret.
 const DENIED_COMMANDS: &[&str] = &["key_pair", "psk", "get_client_builder"];
+/// Chemins GET exclus un par un : effets de bord (rechargement de templates, sondes réseau)
+/// ou exposition de matériel secret (keytab, clés statiques, configuration générée).
+const DENIED_PATHS: &[(&str, &str, &str)] = &[
+    // configctl : rechargement de templates HAProxy
+    ("haproxy", "maintenance", "search_server"),
+    ("haproxy", "maintenance", "search_certificate_diff"),
+    // rechargement de templates + archive zip
+    ("proxy", "template", "get"),
+    ("captiveportal", "template", "get_template"),
+    // ping, résolution DNS, lecture du keytab Kerberos
+    ("proxysso", "service", "get_check_list"),
+    ("proxysso", "service", "showkeytab"),
+    // configuration nginx générée (certificats, mots de passe)
+    ("nginx", "settings", "showconfig"),
+    // clés statiques et jetons
+    ("openvpn", "instances", "get_static_key"),
+    ("telegraf", "key", "get"),
+    ("telegraf", "key", "get_key"),
+];
 
 pub struct Catalog {
     endpoints: Vec<Endpoint>,
@@ -96,6 +115,7 @@ impl Catalog {
         if DENIED_MODULES.contains(&module)
             || DENIED_CONTROLLERS.contains(&(module, controller))
             || DENIED_COMMANDS.contains(&command)
+            || DENIED_PATHS.contains(&(module, controller, command))
         {
             return Err(format!("{} est exclu (secrets ou effets de bord)", e.path()));
         }
@@ -140,6 +160,20 @@ mod tests {
         // POST uniquement
         assert!(c.is_safe_read("core", "system", "reboot").is_err());
         assert!(c.is_safe_read("nope", "nope", "get").is_err());
+    }
+
+    #[test]
+    fn denied_paths_are_refused_and_exist() {
+        let c = Catalog::embedded();
+        for (m, ctl, cmd) in DENIED_PATHS {
+            // le chemin existe et serait sinon accepté comme lecture
+            assert!(c.lookup(m, ctl, cmd).is_some(), "{m}/{ctl}/{cmd} absent du catalogue");
+            let err = c.is_safe_read(m, ctl, cmd).unwrap_err();
+            assert!(err.contains("exclu"), "{m}/{ctl}/{cmd}: {err}");
+        }
+        // les lectures voisines restent permises
+        assert!(c.is_safe_read("haproxy", "settings", "search_servers").is_ok());
+        assert!(c.is_safe_read("openvpn", "instances", "search_static_key").is_ok());
     }
 
     #[test]

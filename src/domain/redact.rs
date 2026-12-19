@@ -1,6 +1,8 @@
 //! Masquage des secrets côté serveur (P2) : rien de sensible ne sort vers l'agent.
 use serde_json::{Map, Value};
 
+use crate::opnsense::ApiError;
+
 pub const SET: &str = "<set>";
 pub const EMPTY: &str = "<empty>";
 
@@ -13,28 +15,58 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "password",
     "passwd",
     "secret",
-    "apikey",
-    "api_key",
     "token",
     "passphrase",
     "prv",
     "crt",
     "certificate",
-    "authkey",
-    "shared_key",
-    "sharedkey",
     "seed",
     "community",
     "bindpw",
-    "enckey",
-    "setupkey",
     "otp",
+    "hash",
+    "hmac",
+    "salt",
+    "credential",
 ];
 
 /// Noms exacts considérés comme secrets.
-const SECRET_EXACT: &[&str] = &["key", "cert", "pass", "pwd"];
+const SECRET_EXACT: &[&str] = &["cert", "pwd"];
+
+/// Tout nom contenant ce fragment est secret (dns_cf_key, auth_key, tsig_key, apikey…), sauf liste blanche.
+const KEY_FRAGMENT: &str = "key";
+
+/// Fragments contenant « key » mais désignant des métadonnées non secrètes.
+/// Ils sont retirés du nom avant la recherche de `key`.
+const KEY_ALLOWLIST: &[&str] = &[
+    "keepalive",
+    "keytype",
+    "key_type",
+    "keysize",
+    "key_size",
+    "keylength",
+    "key_length",
+    "keyusage",
+    "key_usage",
+    "keyexchange",
+    "key_exchange",
+    "keyingtries",
+    "rekey",
+    "keyword",
+    "keyname",
+    "key_name",
+    "keyalg",
+    "key_alg",
+];
+
+/// Suffixe secret (basicauthpass, smtp_pass…), hors exceptions.
+const PASS_SUFFIX: &str = "pass";
+const PASS_ALLOWLIST: &[&str] = &["bypass", "compass"];
 
 const PUBLIC_KEY_FRAGMENTS: &[&str] = &["pubkey", "public_key", "public-key", "publickey"];
+
+/// Début de « -----BEGIN » encodé en base64 (PEM ré-encodé, ex. certificats OPNsense).
+const PEM_BASE64: &str = "LS0tLS1CRUdJTi";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Redactor {
@@ -46,15 +78,23 @@ impl Redactor {
         Self { redact_pubkeys }
     }
 
+    fn is_public_key_field(name: &str) -> bool {
+        PUBLIC_KEY_FRAGMENTS.iter().any(|f| name.contains(f))
+    }
+
     pub fn is_secret_field(&self, name: &str) -> bool {
         let n = name.to_ascii_lowercase();
-        if self.redact_pubkeys && PUBLIC_KEY_FRAGMENTS.iter().any(|f| n.contains(f)) {
+        if Self::is_public_key_field(&n) {
+            return self.redact_pubkeys;
+        }
+        if SECRET_EXACT.contains(&n.as_str()) || SECRET_FRAGMENTS.iter().any(|f| n.contains(f)) {
             return true;
         }
-        if PUBLIC_KEY_FRAGMENTS.iter().any(|f| n.contains(f)) {
-            return false;
+        if n.ends_with(PASS_SUFFIX) && !PASS_ALLOWLIST.iter().any(|a| n.ends_with(a)) {
+            return true;
         }
-        SECRET_EXACT.contains(&n.as_str()) || SECRET_FRAGMENTS.iter().any(|f| n.contains(f))
+        let stripped = KEY_ALLOWLIST.iter().fold(n, |acc, a| acc.replace(a, "_"));
+        stripped.contains(KEY_FRAGMENT)
     }
 
     /// Copie masquée d'une valeur JSON.
@@ -70,10 +110,27 @@ impl Redactor {
     fn redact_map(&self, map: &Map<String, Value>) -> Map<String, Value> {
         map.iter()
             .map(|(k, v)| {
-                let v = if self.is_secret_field(k) { Value::String(mask(v).into()) } else { self.redact(v) };
+                let v = if self.is_secret_field(k) {
+                    Value::String(mask(v).into())
+                } else if Self::is_public_key_field(&k.to_ascii_lowercase()) {
+                    // Clé publique explicitement nommée : ne pas la confondre avec une clé privée (même format).
+                    v.clone()
+                } else {
+                    self.redact(v)
+                };
                 (k.clone(), v)
             })
             .collect()
+    }
+
+    /// Masque le matériel cryptographique reconnaissable dans un texte libre (messages d'erreur OPNsense).
+    pub fn redact_text(&self, text: &str) -> String {
+        redact_base64_tokens(&redact_pem_blocks(text))
+    }
+
+    /// Erreur OPNsense dont les messages et validations ont été masqués.
+    pub fn redact_error(&self, err: ApiError) -> ApiError {
+        err.map_text(|s| self.redact_text(s))
     }
 }
 
@@ -94,18 +151,89 @@ fn is_unselected_options(o: &Map<String, Value>) -> bool {
     o.values().all(|opt| opt.get("selected").is_some_and(|s| s == 0 || s == false))
 }
 
-/// Matériel cryptographique reconnaissable quel que soit le nom du champ (PEM).
+/// Matériel cryptographique reconnaissable quel que soit le nom du champ :
+/// PEM en clair ou ré-encodé en base64, clé de 32 octets en base64 (WireGuard).
 fn looks_like_key_material(s: &str) -> bool {
+    if s.contains(PEM_BASE64) || is_base64_key32(s.trim()) {
+        return true;
+    }
     let Some(pos) = s.find("-----BEGIN ") else { return false };
     let header = s[pos..].lines().next().unwrap_or_default().to_ascii_uppercase();
     header.contains("KEY") || header.contains("CERTIFICATE")
 }
 
+fn is_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '+' || c == '/'
+}
+
+/// 32 octets encodés en base64 : 43 caractères puis `=` (format des clés WireGuard).
+fn is_base64_key32(s: &str) -> bool {
+    s.len() == 44 && s.ends_with('=') && s[..43].chars().all(is_base64_char)
+}
+
+/// Remplace chaque bloc `-----BEGIN …-----END …-----` (ou jusqu'à la fin s'il n'est pas fermé).
+fn redact_pem_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..start]);
+        out.push_str(SET);
+        let after = &rest[start..];
+        rest = match after.find("-----END ") {
+            Some(end) => {
+                let tail = &after[end + "-----END ".len()..];
+                match tail.find("-----") {
+                    Some(close) => &tail[close + 5..],
+                    None => "",
+                }
+            }
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remplace les jetons base64 ressemblant à une clé (32 octets) ou à un PEM encodé.
+fn redact_base64_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if is_base64_key32(token) || token.contains(PEM_BASE64) {
+            out.push_str(SET);
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in text.chars() {
+        let padding = token.chars().rev().take_while(|&p| p == '=').count();
+        // Le padding `=` (2 au plus) ne s'ajoute qu'après des caractères base64 et clôt le jeton.
+        let extends = if c == '=' { !token.is_empty() && padding < 2 } else { is_base64_char(c) && padding == 0 };
+        if extends {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            if is_base64_char(c) {
+                token.push(c);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde_json::json;
 
     use super::*;
+
+    const WG_KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
 
     #[test]
     fn masks_common_secrets() {
@@ -143,6 +271,7 @@ mod tests {
     fn pubkeys_optional() {
         let r = Redactor::new(true);
         assert_eq!(r.redact(&json!({"pubkey": "PUB="})), json!({"pubkey": SET}));
+        assert_eq!(r.redact(&json!({"serverpubkey": WG_KEY})), json!({"serverpubkey": SET}));
     }
 
     #[test]
@@ -156,12 +285,123 @@ mod tests {
     #[test]
     fn does_not_mask_innocent_fields() {
         let r = Redactor::default();
-        for f in ["description", "hostname", "hw_address", "keepalive", "monkey", "provider", "endpoint"] {
+        for f in [
+            "description",
+            "hostname",
+            "hw_address",
+            "keepalive",
+            "persistent_keepalive",
+            "provider",
+            "endpoint",
+            "keytype",
+            "key_type",
+            "keysize",
+            "keyexchange",
+            "rekey_time",
+            "keyingtries",
+            "pubkey",
+            "serverpubkey",
+            "public_key",
+            "bypass",
+            "action",
+            "default",
+        ] {
             assert!(!r.is_secret_field(f), "{f}");
         }
-        for f in ["key", "PSK", "ldap_password", "tls_crt", "prv", "client_secret", "otp_seed", "community", "bindpw"] {
+    }
+
+    #[test]
+    fn masks_secret_field_names() {
+        let r = Redactor::default();
+        for f in [
+            "key",
+            "Key",
+            "PSK",
+            "ldap_password",
+            "tls_crt",
+            "prv",
+            "client_secret",
+            "otp_seed",
+            "community",
+            "bindpw",
+            // trous signalés par l'audit
+            "dns_cf_key",
+            "auth_key",
+            "tsig_key",
+            "apikey",
+            "api_key",
+            "authkey",
+            "setupkey",
+            "enckey",
+            "basicauthpass",
+            "pass",
+            "smtp_pass",
+            "pwd",
+            "cert",
+            "password_hash",
+            "hmac",
+            "salt",
+            "credentials",
+            "keytab",
+        ] {
             assert!(r.is_secret_field(f), "{f}");
         }
+    }
+
+    #[test]
+    fn content_detection_masks_wireguard_keys_and_base64_pem() {
+        let r = Redactor::default();
+        let out = r.redact(&json!({
+            "descr": WG_KEY,
+            "blob": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t",
+            "short": "abc=",
+            "almost": "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmkA"
+        }));
+        assert_eq!(
+            out,
+            json!({"descr": SET, "blob": SET, "short": "abc=", "almost": "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmkA"})
+        );
+    }
+
+    #[test]
+    fn named_public_key_is_not_mistaken_for_private() {
+        let r = Redactor::default();
+        assert_eq!(r.redact(&json!({"pubkey": WG_KEY})), json!({"pubkey": WG_KEY}));
+        assert_eq!(
+            r.redact(&json!({"rows": [{"pubkey": WG_KEY, "psk": WG_KEY}]})),
+            json!({"rows": [{"pubkey": WG_KEY, "psk": SET}]})
+        );
+    }
+
+    #[test]
+    fn redact_text_masks_keys_in_free_text() {
+        let r = Redactor::default();
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----";
+        assert_eq!(r.redact_text(&format!("bad value: {pem} end")), format!("bad value: {SET} end"));
+        assert_eq!(r.redact_text("x -----BEGIN RSA PRIVATE KEY-----\nMIIB"), format!("x {SET}"));
+        assert_eq!(r.redact_text(&format!("psk={WG_KEY}, ok")), format!("psk={SET}, ok"));
+        assert_eq!(r.redact_text("cert LS0tLS1CRUdJTiBDRVJU== bad"), format!("cert {SET} bad"));
+        let plain = "A valid MAC address is required (aa:bb:cc:dd:ee:ff).";
+        assert_eq!(r.redact_text(plain), plain);
+    }
+
+    #[test]
+    fn redact_error_scrubs_messages_and_validations() {
+        let r = Redactor::default();
+        let http = ApiError::Http { status: 500, message: format!("invalid key {WG_KEY}") };
+        assert_eq!(r.redact_error(http).to_string(), format!("OPNsense a répondu HTTP 500: invalid key {SET}"));
+
+        let mut validations = BTreeMap::new();
+        validations.insert("client.psk".to_string(), format!("{WG_KEY} is not valid"));
+        validations.insert("client.name".to_string(), "required".to_string());
+        let err = r.redact_error(ApiError::Rejected { result: "failed".into(), validations });
+        let json = err.to_json();
+        assert_eq!(json["validations"]["client.psk"], format!("{SET} is not valid"));
+        assert_eq!(json["validations"]["client.name"], "required");
+        assert!(!json.to_string().contains(WG_KEY));
+
+        let t = r.redact_error(ApiError::Transport(format!("tls: {WG_KEY}")));
+        assert!(!t.to_string().contains(WG_KEY));
     }
 
     #[test]

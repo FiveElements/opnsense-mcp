@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{PeerConfirmer, prompts, resources};
 use crate::{
     app::{Confirmer, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError, confirm::AlwaysApprove},
-    domain::{catalog::Catalog, kinds::KindId},
+    domain::{catalog::Catalog, kinds::KindId, redact::Redactor},
 };
 
 // ---------- paramètres des outils ----------
@@ -131,12 +131,23 @@ pub struct OpnsenseMcp {
     prompt_router: PromptRouter<Self>,
 }
 
+/// Masque le matériel secret des messages d'erreur OPNsense (journal et réponse à l'agent).
+fn scrub(e: ServiceError) -> ServiceError {
+    let r = Redactor::default();
+    match e {
+        ServiceError::Api(api) => ServiceError::Api(r.redact_error(api)),
+        ServiceError::Unexpected(m) => ServiceError::Unexpected(r.redact_text(&m)),
+        other => other,
+    }
+}
+
 fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
     Ok(match result {
         Ok(v) => CallToolResult::structured(
             serde_json::to_value(v).map_err(|e| McpError::internal_error(e.to_string(), None))?,
         ),
         Err(e) => {
+            let e = scrub(e);
             tracing::info!(error = %e, "opération refusée ou en échec");
             CallToolResult::structured_error(e.to_json())
         }
@@ -382,12 +393,34 @@ impl ServerHandler for OpnsenseMcp {
         let uri = request.uri.clone();
         match resources::read(&self.svc, &uri).await {
             None => Err(McpError::resource_not_found("resource inconnue", Some(json!({ "uri": uri })))),
-            Some(Err(e)) => Err(McpError::internal_error(e.to_string(), Some(e.to_json()))),
+            Some(Err(e)) => {
+                let e = scrub(e);
+                Err(McpError::internal_error(e.to_string(), Some(e.to_json())))
+            }
             Some(Ok(v)) => {
                 let text = serde_json::to_string(&v).map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type("application/json")])
                     .into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::opnsense::ApiError;
+
+    #[test]
+    fn errors_are_scrubbed_before_logging_and_reply() {
+        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let validations = BTreeMap::from([("client.psk".to_string(), format!("{key} invalide"))]);
+        let err = ServiceError::Api(ApiError::Rejected { result: "failed".into(), validations });
+        let out = respond::<Value>(Err(err)).unwrap();
+        let text = serde_json::to_string(&out).unwrap();
+        assert!(!text.contains(key), "{text}");
+        assert!(text.contains("<set> invalide"), "{text}");
     }
 }

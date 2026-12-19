@@ -34,6 +34,21 @@ fn rejected_message(result: &str, validations: &BTreeMap<String, String>) -> Str
 }
 
 impl ApiError {
+    /// Applique `f` à chaque texte libre de l'erreur (messages, validations) ; sert au masquage des secrets.
+    pub fn map_text(self, f: impl Fn(&str) -> String) -> ApiError {
+        match self {
+            ApiError::Transport(m) => ApiError::Transport(f(&m)),
+            ApiError::Unauthorized(s) => ApiError::Unauthorized(s),
+            ApiError::Http { status, message } => ApiError::Http { status, message: f(&message) },
+            ApiError::Decode(m) => ApiError::Decode(f(&m)),
+            ApiError::Rejected { result, validations } => ApiError::Rejected {
+                result: f(&result),
+                validations: validations.into_iter().map(|(k, v)| (f(&k), f(&v))).collect(),
+            },
+            ApiError::InvalidPath(m) => ApiError::InvalidPath(f(&m)),
+        }
+    }
+
     /// Représentation structurée pour le client MCP.
     pub fn to_json(&self) -> Value {
         match self {

@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use super::ApiError;
 
+/// Champs portant un message d'échec global, par ordre de préférence.
+const MESSAGE_FIELDS: &[&str] = &["status_msg", "message", "errorMessage", "errorTitle"];
+
 /// Valide une réponse JSON : `Err(Rejected)` si elle décrit un échec.
 pub fn check(value: &Value) -> Result<(), ApiError> {
     let Some(obj) = value.as_object() else { return Ok(()) };
@@ -19,6 +22,13 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
     let failed_status = matches!(status.as_deref(), Some("failed"));
 
     if failed_result || failed_status || !validations.is_empty() {
+        let mut validations = validations;
+        // Message global éventuel (status_msg, message, errorTitle) : seule explication fournie par certains contrôleurs.
+        if let Some(msg) =
+            MESSAGE_FIELDS.iter().find_map(|f| obj.get(*f).and_then(Value::as_str)).filter(|m| !m.trim().is_empty())
+        {
+            validations.entry("_message".into()).or_insert_with(|| msg.to_owned());
+        }
         return Err(ApiError::Rejected { result: result.or(status).unwrap_or_else(|| "failed".into()), validations });
     }
     Ok(())
@@ -102,6 +112,16 @@ mod tests {
     fn validations_without_result_are_failures() {
         let err = check(&json!({"validations": {"alias.name": "exists"}})).unwrap_err();
         assert!(matches!(err, ApiError::Rejected { .. }));
+    }
+
+    #[test]
+    fn failure_keeps_global_message() {
+        let err = check(&json!({"status": "failed", "status_msg": "template error"})).unwrap_err();
+        let ApiError::Rejected { validations, .. } = &err else { panic!("{err:?}") };
+        assert_eq!(validations["_message"], "template error");
+        assert!(err.to_string().contains("template error"));
+        // pas de message parasite sur un succès
+        assert!(check(&json!({"result": "saved", "message": "ok"})).is_ok());
     }
 
     #[test]
