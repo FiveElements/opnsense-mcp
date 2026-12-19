@@ -119,6 +119,12 @@ impl ServiceAction {
 }
 
 const MAX_ROWS: u64 = 500;
+/// Lignes demandées par requête de recherche : OPNsense 26.7 sert un corps chunked corrompu au-delà
+/// d'environ 64 Ko (constaté sur filter/search_rule avec rowCount=500), donc on pagine côté serveur par 50.
+const FETCH_CHUNK: u64 = 50;
+/// Colonnes de recherche sans intérêt pour un agent (tri, compteurs), retirées hors `full`.
+const NOISE_PREFIXES: &[&str] = &["sort_", "in_block_", "in_pass_", "out_block_", "out_pass_"];
+const NOISE_FIELDS: &[&str] = &["eval_match"];
 
 /// Services dont l'arrêt/redémarrage peut couper l'accès d'administration ou la journalisation.
 const PROTECTED_SERVICES: &[&str] = &["webgui", "configd", "pf", "filter", "openssh", "sshd", "login"];
@@ -172,16 +178,10 @@ impl OpnsenseService {
         // Filtrage par scope : on charge jusqu'à 500 lignes, on filtre, puis on pagine localement
         // (filtrer une page serveur fausserait total et pagination).
         let scoped = scope != RuleScope::All;
-        let (req_page, req_rows) = if scoped { (1, MAX_ROWS) } else { (page, rows_per_page) };
-        let body = json!({
-            "current": req_page,
-            "rowCount": req_rows,
-            "searchPhrase": opts.phrase.as_deref().unwrap_or_default(),
-            "sort": {},
-        });
-        let resp = self.api.post(&spec.search_path(), Some(&body)).await?;
-        let all: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-        let server_total = read_total(&resp).unwrap_or(all.len() as u64);
+        let (offset, count) =
+            if scoped { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
+        let (all, server_total) =
+            self.fetch_rows(&spec.search_path(), opts.phrase.as_deref().unwrap_or_default(), offset, count).await?;
         let kept: Vec<&Value> = all
             .iter()
             .filter(|r| match scope {
@@ -208,10 +208,56 @@ impl OpnsenseService {
                 {
                     o.insert("read_only".into(), Value::Bool(true));
                 }
-                if opts.full { r } else { item::compact(&r) }
+                if opts.full {
+                    r
+                } else {
+                    if let Some(o) = r.as_object_mut() {
+                        o.retain(|k, _| {
+                            !NOISE_FIELDS.contains(&k.as_str()) && !NOISE_PREFIXES.iter().any(|p| k.starts_with(p))
+                        });
+                    }
+                    item::compact(&r)
+                }
             })
             .collect();
         Ok(SearchPage { kind: spec.id, rows, total, page, rows_per_page, hidden_rows: hidden, truncated })
+    }
+
+    /// Lignes `[offset, offset + count)` d'une recherche, chargées par pages serveur de `FETCH_CHUNK`.
+    /// Renvoie aussi le total annoncé par OPNsense.
+    async fn fetch_rows(
+        &self,
+        path: &ApiPath,
+        phrase: &str,
+        offset: u64,
+        count: u64,
+    ) -> Result<(Vec<Value>, u64), ServiceError> {
+        let mut rows = Vec::new();
+        let mut total = None;
+        let first = offset / FETCH_CHUNK;
+        let last = (offset + count.max(1) - 1) / FETCH_CHUNK;
+        let mut fetched = first * FETCH_CHUNK;
+        for server_page in first..=last {
+            let body = json!({
+                "current": server_page + 1,
+                "rowCount": FETCH_CHUNK,
+                "searchPhrase": phrase,
+                "sort": {},
+            });
+            let resp = self.api.post(path, Some(&body)).await?;
+            let chunk: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+            let n = chunk.len() as u64;
+            fetched += n;
+            total = total.or_else(|| read_total(&resp));
+            rows.extend(chunk);
+            if n < FETCH_CHUNK || total.is_some_and(|t| fetched >= t) {
+                break;
+            }
+        }
+        let skip = usize::try_from(offset % FETCH_CHUNK).unwrap_or(usize::MAX);
+        let take = usize::try_from(count).unwrap_or(usize::MAX);
+        let total = total.unwrap_or(fetched);
+        Ok((rows.into_iter().skip(skip).take(take).collect(), total))
     }
 
     /// Objet par uuid, champs « select » aplatis (sauf `raw`) et secrets masqués.

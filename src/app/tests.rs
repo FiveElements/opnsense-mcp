@@ -64,7 +64,25 @@ async fn search_posts_paging_and_redacts_rows() {
     assert_eq!(page.rows_per_page, 500, "borné");
     let call = &api.calls()[0];
     assert_eq!(call.body.as_ref().unwrap()["searchPhrase"], "pho");
-    assert_eq!(call.body.as_ref().unwrap()["rowCount"], 500);
+    assert_eq!(
+        call.body.as_ref().unwrap()["rowCount"],
+        50,
+        "jamais plus de 50 lignes par requête (bug chunked > 64 Ko)"
+    );
+}
+
+#[tokio::test]
+async fn search_fetches_large_pages_in_chunks_of_50() {
+    let rows: Vec<Value> =
+        (0..50).map(|i| json!({"uuid": format!("u{i}"), "sort_address": 1, "eval_match": 0})).collect();
+    let api = FakeApi::new().on("kea/leases4/search", json!({"rows": rows, "total": 120}));
+    let (svc, api, _) = service(api, false);
+    let page = svc.search(KindId::KeaLease, &SearchOptions { rows: Some(120), ..Default::default() }).await.unwrap();
+    let pages: Vec<Value> = api.calls().iter().map(|c| c.body.clone().unwrap()["current"].clone()).collect();
+    assert_eq!(pages, vec![json!(1), json!(2), json!(3)]);
+    assert!(api.calls().iter().all(|c| c.body.as_ref().unwrap()["rowCount"] == 50));
+    assert_eq!(page.total, 120);
+    assert_eq!(page.rows[0], json!({"uuid": "u0"}), "colonnes de tri et compteurs retirées hors full");
 }
 
 #[tokio::test]
@@ -802,7 +820,7 @@ async fn firewall_rule_scope_filters_then_paginates_locally() {
     assert_eq!(page.hidden_rows, 1);
     assert!(!page.truncated);
     let body = api.calls()[0].body.clone().unwrap();
-    assert_eq!((body["current"].clone(), body["rowCount"].clone()), (json!(1), json!(500)));
+    assert_eq!((body["current"].clone(), body["rowCount"].clone()), (json!(1), json!(50)));
     // total serveur au-delà de ce qui a été chargé : signalé
     let api = FakeApi::new().on("firewall/filter/search_rule", json!({"rows": [], "total": 900}));
     let (svc, _, _) = service(api, false);

@@ -8,7 +8,7 @@ pub enum ServiceError {
     Api(#[from] ApiError),
     #[error("sauvegarde préalable impossible, écriture annulée: {0}")]
     Backup(#[from] BackupError),
-    #[error("écritures désactivées : relancer le serveur avec OPNSENSE_ALLOW_WRITES=1")]
+    #[error("écritures désactivées : relancer le serveur avec OPNSENSE_ALLOW_WRITES=true (ou 1)")]
     WritesDisabled,
     #[error("le type {0} est en lecture seule")]
     ReadOnlyKind(&'static str),
