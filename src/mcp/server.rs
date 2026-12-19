@@ -21,16 +21,33 @@ use crate::{
 };
 
 // ---------- paramètres des outils ----------
+//
+// Tous les arguments refusent les champs inconnus (faute de frappe d'agent = erreur explicite, pas un
+// paramètre ignoré) et déclarent leurs bornes dans le schéma ; les bornes sont aussi vérifiées ici,
+// car le client n'est pas tenu de valider le schéma.
+
+/// Lignes par page maximales d'une recherche.
+const MAX_ROWS: u64 = 500;
+/// Résultats maximaux de find_endpoints.
+const MAX_ENDPOINTS: usize = 500;
+/// uuid OPNsense (objets modifiables).
+const UUID_PATTERN: &str = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+/// Identifiant en lecture (uuid, ou identifiant d'une règle automatique).
+const ID_PATTERN: &str = "^[A-Za-z0-9._:@-]{1,128}$";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Type d'objet
+    /// Type d'objet (voir list_kinds), ex. kea.reservation
     pub kind: KindId,
     /// Filtre texte (searchPhrase OPNsense)
+    #[schemars(length(max = 200))]
     pub phrase: Option<String>,
-    /// Page (1 par défaut)
+    /// Page, à partir de 1 (1 par défaut)
+    #[schemars(range(min = 1))]
     pub page: Option<u64>,
-    /// Lignes par page (50 par défaut, 500 max)
+    /// Lignes par page, de 1 à 500 (50 par défaut)
+    #[schemars(range(min = 1, max = 500))]
     pub rows: Option<u64>,
     /// Garde les champs vides (omis par défaut)
     #[serde(default)]
@@ -40,8 +57,12 @@ pub struct SearchArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetArgs {
+    /// Type d'objet (voir list_kinds)
     pub kind: KindId,
+    /// uuid de l'objet (colonne uuid de search)
+    #[schemars(regex(pattern = ID_PATTERN))]
     pub uuid: String,
     /// Renvoie la forme brute OPNsense (options de select détaillées)
     #[serde(default)]
@@ -49,7 +70,9 @@ pub struct GetArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateArgs {
+    /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
     /// Champs de l'objet (sans l'enveloppe, ex. {"hostname": "tv", "hw_address": "..."}). Selects : clés séparées par des virgules.
     pub item: JsonObject,
@@ -59,8 +82,12 @@ pub struct CreateArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateArgs {
+    /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
+    /// uuid de l'objet à modifier
+    #[schemars(regex(pattern = UUID_PATTERN))]
     pub uuid: String,
     /// Champs à modifier uniquement (patch partiel)
     pub item: JsonObject,
@@ -70,47 +97,93 @@ pub struct UpdateArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UuidArgs {
+    /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
+    /// uuid de l'objet
+    #[schemars(regex(pattern = UUID_PATTERN))]
     pub uuid: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ToggleArgs {
+    /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
+    /// uuid de l'objet
+    #[schemars(regex(pattern = UUID_PATTERN))]
     pub uuid: String,
     /// État cible ; omis = bascule
     pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KindArgs {
+    /// Type d'objet dont le module est appliqué (voir list_kinds)
     pub kind: KindId,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceControlArgs {
     /// Nom du service (champ name de service_status ; « openvpn/1 » accepté)
+    #[schemars(length(min = 1, max = 128))]
     pub name: String,
     /// Instance éventuelle (champ instance de service_status)
+    #[schemars(length(max = 128))]
     pub instance: Option<String>,
+    /// start, stop ou restart (stop et restart demandent une confirmation de l'utilisateur)
     pub action: ServiceAction,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FindEndpointsArgs {
     /// Module exact (ex. kea, firewall, unbound)
+    #[schemars(length(max = 64))]
     pub module: Option<String>,
     /// Mot-clé contenu dans le chemin
+    #[schemars(length(max = 128))]
     pub query: Option<String>,
-    /// Nombre maximal de résultats (100 par défaut)
+    /// Nombre maximal de résultats, de 1 à 500 (100 par défaut)
+    #[schemars(range(min = 1, max = 500))]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApiGetArgs {
     /// Chemin module/controller/command[/args], ex. "routes/gateway/status"
+    #[schemars(length(min = 1, max = 512))]
     pub path: String,
+}
+
+/// uuid au format OPNsense (8-4-4-4-12 hexadécimal).
+fn is_uuid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Refus d'arguments renvoyé en `isError` (l'agent peut se corriger), pas en erreur de protocole.
+fn invalid(msg: impl Into<String>) -> Result<CallToolResult, McpError> {
+    respond::<Value>(Err(ServiceError::InvalidInput(msg.into())))
+}
+
+fn check_uuid(uuid: &str) -> Result<(), Result<CallToolResult, McpError>> {
+    if is_uuid(uuid) { Ok(()) } else { Err(invalid(format!("uuid attendu (8-4-4-4-12 hexadécimal), reçu {uuid:?}"))) }
+}
+
+fn check_search(a: &SearchArgs) -> Result<(), Result<CallToolResult, McpError>> {
+    if a.page == Some(0) {
+        return Err(invalid("page commence à 1"));
+    }
+    if let Some(r) = a.rows.filter(|r| !(1..=MAX_ROWS).contains(r)) {
+        return Err(invalid(format!("rows doit être entre 1 et {MAX_ROWS} (reçu {r})")));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -148,7 +221,8 @@ fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResu
         ),
         Err(e) => {
             let e = scrub(e);
-            tracing::info!(error = %e, "opération refusée ou en échec");
+            // debug : le message peut reprendre des données renvoyées par OPNsense (validations, corps d'erreur).
+            tracing::debug!(error = %e, "opération refusée ou en échec");
             CallToolResult::structured_error(e.to_json())
         }
     })
@@ -177,6 +251,9 @@ impl OpnsenseMcp {
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
+        if let Err(r) = check_search(&a) {
+            return r;
+        }
         let opts = SearchOptions {
             phrase: a.phrase,
             page: a.page,
@@ -217,12 +294,15 @@ impl OpnsenseMcp {
         ctx: RequestContext<RoleServer>,
         Parameters(a): Parameters<UpdateArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(r) = check_uuid(&a.uuid) {
+            return r;
+        }
         let confirmer = self.confirmer(&ctx);
         respond(self.svc.update(a.kind, &a.uuid, a.item, a.dry_run, confirmer.as_ref()).await)
     }
 
     #[tool(
-        description = "Supprime un objet après confirmation explicite de l'utilisateur (élicitation). Sauvegarde automatique avant suppression.",
+        description = "Supprime un objet après confirmation explicite de l'utilisateur humain (élicitation ; l'agent ne peut pas confirmer à sa place). Sauvegarde automatique avant suppression ; actif après apply.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn delete(
@@ -230,6 +310,9 @@ impl OpnsenseMcp {
         ctx: RequestContext<RoleServer>,
         Parameters(a): Parameters<UuidArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(r) = check_uuid(&a.uuid) {
+            return r;
+        }
         let confirmer = self.confirmer(&ctx);
         respond(self.svc.delete(a.kind, &a.uuid, confirmer.as_ref()).await)
     }
@@ -243,13 +326,17 @@ impl OpnsenseMcp {
         ctx: RequestContext<RoleServer>,
         Parameters(a): Parameters<ToggleArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(r) = check_uuid(&a.uuid) {
+            return r;
+        }
         let confirmer = self.confirmer(&ctx);
         respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, confirmer.as_ref()).await)
     }
 
     #[tool(
-        description = "Applique les modifications en attente d'un type (reconfigure du service). Pour firewall.rule : confirmation utilisateur, sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x). Unbound et pare-feu demandent une confirmation.",
-        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain pour les types marqués apply_needs_confirmation dans list_kinds : règles et alias du pare-feu, Unbound, Kea (redémarrage complet du DHCP) et WireGuard (tunnels renégociés). Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x).",
+        // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn apply(
         &self,
@@ -269,7 +356,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Démarre, arrête ou redémarre un service. stop/restart demandent une confirmation utilisateur.",
+        description = "Démarre, arrête ou redémarre un service. stop et restart demandent une confirmation de l'utilisateur humain.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn service_control(
@@ -302,8 +389,12 @@ impl OpnsenseMcp {
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn find_endpoints(&self, Parameters(a): Parameters<FindEndpointsArgs>) -> Result<CallToolResult, McpError> {
+        let limit = a.limit.unwrap_or(100);
+        if !(1..=MAX_ENDPOINTS).contains(&limit) {
+            return invalid(format!("limit doit être entre 1 et {MAX_ENDPOINTS} (reçu {limit})"));
+        }
         let hits: Vec<EndpointView> = Catalog::embedded()
-            .find(a.module.as_deref(), a.query.as_deref(), a.limit.unwrap_or(100).min(500))
+            .find(a.module.as_deref(), a.query.as_deref(), limit)
             .into_iter()
             .map(|e| EndpointView { verb: &e.verb, path: e.path(), params: &e.params })
             .collect();
@@ -360,8 +451,11 @@ impl OpnsenseMcp {
 
 const INSTRUCTIONS: &str = "Administration d'OPNsense. Flux type : search(kind) → get(kind, uuid) → create/update (dry_run d'abord) → apply(kind). \
 Les écritures ne sont actives qu'après apply ; une sauvegarde de configuration est prise localement avant chaque écriture. \
-Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés. Les suppressions, l'apply du pare-feu et d'Unbound, \
-et l'arrêt de services demandent une confirmation à l'utilisateur humain. En cas d'échec, les validations OPNsense sont renvoyées champ par champ.";
+apply(kind) applique tout ce qui est en attente dans le module, pas seulement la dernière écriture. \
+Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés. Demandent une confirmation à l'utilisateur humain, \
+que l'agent ne peut pas donner à sa place : les suppressions, l'apply des règles et alias du pare-feu, d'Unbound, de Kea et de WireGuard \
+(voir apply_needs_confirmation dans list_kinds), ainsi que l'arrêt et le redémarrage de services. \
+En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un argument invalide est signalé en erreur d'outil.";
 
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]

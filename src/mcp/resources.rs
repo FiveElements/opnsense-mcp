@@ -25,8 +25,15 @@ pub const RESOURCES: &[ResourceDef] = &[
         name: "wireguard",
         description: "Pairs WireGuard et derniers handshakes",
     },
-    ResourceDef { uri: "opnsense://kea/leases", name: "kea-leases", description: "Baux DHCPv4 Kea actifs" },
+    ResourceDef {
+        uri: "opnsense://kea/leases",
+        name: "kea-leases",
+        description: "Baux DHCPv4 Kea actifs (500 au plus ; truncated=true au-delà : utiliser search kea.lease)",
+    },
 ];
+
+/// Baux renvoyés au plus par la resource `opnsense://kea/leases`.
+const LEASES_MAX: u64 = 500;
 
 pub fn kinds_overview() -> Value {
     let kinds: Vec<Value> = KindId::ALL
@@ -54,11 +61,13 @@ pub async fn read(svc: &OpnsenseService, uri: &str) -> Option<Result<Value, Serv
         "opnsense://status/services" => svc.services().await,
         "opnsense://status/wireguard" => svc.wireguard_status().await,
         "opnsense://kea/leases" => {
-            let opts = SearchOptions { rows: Some(500), ..Default::default() };
-            match svc.search(KindId::KeaLease, &opts).await {
-                Ok(p) => serde_json::to_value(p).map_err(|e| ServiceError::Unexpected(e.to_string())),
-                Err(e) => Err(e),
-            }
+            let opts = SearchOptions { rows: Some(LEASES_MAX), ..Default::default() };
+            svc.search(KindId::KeaLease, &opts).await.and_then(|p| {
+                let truncated = p.total > p.rows.len() as u64;
+                let mut v = serde_json::to_value(p).map_err(|e| ServiceError::Unexpected(e.to_string()))?;
+                v["truncated"] = Value::Bool(truncated);
+                Ok(v)
+            })
         }
         _ => return None,
     })

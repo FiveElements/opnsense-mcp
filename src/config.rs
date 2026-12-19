@@ -1,7 +1,10 @@
 //! Configuration (arguments CLI ou variables d'environnement). Les secrets ne sont jamais affichés.
 use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr};
 
-use clap::{ArgAction, Parser, ValueEnum, builder::BoolishValueParser};
+use clap::{
+    ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum, builder::BoolishValueParser,
+    parser::ValueSource,
+};
 
 /// Chaîne sensible : son `Debug`/`Display` ne révèle jamais la valeur.
 #[derive(Clone, PartialEq, Eq)]
@@ -47,13 +50,15 @@ pub struct Config {
     /// Clé API (nom d'utilisateur HTTP Basic). Préférer la variable d'environnement.
     #[arg(long, env = "OPNSENSE_API_KEY", hide_env_values = true)]
     pub api_key: SecretString,
-    /// Secret API (mot de passe HTTP Basic). Préférer la variable d'environnement.
+    /// Secret API (mot de passe HTTP Basic). Déprécié en argument (visible dans la liste des processus) :
+    /// utiliser OPNSENSE_API_SECRET.
     #[arg(long, env = "OPNSENSE_API_SECRET", hide_env_values = true)]
     pub api_secret: SecretString,
-    /// Certificat d'autorité (PEM) pour valider le certificat d'OPNsense.
+    /// Certificat d'autorité (PEM) pour valider le certificat d'OPNsense : seul ce CA est alors accepté
+    /// (pas de repli sur les racines publiques). Incompatible avec --insecure.
     #[arg(long, env = "OPNSENSE_CA_CERT")]
     pub ca_cert: Option<PathBuf>,
-    /// Désactive la vérification TLS (déconseillé ; préférer --ca-cert). Accepte 1/0, true/false, yes/no, on/off.
+    /// Désactive la vérification TLS (déconseillé ; préférer --ca-cert, incompatible avec lui). Accepte 1/0, true/false, yes/no, on/off.
     #[arg(long, env = "OPNSENSE_INSECURE", value_parser = BoolishValueParser::new(), action = ArgAction::Set,
           num_args = 0..=1, default_value_t = false, default_missing_value = "true")]
     pub insecure: bool,
@@ -83,19 +88,48 @@ pub struct Config {
     /// Transport MCP.
     #[arg(long, env = "MCP_TRANSPORT", value_enum, default_value_t = Transport::Stdio)]
     pub transport: Transport,
-    /// Jeton exigé en mode HTTP (en-tête `Authorization: Bearer <jeton>`).
+    /// Jeton exigé en mode HTTP (en-tête `Authorization: Bearer <jeton>`). Déprécié en argument
+    /// (visible dans la liste des processus) : utiliser MCP_HTTP_TOKEN.
     #[arg(long, env = "MCP_HTTP_TOKEN", hide_env_values = true)]
     pub http_token: Option<SecretString>,
     /// Adresse d'écoute en mode HTTP (boucle locale obligatoire).
     #[arg(long, env = "MCP_BIND", default_value = "127.0.0.1:8765")]
     pub bind: SocketAddr,
+    /// Origines navigateur autorisées en mode HTTP (séparées par des virgules, ex. http://localhost:6274).
+    /// Par défaut aucune : toute requête portant un en-tête Origin est refusée (protection DNS rebinding / CSRF).
+    #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
+    pub allowed_origins: Vec<String>,
 }
 
+/// Secrets qu'il ne faut pas passer en argument de ligne de commande.
+const CLI_SECRETS: [(&str, &str); 2] = [("api_secret", "OPNSENSE_API_SECRET"), ("http_token", "MCP_HTTP_TOKEN")];
+
 impl Config {
+    /// Analyse la ligne de commande et l'environnement ; renvoie aussi les avertissements de dépréciation.
+    pub fn load() -> (Self, Vec<String>) {
+        let matches = Self::command().get_matches();
+        let cfg = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        (cfg, cli_secret_warnings(&matches))
+    }
+
     /// Répertoire de sauvegarde effectif : toujours absolu, jamais relatif au répertoire courant du client.
     pub fn backup_dir(&self) -> Result<PathBuf, String> {
         resolve_backup_dir(self.backup_dir.as_deref(), |k| std::env::var_os(k))
     }
+}
+
+/// Avertit quand un secret est passé en argument (lisible par tout utilisateur via la liste des processus).
+fn cli_secret_warnings(matches: &ArgMatches) -> Vec<String> {
+    CLI_SECRETS
+        .iter()
+        .filter(|(id, _)| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|(id, env)| {
+            format!(
+                "--{} est déprécié : visible dans la liste des processus, utiliser la variable {env}",
+                id.replace('_', "-")
+            )
+        })
+        .collect()
 }
 
 fn resolve_backup_dir(
@@ -157,6 +191,30 @@ mod tests {
         let mut bare = BASE.to_vec();
         bare.push("--allow-writes");
         assert!(Config::try_parse_from(bare).unwrap().allow_writes);
+    }
+
+    #[test]
+    fn secrets_on_command_line_are_deprecated() {
+        let m = Config::command().try_get_matches_from(BASE).unwrap();
+        let warnings = cli_secret_warnings(&m);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("--api-secret") && warnings[0].contains("OPNSENSE_API_SECRET"));
+        assert!(!warnings[0].contains("SECRET456"), "le secret n'est pas recopié");
+        let mut with_token = BASE.to_vec();
+        with_token.extend(["--http-token", "tok"]);
+        let m = Config::command().try_get_matches_from(with_token).unwrap();
+        assert_eq!(cli_secret_warnings(&m).len(), 2);
+    }
+
+    #[test]
+    fn allowed_origins_are_comma_separated() {
+        assert!(Config::try_parse_from(BASE).unwrap().allowed_origins.is_empty());
+        let mut args = BASE.to_vec();
+        args.extend(["--allowed-origins", "http://localhost:6274,http://127.0.0.1:6274"]);
+        assert_eq!(
+            Config::try_parse_from(args).unwrap().allowed_origins,
+            ["http://localhost:6274", "http://127.0.0.1:6274"]
+        );
     }
 
     #[test]
