@@ -1,0 +1,112 @@
+//! Détection des échecs dans des réponses HTTP 200 (P3).
+//!
+//! OPNsense renvoie souvent `200 OK` avec `{"result":"failed","validations":{...}}`.
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::ApiError;
+
+/// Valide une réponse JSON : `Err(Rejected)` si elle décrit un échec.
+pub fn check(value: &Value) -> Result<(), ApiError> {
+    let Some(obj) = value.as_object() else { return Ok(()) };
+
+    let validations = obj.get("validations").map(flatten_validations).unwrap_or_default();
+    let result = obj.get("result").and_then(Value::as_str).map(str::to_ascii_lowercase);
+    let status = obj.get("status").and_then(Value::as_str).map(str::to_ascii_lowercase);
+
+    let failed_result = matches!(result.as_deref(), Some("failed" | "error"));
+    let failed_status = matches!(status.as_deref(), Some("failed"));
+
+    if failed_result || failed_status || !validations.is_empty() {
+        return Err(ApiError::Rejected { result: result.or(status).unwrap_or_else(|| "failed".into()), validations });
+    }
+    Ok(())
+}
+
+/// Les validations peuvent être une chaîne, une liste ou un objet imbriqué : on les aplatit.
+fn flatten_validations(v: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    collect(v, String::new(), &mut out);
+    out
+}
+
+fn collect(v: &Value, prefix: String, out: &mut BTreeMap<String, String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                collect(child, key, out);
+            }
+        }
+        Value::Array(items) => {
+            let text: Vec<String> = items.iter().map(scalar_text).collect();
+            if !text.is_empty() {
+                out.insert(key_or_general(prefix), text.join(" | "));
+            }
+        }
+        Value::Null => {}
+        other => {
+            out.insert(key_or_general(prefix), scalar_text(other));
+        }
+    }
+}
+
+fn key_or_general(prefix: String) -> String {
+    if prefix.is_empty() { "_general".into() } else { prefix }
+}
+
+fn scalar_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn success_responses_pass() {
+        for ok in [
+            json!({"result": "saved", "uuid": "1"}),
+            json!({"status": "ok"}),
+            json!({"rows": [], "total": 0}),
+            json!([]),
+            json!({"status": "running"}),
+            json!({"validations": {}}),
+        ] {
+            assert!(check(&ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn failed_result_carries_validations() {
+        let resp = json!({
+            "result": "failed",
+            "validations": {"reservation.hw_address": "Invalid MAC address.", "reservation.ip_address": ["In use", "Outside subnet"]}
+        });
+        let err = check(&resp).unwrap_err();
+        let ApiError::Rejected { result, validations } = &err else { panic!("{err:?}") };
+        assert_eq!(result, "failed");
+        assert_eq!(validations["reservation.hw_address"], "Invalid MAC address.");
+        assert_eq!(validations["reservation.ip_address"], "In use | Outside subnet");
+        let msg = err.to_string();
+        assert!(msg.contains("reservation.hw_address: Invalid MAC address."), "{msg}");
+    }
+
+    #[test]
+    fn validations_without_result_are_failures() {
+        let err = check(&json!({"validations": {"alias.name": "exists"}})).unwrap_err();
+        assert!(matches!(err, ApiError::Rejected { .. }));
+    }
+
+    #[test]
+    fn failed_status_is_failure() {
+        assert!(check(&json!({"status": "failed", "message": "x"})).is_err());
+        assert!(check(&json!({"result": "Error"})).is_err());
+    }
+}

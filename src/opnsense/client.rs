@@ -1,0 +1,190 @@
+use std::{path::PathBuf, time::Duration};
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::{ApiError, ApiPath, outcome};
+use crate::config::SecretString;
+
+/// Port d'accès à OPNsense ; implémenté en HTTP et par un faux en test.
+#[async_trait]
+pub trait OpnsenseApi: Send + Sync {
+    /// GET JSON. Les réponses décrivant un échec sont converties en erreur.
+    async fn get(&self, path: &ApiPath) -> Result<Value, ApiError>;
+    /// POST JSON (corps optionnel). Les réponses décrivant un échec sont converties en erreur.
+    async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
+    /// GET brut (ex. sauvegarde XML de la configuration).
+    async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpClientOptions {
+    pub base_url: String,
+    pub api_key: SecretString,
+    pub api_secret: SecretString,
+    pub ca_cert: Option<PathBuf>,
+    pub insecure: bool,
+    pub timeout: Duration,
+}
+
+/// Client HTTP réel (reqwest + rustls, authentification Basic).
+#[derive(Clone)]
+pub struct HttpClient {
+    http: reqwest::Client,
+    base: String,
+    key: SecretString,
+    secret: SecretString,
+}
+
+impl std::fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClient").field("base", &self.base).finish_non_exhaustive()
+    }
+}
+
+impl HttpClient {
+    pub fn new(opts: HttpClientOptions) -> Result<Self, ApiError> {
+        validate_base_url(&opts.base_url)?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(opts.timeout)
+            .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = &opts.ca_cert {
+            let pem = std::fs::read(path)
+                .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
+            let cert =
+                reqwest::Certificate::from_pem(&pem).map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        if opts.insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let http = builder.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        Ok(Self {
+            http,
+            base: format!("{}/api", opts.base_url.trim_end_matches('/')),
+            key: opts.api_key,
+            secret: opts.api_secret,
+        })
+    }
+
+    fn url(&self, path: &ApiPath) -> String {
+        format!("{}/{}", self.base, path)
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder, path: &ApiPath) -> Result<reqwest::Response, ApiError> {
+        tracing::debug!(%path, "appel API OPNsense");
+        let resp = req
+            .basic_auth(self.key.expose(), Some(self.secret.expose()))
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ApiError::Unauthorized(status.as_u16()));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ApiError::Http { status: status.as_u16(), message: error_message(&body) });
+        }
+        Ok(resp)
+    }
+
+    async fn json(&self, req: reqwest::RequestBuilder, path: &ApiPath) -> Result<Value, ApiError> {
+        let resp = self.send(req, path).await?;
+        let text = resp.text().await.map_err(|e| ApiError::Transport(e.to_string()))?;
+        let value: Value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).map_err(|e| ApiError::Decode(e.to_string()))?
+        };
+        outcome::check(&value)?;
+        Ok(value)
+    }
+}
+
+/// HTTPS obligatoire : la clé et le secret partent en Basic à chaque requête.
+/// HTTP n'est toléré que vers la boucle locale (tests, tunnels SSH).
+fn validate_base_url(raw: &str) -> Result<(), ApiError> {
+    let url =
+        reqwest::Url::parse(raw).map_err(|e| ApiError::Transport(format!("OPNSENSE_URL invalide ({raw}): {e}")))?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        other => Err(ApiError::Transport(format!(
+            "OPNSENSE_URL doit utiliser https (reçu {other}://) : les identifiants partiraient en clair"
+        ))),
+    }
+}
+
+/// Extrait un message utile d'un corps d'erreur (`errorMessage` OPNsense) sans le renvoyer en entier.
+fn error_message(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = v.get("errorMessage").or_else(|| v.get("message")).and_then(Value::as_str)
+    {
+        return msg.to_owned();
+    }
+    body.chars().take(300).collect()
+}
+
+#[async_trait]
+impl OpnsenseApi for HttpClient {
+    async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.json(self.http.get(self.url(path)), path).await
+    }
+
+    async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        // OPNsense attend un corps JSON (éventuellement vide) sur les POST.
+        let empty = Value::Object(Default::default());
+        let req = self.http.post(self.url(path)).json(body.unwrap_or(&empty));
+        self.json(req, path).await
+    }
+
+    async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
+        let resp = self.send(self.http.get(self.url(path)), path).await?;
+        Ok(resp.bytes().await.map_err(|e| ApiError::Transport(e.to_string()))?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_message_prefers_opnsense_field() {
+        assert_eq!(error_message(r#"{"errorMessage":"Endpoint not found"}"#), "Endpoint not found");
+        assert_eq!(error_message("plain"), "plain");
+        assert_eq!(error_message(&"x".repeat(1000)).len(), 300);
+    }
+
+    #[test]
+    fn base_url_requires_https_except_loopback() {
+        assert!(validate_base_url("https://192.168.1.1").is_ok());
+        assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_base_url("http://localhost").is_ok());
+        assert!(validate_base_url("http://192.168.1.1").is_err());
+        assert!(validate_base_url("192.168.1.1").is_err());
+        assert!(validate_base_url("ftp://fw").is_err());
+    }
+
+    #[test]
+    fn debug_does_not_leak_credentials() {
+        let c = HttpClient::new(HttpClientOptions {
+            base_url: "https://fw/".into(),
+            api_key: SecretString::new("K"),
+            api_secret: SecretString::new("S3cr3t"),
+            ca_cert: None,
+            insecure: false,
+            timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("S3cr3t"));
+        assert_eq!(c.url(&ApiPath::new("core", "system", "status")), "https://fw/api/core/system/status");
+    }
+}

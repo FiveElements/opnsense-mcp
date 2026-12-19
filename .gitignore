@@ -1,0 +1,11 @@
+/target
+/backups
+*.xml
+.env
+.claude/settings.local.json
+# index graft (local)
+/graft/
+# outillage local (graft, Claude Code)
+/.claude/
+/.mcp.json
+/.ignore
