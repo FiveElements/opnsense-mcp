@@ -29,6 +29,13 @@ fn client_for(base_url: String) -> HttpClient {
 }
 
 #[tokio::test]
+async fn endpoint_is_the_host_and_port_of_the_url() {
+    assert_eq!(client_for("https://192.168.1.1".into()).endpoint(), Some(("192.168.1.1".into(), 443)));
+    assert_eq!(client_for("https://[fd00::1]:8443/".into()).endpoint(), Some(("fd00::1".into(), 8443)));
+    assert_eq!(client_for("http://localhost:8080".into()).endpoint(), Some(("localhost".into(), 8080)));
+}
+
+#[tokio::test]
 async fn sends_basic_auth_and_parses_json() {
     let server = MockServer::start().await;
     // base64("key:secret") = a2V5OnNlY3JldA==

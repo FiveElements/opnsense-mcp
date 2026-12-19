@@ -3,5 +3,6 @@ pub mod actions;
 pub mod catalog;
 pub mod item;
 pub mod kinds;
+pub mod lockout;
 pub mod overrides;
 pub mod redact;

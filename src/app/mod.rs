@@ -18,3 +18,5 @@ pub use service::{
 mod changeset_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_firewall;

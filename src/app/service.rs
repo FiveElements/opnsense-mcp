@@ -233,6 +233,8 @@ pub struct ActionOutcome {
     pub next_step: String,
 }
 
+mod lockout;
+
 /// Filtres de recherche au plus.
 const MAX_FILTERS: usize = 16;
 /// Paramètres réservés à la pagination (fixés par le serveur).
@@ -519,6 +521,7 @@ impl OpnsenseService {
         if !self.policy.allow_writes {
             return Err(ServiceError::WritesDisabled);
         }
+        actions::check_body(&path, body.as_ref()).map_err(ServiceError::InvalidInput)?;
         let _guard = self.write_lock.lock().await;
         if risk >= ActionRisk::Confirm {
             let level = if risk == ActionRisk::Critical { "ACTION CRITIQUE. " } else { "" };
@@ -904,6 +907,8 @@ impl OpnsenseService {
     ) -> Result<(Map<String, Value>, Vec<String>), ServiceError> {
         let mut patch = item::normalize_patch(patch, &|f| spec.separator(f)).map_err(ServiceError::InvalidInput)?;
         let ignored = item::strip_masked(&mut patch);
+        // Noms pointés (champs imbriqués) : un conflit est refusé avant toute lecture ou écriture.
+        item::nest_dotted(&patch).map_err(ServiceError::InvalidInput)?;
         Ok((patch, ignored))
     }
 
@@ -976,7 +981,9 @@ impl OpnsenseService {
             action: WriteAction::Create,
             uuid: None,
             path: crud_path(spec, CrudVerb::Add)?,
-            body: Some(json!({ crud.body_key.as_str(): item })),
+            body: Some(
+                json!({ crud.body_key.as_str(): item::nest_dotted(&item).map_err(ServiceError::InvalidInput)? }),
+            ),
             sent: item,
             enabled: None,
             preimage: None,
@@ -1001,7 +1008,9 @@ impl OpnsenseService {
             action: WriteAction::Update,
             uuid: Some(uuid.into()),
             path: crud_path(spec, CrudVerb::Set)?.arg(uuid)?,
-            body: Some(json!({ crud.body_key.as_str(): body_patch.clone() })),
+            body: Some(
+                json!({ crud.body_key.as_str(): item::nest_dotted(&body_patch).map_err(ServiceError::InvalidInput)? }),
+            ),
             sent: body_patch,
             enabled: None,
             preimage: Some(current.clone()),
@@ -1589,6 +1598,12 @@ impl OpnsenseService {
         let mut report = report;
         let ask = confirmer.filter(|_| spec.apply_needs_confirmation);
         let mut steps = Steps::new(progress, if ask.is_some() { 3 } else { 2 });
+        // alias/reconfigure et group/reconfigure rechargent aussi tout le filtre pf.
+        let lockout = if module == "firewall" {
+            self.lockout_checked(spec, confirmer.is_some(), &mut report).await?
+        } else {
+            String::new()
+        };
         if let Some(confirmer) = ask {
             let warning = match module {
                 "kea" => " Kea est arrêté puis redémarré : courte coupure DHCP.",
@@ -1606,7 +1621,7 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 &format!(
-                    "{level}Appliquer TOUTES les modifications en attente de {} ({module}/{controller}/{command}) ?{warning}{}",
+                    "{level}Appliquer TOUTES les modifications en attente de {} ({module}/{controller}/{command}) ?{warning}{lockout}{}",
                     spec.id,
                     self.apply_notes(spec, &report)
                 ),
@@ -1649,11 +1664,13 @@ impl OpnsenseService {
         // Étapes : confirmation, sauvegarde, rechargement, puis une par sonde de l'API.
         let mut steps = Steps::new(progress, 3 + PROBE_ATTEMPTS);
         let reference = self.reference(spec);
+        // Avant toute question : refus si une règle coupe certainement l'accès à l'API, avertissement si elle le peut.
+        let lockout = self.lockout_checked(spec, confirmer.is_some(), &mut report).await?;
         if let Some(confirmer) = confirmer {
             self.require_confirmation(
                 confirmer,
                 &format!(
-                    "OPÉRATION CRITIQUE. Recharger le pare-feu (règles, NAT : TOUTES les modifications en attente) ? OPNsense 26.x n'a plus de retour arrière automatique.{}",
+                    "OPÉRATION CRITIQUE. Recharger le pare-feu (règles, NAT : TOUTES les modifications en attente) ? OPNsense 26.x n'a plus de retour arrière automatique.{lockout}{}",
                     self.apply_notes(spec, &report)
                 ),
             )

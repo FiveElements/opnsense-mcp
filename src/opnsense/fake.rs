@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiPath, OpnsenseApi, outcome};
-use crate::domain::kinds::{CrudVerb, KindSpec};
+use crate::domain::kinds::{CrudVerb, KindId, KindSpec};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -54,11 +54,17 @@ impl Fault {
 pub struct FakeApi {
     responses: Mutex<HashMap<String, Result<Value, Fault>>>,
     pub calls: Mutex<Vec<Call>>,
+    endpoint: Option<(String, u16)>,
 }
 
 impl FakeApi {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Hôte et port de l'API vus par ce client (contrôle anti-lockout).
+    pub fn at(mut self, host: &str, port: u16) -> Self {
+        self.endpoint = Some((host.into(), port));
+        self
     }
     pub fn on(self, path: &str, response: Value) -> Self {
         self.responses.lock().unwrap().insert(path.into(), Ok(response));
@@ -68,6 +74,16 @@ impl FakeApi {
     pub fn or_on(self, path: &str, response: Value) -> Self {
         self.responses.lock().unwrap().entry(path.into()).or_insert(Ok(response));
         self
+    }
+    /// Réponses par défaut d'un OPNsense vide, sans écraser celles déjà programmées : collection vide pour la
+    /// recherche de chaque kind (empreintes de départ des changesets), historique de révisions vide et sauvegarde
+    /// XML. Point de départ commun des tests de tous les domaines.
+    pub fn with_defaults(mut self) -> Self {
+        for path in KindId::all().filter_map(|k| k.spec().search_path()) {
+            self = self.or_on(&path.to_string(), json!({"rows": [], "total": 0}));
+        }
+        self.or_on("core/backup/backups/this", json!({"items": []}))
+            .or_on("core/backup/download/this", json!(MODEL_XML))
     }
     /// Reprogramme une réponse sur un faux déjà partagé (simule un changement concurrent).
     pub fn set(&self, path: &str, response: Value) {
@@ -111,6 +127,9 @@ impl OpnsenseApi for FakeApi {
     }
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
+    }
+    fn endpoint(&self) -> Option<(String, u16)> {
+        self.endpoint.clone()
     }
 }
 
@@ -160,6 +179,7 @@ struct Model {
 pub struct ModelApi {
     model: Mutex<Model>,
     pub calls: Mutex<Vec<Call>>,
+    endpoint: Option<(String, u16)>,
 }
 
 impl Default for ModelApi {
@@ -173,7 +193,13 @@ impl ModelApi {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut model = Model { base_time: now.saturating_sub(7200), ..Default::default() };
         model.statics.insert("core/backup/download/this".into(), json!(MODEL_XML));
-        Self { model: Mutex::new(model), calls: Mutex::new(vec![]) }
+        Self { model: Mutex::new(model), calls: Mutex::new(vec![]), endpoint: None }
+    }
+
+    /// Hôte et port de l'API vus par ce client (contrôle anti-lockout).
+    pub fn at(mut self, host: &str, port: u16) -> Self {
+        self.endpoint = Some((host.into(), port));
+        self
     }
 
     /// Déclare la collection d'un type CRUD.
@@ -425,5 +451,8 @@ impl OpnsenseApi for ModelApi {
     }
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
+    }
+    fn endpoint(&self) -> Option<(String, u16)> {
+        self.endpoint.clone()
     }
 }

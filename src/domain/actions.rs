@@ -13,9 +13,12 @@
 //! règles plus générales du même chemin.
 use serde::Serialize;
 
+use serde_json::{Map, Value};
+
 use super::{
     catalog::Catalog,
     kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, KindId},
+    overrides,
 };
 use crate::opnsense::ApiPath;
 
@@ -38,13 +41,20 @@ pub struct Rule {
     pub pattern: &'static str,
     pub risk: ActionRisk,
     pub reason: &'static str,
+    /// Verbe imposé quand le catalogue se trompe (ex. `isPost()` exigé mais documenté GET).
+    pub method: Option<&'static str>,
 }
 
-const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
-    Rule { pattern, risk, reason }
+pub const fn rule(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
+    Rule { pattern, risk, reason, method: None }
 }
 
-use ActionRisk::{Confirm, Critical, Forbidden, None as Free};
+/// Règle dont l'endpoint exige POST quel que soit le verbe documenté.
+pub const fn rule_post(pattern: &'static str, risk: ActionRisk, reason: &'static str) -> Rule {
+    Rule { pattern, risk, reason, method: Some("POST") }
+}
+
+pub use ActionRisk::{Confirm, Critical, Forbidden, None as Free};
 
 /// Table des actions connues, la première règle qui correspond l'emporte.
 pub const RULES: &[Rule] = &[
@@ -86,13 +96,7 @@ pub const RULES: &[Rule] = &[
     rule("unbound/service/dnsbl", Confirm, "rafraîchit les listes DNSBL (brève interruption DNS)"),
     rule("unbound/settings/update_blocklist", Confirm, "modifie une liste d'autorisation ou de blocage"),
     rule("unbound/overview/reset", Confirm, "remet à zéro les statistiques Unbound"),
-    rule("diagnostics/firewall/kill_states", Confirm, "coupe les connexions correspondant au filtre"),
-    rule("diagnostics/firewall/del_state", Confirm, "coupe une connexion"),
-    rule("diagnostics/firewall/flush_sources", Confirm, "vide la table des sources pf"),
     rule("diagnostics/interface/flush_arp", Confirm, "vide la table ARP (brève perte de connectivité locale)"),
-    rule("firewall/alias_util/add", Confirm, "ajout immédiat dans une table pf (perdu au prochain rechargement)"),
-    rule("firewall/alias_util/delete", Confirm, "retrait immédiat d'une table pf"),
-    rule("firewall/alias/update", Confirm, "rafraîchit les alias URL et GeoIP (téléchargements)"),
     rule("*/*/move_rule_before", Confirm, "réordonne les règles (la sémantique change ; actif après apply)"),
     rule("wol/wol/wakeall", Confirm, "réveille tous les hôtes"),
     rule("crowdsec/decisions/del", Confirm, "lève une décision CrowdSec (débloque une IP)"),
@@ -100,9 +104,7 @@ pub const RULES: &[Rule] = &[
     rule("core/firmware/*", Critical, "mise à jour, installation ou redémarrage : indisponibilité possible"),
     rule("core/system/reboot", Critical, "redémarrage : indisponibilité totale"),
     rule("core/snapshots/activate", Critical, "change l'environnement de démarrage"),
-    rule("diagnostics/firewall/flush_states", Critical, "coupe TOUTES les connexions, administration comprise"),
     rule("diagnostics/interface/del_route", Critical, "supprime une route du noyau : perte d'accès possible"),
-    rule("firewall/alias_util/flush", Critical, "vide une table pf : perte d'accès si elle autorise l'administration"),
     rule("interfaces/overview/reload_interface", Critical, "recharge une interface : coupure réseau"),
     rule("unbound/service/reconfigure_general", Critical, "recharge le DNS et redémarre le DHCP"),
 ];
@@ -169,8 +171,9 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         format!("{}/{}/{} absent du catalogue (voir find_endpoints)", path.module(), path.controller(), path.command())
     })?;
     let method = if e.verb.split(',').any(|v| v == "POST") { "POST" } else { "GET" };
-    if let Some(r) = RULES.iter().find(|r| matches(r.pattern, path)) {
-        return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method });
+    let domain_rules = overrides::DOMAINS.iter().flat_map(|d| d.rules);
+    if let Some(r) = domain_rules.chain(RULES).find(|r| matches(r.pattern, path)) {
+        return Ok(ActionPolicy { risk: r.risk, reason: r.reason.into(), method: r.method.unwrap_or(method) });
     }
     if Catalog::is_denied(path.module(), path.controller(), path.command()) {
         return Ok(ActionPolicy { method, ..forbidden("module ou endpoint exclu (comptes, secrets, effets de bord)") });
@@ -188,6 +191,12 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
         _ => "action avec effet de bord (configuration ou service)",
     };
     Ok(ActionPolicy { risk, reason: reason.into(), method })
+}
+
+/// Paramètres d'une action, contrôlés par le domaine concerné (`overrides::Domain::check_body`) avant toute
+/// confirmation : un paramètre trop large ou invalide est refusé sans déranger l'humain.
+pub fn check_body(path: &ApiPath, body: Option<&Map<String, Value>>) -> Result<(), String> {
+    overrides::DOMAINS.iter().filter_map(|d| d.check_body).find_map(|check| check(path, body)).unwrap_or(Ok(()))
 }
 
 #[cfg(test)]
@@ -228,8 +237,9 @@ mod tests {
         assert_eq!(class("unbound/service/restart").unwrap().risk, ActionRisk::Confirm);
         assert_eq!(class("kea/dhcpv4/set").unwrap().risk, ActionRisk::Confirm);
         assert_eq!(class("wireguard/service/restart").unwrap().risk, ActionRisk::Critical);
-        // verbe : GET si l'endpoint n'accepte que GET
-        assert_eq!(class("firewall/filter/toggle_rule_log/u/1").unwrap().method, "GET");
+        // verbe : GET si l'endpoint n'accepte que GET, sauf correction d'une règle (toggleRuleLogBase exige POST)
+        assert_eq!(class("diagnostics/interface/flush_arp").unwrap().method, "POST");
+        assert_eq!(class("firewall/filter/toggle_rule_log/u/1").unwrap().method, "POST");
     }
 
     #[test]

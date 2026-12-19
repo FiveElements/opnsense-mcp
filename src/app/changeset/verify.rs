@@ -76,9 +76,9 @@ pub(crate) async fn verify_update(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    if sent.iter().all(|(k, v)| same(now.get(k), Some(v), spec.separator(k))) {
+    if sent.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec.separator(k))) {
         Verified::Applied(None)
-    } else if sent.keys().all(|k| same(now.get(k), before.get(k), spec.separator(k))) {
+    } else if sent.keys().all(|k| same(item::field(&now, k), item::field(&before, k), spec.separator(k))) {
         Verified::NotApplied
     } else {
         Verified::Unknown("l'objet relu ne correspond ni à l'état d'avant ni à l'état demandé".into())

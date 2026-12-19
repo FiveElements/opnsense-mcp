@@ -351,6 +351,17 @@ fn fields(node: &Node, prefix: &str, out: &mut Vec<(String, String, Option<Strin
     }
 }
 
+/// Types de champs à valeurs fermées ou structurées : jamais un secret, quel que soit leur nom.
+const NON_SECRET_TYPES: &[&str] = &[
+    "BooleanField",
+    "OptionField",
+    "IntegerField",
+    "NumericField",
+    "ModelRelationField",
+    "InterfaceField",
+    "PortField",
+];
+
 fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, Vec<String>, BTreeMap<String, String>) {
     let rel = model_class.replace('\\', "/");
     let Some(xml) = app_dirs.iter().find_map(|d| fs::read_to_string(d.join("models").join(format!("{rel}.xml"))).ok())
@@ -373,7 +384,8 @@ fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, V
         .filter(|(n, t, _)| {
             t.contains("Password")
                 || t.contains("Secret")
-                || redactor.is_secret_field(n.rsplit('.').next().unwrap_or(n))
+                // un nom évocateur ne suffit pas pour un champ à valeurs fermées (`pass` de d_nat : option de règle associée)
+                || (!NON_SECRET_TYPES.contains(&t.as_str()) && redactor.is_secret_field(n.rsplit('.').next().unwrap_or(n)))
         })
         .map(|(n, _, _)| n.clone())
         .collect();

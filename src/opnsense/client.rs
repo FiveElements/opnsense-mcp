@@ -15,6 +15,11 @@ pub trait OpnsenseApi: Send + Sync {
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
     /// GET brut (ex. sauvegarde XML de la configuration).
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError>;
+    /// Hôte et port joints par ce client (ceux de la WebGUI, qui sert l'API) : contrôle anti-lockout avant un
+    /// rechargement du pare-feu. `None` si inconnu (le contrôle est alors sauté).
+    fn endpoint(&self) -> Option<(String, u16)> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +46,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 pub struct HttpClient {
     http: reqwest::Client,
     base: String,
+    /// Hôte et port de `OPNSENSE_URL`.
+    endpoint: Option<(String, u16)>,
     key: SecretString,
     secret: SecretString,
 }
@@ -82,9 +89,14 @@ impl HttpClient {
             builder = builder.danger_accept_invalid_certs(true);
         }
         let http = builder.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        let endpoint = reqwest::Url::parse(&opts.base_url).ok().and_then(|u| {
+            let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_owned();
+            Some((host, u.port_or_known_default()?))
+        });
         Ok(Self {
             http,
             base: format!("{}/api", opts.base_url.trim_end_matches('/')),
+            endpoint,
             key: opts.api_key,
             secret: opts.api_secret,
         })
@@ -224,6 +236,10 @@ fn error_message(body: &str) -> String {
 
 #[async_trait]
 impl OpnsenseApi for HttpClient {
+    fn endpoint(&self) -> Option<(String, u16)> {
+        self.endpoint.clone()
+    }
+
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
         let url = self.url(path);
         self.json(|| self.http.get(&url), path, true, false).await

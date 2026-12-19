@@ -117,6 +117,13 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `read_only`, `apply_none`, `notes` (montrées dans `list_kinds`). Un type sans contrôleur CRUD détectable s'ajoute dans
   `MANUAL` ; un type à retirer dans `DENIED_KINDS`. Le test `every_endpoint_exists_in_catalog` vérifie chaque chemin. Un
   comportement nouveau se code une fois dans le service, piloté par un champ de `KindSpec`, jamais par un id.
+- **Domaines** (`domain/overrides/<domaine>.rs`) : chaque domaine exporte un `Domain { name, overrides, manual, rules, check_body }`
+  inscrit par une ligne dans `overrides::DOMAINS`. `Registry::build` enchaîne ses `manual` et `overrides` après les listes
+  centrales ; `actions::classify` consulte ses `rules` avant `RULES` (`rule_post` impose POST quand le catalogue documente
+  GET à tort, ex. `move_rule_before`, `toggle_rule_log`, `upload_rules`) ; `actions::check_body` lui soumet les paramètres d'une
+  action avant toute confirmation (paramètre trop large ou invalide = `InvalidInput`, l'humain n'est pas dérangé).
+- **Champs pointés** (`item::nest_dotted`, `item::field`) : un patch `destination.port` est envoyé imbriqué (`setNodes` ignore un
+  nom pointé sans erreur), et le diff lit la valeur imbriquée ; un champ donné seul et comme parent est refusé.
 - **Découverte** : `list_kinds` sans argument renvoie les modules (nombre de types) et les alias ; avec `module` et/ou `query`
   (tous les mots dans l'id, les alias ou la description), des fiches limitées à `limit` (50 par défaut, 200 au plus).
 
@@ -138,6 +145,23 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   module critique, `confirm` ailleurs. `core/service/*` est interdit (passer par `service_control` et sa liste de services
   protégés). Exécution : classement (sans effet), `dry_run`, écritures autorisées, verrou, **confirmation avant tout effet**,
   sauvegarde (confirm/critical), appel (POST, ou GET pour les endpoints GET seulement, sans corps), réponse masquée.
+
+## Pare-feu et NAT (`domain/overrides/firewall.rs`, `domain/lockout.rs`, `app/service/lockout.rs`)
+- Règles automatiques : filtre (`legacy`/`is_automatic`), `d_nat` (uuid `automatic_<fournisseur>_<n>`, dont l'anti-lockout
+  `nordr`), `source_nat` (`automatic_<if>` ; règles manuelles actives seulement en mode hybride/avancé) ; `one_to_one` et
+  `npt` n'en ont pas. Toutes en lecture seule via `system_rows`.
+- **Anti-lockout** : l'anti-lockout d'OPNsense ne couvre que l'interface principale et peut être désactivé ; aucun `savepoint`
+  en 26.7.11. Avant chaque rechargement pf (`firewall_apply`, `reconfigure` du module `firewall`), et **avant** la question à
+  l'humain (message identique aux deux tours MRTR), `lockout_guard` relit `interfaces/overview/interfaces_info`, les groupes, le
+  filtre, `d_nat` et `one_to_one` (pages de 50 lignes). `OpnsenseApi::endpoint` donne l'hôte et le port de l'URL (un client
+  sans URL saute le contrôle). `lockout::analyze` (pur) relève les règles block/reject entrantes sur l'interface de l'API, un de
+  ses groupes ou flottantes, qui visent l'adresse (`any`, `(self)`, `<if>ip`, réseau, IP/CIDR) et le port (nombre, plage, nom
+  connu) en TCP ; les redirections et NAT 1:1 de l'adresse de l'API. Certain → refus (`Rien n'a été appliqué`), impossible à
+  contourner par une confirmation ; incertain (alias, source restreinte, règle non `quick`, pass antérieure…) → avertissement
+  dans la confirmation renforcée ; lecture impossible → contrôle déclaré incomplet. La règle anti-lockout automatique
+  (filtre ou NAT) supprime l'alerte. Non couvert : contenu des alias, SSH, adresse source du client.
+- Générateur : les types `BooleanField`, `OptionField`, `IntegerField`… ne sont plus marqués secrets d'après leur nom
+  (`NON_SECRET_TYPES` ; faux positifs comme `d_nat.pass`). Le `Redactor` masque toujours par nom à l'exécution.
 
 ## Protocole MCP (rmcp 3.16)
 - Annoncé : `2026-07-28` (`ProtocolVersion::LATEST`), toutes les révisions connues acceptées. `initialize` n'existe plus en 2026 :
@@ -196,9 +220,11 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Audit des dernières modifications via `core/backup/backups/this`.
 - Réglages généraux (`module/controller/get` et `set` d'un modèle entier) en kinds « singleton » avec diff ; aujourd'hui lisibles
   par `api_get` et modifiables par `action` (confirmée, sans diff).
-- Surcharges fines par domaine (pare-feu/NAT, DNS/DHCP, système, VPN) : contrôles métier (port de la WebGUI sur le WAN,
-  mode du NAT sortant, plages DHCP hors pool…), `MANUAL` pour les quelques contrôleurs à forme atypique (`bind/domain` à trois `add`,
-  `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`, `firewall/alias_util`).
+- Surcharges fines par domaine (DNS/DHCP, système, VPN) : contrôles métier (plages DHCP hors pool…), `MANUAL` pour les quelques
+  contrôleurs à forme atypique (`bind/domain` à trois `add`, `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`,
+  `core/snapshots`).
+- Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff ;
+  ne plus masquer `d_nat.pass` (option, pas un secret) sans affaiblir le masquage par nom.
 - Outils MCP pour `transaction` (lot) et `rollback_pending` (déjà dans le service, non exposés).
 - Champ unique par kind (registre) pour retrouver un create indéterminé sans relire toute la collection.
 - `action` et changesets : actions marquées « configuration » dans `RULES` (`set` de réglages, `revert_backup`) intégrées à

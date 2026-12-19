@@ -39,7 +39,16 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
-**Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`.
+**Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`, `open-port` (redirection de port + règle associée, dry-run puis apply), `block-host` (hôte ajouté à un alias de blocage).
+
+### Pare-feu et NAT
+
+- Kinds : `firewall.filter.rule` (alias `firewall.rule`), `firewall.d_nat.rule` (`firewall.port_forward`, `firewall.d_nat`), `firewall.source_nat.rule` (`firewall.outbound_nat`), `firewall.one_to_one.rule`, `firewall.npt.rule`, `firewall.alias.item` (`firewall.alias`, contenu une entrée par ligne), `firewall.group.item`, `firewall.category.item`. Créations et modifications de NAT confirmées par l'utilisateur.
+- Règles automatiques (anti-lockout, NAT réflexif, NAT sortant automatique…) : visibles avec `scope`, en lecture seule.
+- Redirection de port : champs imbriqués en noms pointés (`destination.port`, `source.network`…), envoyés imbriqués à OPNsense ; toggle inversé géré par le serveur. Le NAT sortant n'est appliqué qu'en mode hybride ou avancé (`firewall/source_nat/set`, action critique).
+- Contrôle **anti-lockout** avant tout rechargement pf (`apply` d'un kind pare-feu/NAT, `reconfigure` des alias et groupes) : à partir de l'hôte et du port de `OPNSENSE_URL`, le serveur relit interfaces, groupes, règles de filtrage, redirections et NAT 1:1. Une règle qui coupe **certainement** l'accès à l'API fait refuser le rechargement (rien n'est appliqué) ; une règle qui **peut** le couper (alias, source restreinte, règle non `quick`…) est citée dans une confirmation renforcée ; un contrôle incomplet est signalé. La règle anti-lockout automatique d'OPNsense lève l'alerte. Pas de retour arrière automatique en 26.x (`savepoint` n'existe plus).
+- Actions : `firewall/alias_util/add|delete` (une adresse IP/CIDR dans un alias, confirmé), `flush` (critique) ; `diagnostics/firewall/kill_states` exige un filtre ciblé (IP ou réseau ≥ /16, /48 en IPv6, ou id de règle) et une confirmation, `flush_states` est critique ; `move_rule_before`, `toggle_rule_log` envoyés en POST.
+- Diagnostics en lecture : `api_get` (`diagnostics/firewall/log`, `pf_states`, `pf_statistics/*`), `api_search` (`diagnostics/firewall/query_states`).
 
 ## Protocole MCP
 
@@ -118,8 +127,9 @@ Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKE
 src/
   config.rs          CLI/env, SecretString (Debug masqué)
   opnsense/          port OpnsenseApi + HttpClient (reqwest/rustls), ApiPath validé, détection des échecs « HTTP 200 »
-  domain/            pur et testé : catalogue et politique de lecture, registre des kinds (kinds.rs, généré + overrides.rs),
-                     classement des actions (actions.rs), masquage des secrets, aplatissement/diff
+  domain/            pur et testé : catalogue et politique de lecture, registre des kinds (kinds.rs, généré + overrides.rs,
+                     surcharges par domaine dans overrides/<domaine>.rs), classement des actions (actions.rs), masquage
+                     des secrets, aplatissement/diff, analyse anti-lockout (lockout.rs)
   backup.rs          sauvegarde locale avec rotation (contenu jamais renvoyé), sauvegardes de référence protégées (pin)
   app/               cas d'usage et règles de sécurité (lecture seule, sauvegarde, confirmation)
     changeset/       sûreté transactionnelle : empreintes/dérive, pre-images et rollback, vérification des écritures indéterminées, révisions et diff masqué

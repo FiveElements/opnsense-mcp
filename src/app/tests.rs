@@ -34,16 +34,8 @@ impl Confirmer for ScriptedConfirmer {
     }
 }
 
-/// Réponses par défaut : collections vides (empreintes de départ) et historique de révisions vide.
-fn with_defaults(mut api: FakeApi) -> FakeApi {
-    for path in KindId::all().filter_map(|k| k.spec().search_path()) {
-        api = api.or_on(&path.to_string(), json!({"rows": [], "total": 0}));
-    }
-    api.or_on("core/backup/backups/this", json!({"items": []}))
-}
-
 fn service(api: FakeApi, allow_writes: bool) -> (OpnsenseService, Arc<FakeApi>, Arc<MemoryBackupStore>) {
-    let api = Arc::new(with_defaults(api).on("core/backup/download/this", json!(XML)));
+    let api = Arc::new(api.with_defaults().on("core/backup/download/this", json!(XML)));
     let backups = Arc::new(MemoryBackupStore::default());
     let svc = OpnsenseService::new(api.clone(), backups.clone(), ServicePolicy { allow_writes, redact_pubkeys: false });
     (svc, api, backups)
@@ -1159,7 +1151,8 @@ async fn action_confirmation_lists_pending_writes() {
     let patch = json!({"description": "x"}).as_object().unwrap().clone();
     svc.update(KindId::of("kea.reservation"), UUID, patch, false, &yes()).await.unwrap();
     let confirm = ScriptedConfirmer::new(Confirmation::Approved);
-    let out = svc.action("diagnostics/firewall/kill_states", None, false, &confirm).await.unwrap();
+    let body = json!({"filter": "192.168.1.10"}).as_object().unwrap().clone();
+    let out = svc.action("diagnostics/firewall/kill_states", Some(body), false, &confirm).await.unwrap();
     assert_eq!(out.pending_targets.len(), 1);
     assert_eq!(out.pending_targets[0].target, "kea/service/reconfigure");
     let asked = confirm.asked.lock().unwrap();

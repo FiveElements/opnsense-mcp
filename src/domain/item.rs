@@ -112,6 +112,35 @@ pub fn normalize_patch(patch: &Map<String, Value>, seps: Separators<'_>) -> Resu
         .collect()
 }
 
+/// Valeur d'un champ d'objet, nom pointé compris (`destination.port` → `{"destination": {"port": …}}`).
+pub fn field<'a>(obj: &'a Value, name: &str) -> Option<&'a Value> {
+    obj.get(name).or_else(|| if name.contains('.') { name.split('.').try_fold(obj, |v, seg| v.get(seg)) } else { None })
+}
+
+/// Corps d'écriture : les noms pointés (`destination.port`, champs imbriqués du NAT de destination) deviennent des
+/// objets imbriqués, seule forme lue par `setNodes` d'OPNsense (un nom pointé y est ignoré sans erreur).
+/// Refuse un champ donné à la fois seul et comme parent (`destination` et `destination.port`).
+pub fn nest_dotted(patch: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (name, value) in patch {
+        let segs: Vec<&str> = name.split('.').collect();
+        if segs.iter().any(|s| s.is_empty()) {
+            return Err(format!("champ '{name}' : nom invalide"));
+        }
+        let (last, parents) = segs.split_last().unwrap_or((&"", &[]));
+        let mut node = &mut out;
+        for seg in parents {
+            let child = node.entry((*seg).to_owned()).or_insert_with(|| Value::Object(Map::new()));
+            node = child.as_object_mut().ok_or_else(|| format!("champ '{name}' : '{seg}' est aussi donné seul"))?;
+        }
+        if node.contains_key(*last) {
+            return Err(format!("champ '{name}' donné deux fois (seul et imbriqué)"));
+        }
+        node.insert((*last).to_owned(), value.clone());
+    }
+    Ok(out)
+}
+
 /// Retire du patch les valeurs « <set> » / « <empty> » recopiées d'une lecture masquée : les renvoyer
 /// écraserait le vrai secret par ce texte. Renvoie les champs ignorés.
 pub fn strip_masked(patch: &mut Map<String, Value>) -> Vec<String> {
@@ -166,15 +195,16 @@ pub fn diff_with_secrets(
         let sep = seps(field);
         let secret = redactor.is_secret_field_in(field, secret_fields);
         if !secret
-            && flat.get(field).map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str())
+            && self::field(&flat, field).map(|v| as_text_sep(v, sep)).as_deref()
+                == Some(as_text_sep(new_value, sep).as_str())
         {
             continue;
         }
         let (before, after) = if secret {
-            (flat.get(field).map(|v| mask(v).to_owned()), format!("{} (modifié)", mask(new_value)))
+            (self::field(&flat, field).map(|v| mask(v).to_owned()), format!("{} (modifié)", mask(new_value)))
         } else {
             // Affichage : valeurs passées par le masquage (secrets imbriqués, PEM sous un nom anodin).
-            (shown.get(field).map(|v| as_text_sep(v, sep)), as_text_sep(&redactor.redact(new_value), sep))
+            (self::field(&shown, field).map(|v| as_text_sep(v, sep)), as_text_sep(&redactor.redact(new_value), sep))
         };
         changes.push(FieldChange { field: field.clone(), before, after });
     }
@@ -228,6 +258,27 @@ mod tests {
                 FieldChange { field: "subnet".into(), before: Some("u1".into()), after: "u2".into() },
             ]
         );
+    }
+
+    #[test]
+    fn dotted_fields_are_nested_and_diffed() {
+        let patch = json!({"destination.port": "443", "destination.network": "wanip", "target": "10.0.0.5"});
+        let nested = nest_dotted(patch.as_object().unwrap()).unwrap();
+        assert_eq!(
+            Value::Object(nested),
+            json!({"destination": {"port": "443", "network": "wanip"}, "target": "10.0.0.5"})
+        );
+        assert!(nest_dotted(json!({"destination": "x", "destination.port": "1"}).as_object().unwrap()).is_err());
+        assert!(nest_dotted(json!({"destination.port": "1", "destination": "x"}).as_object().unwrap()).is_err());
+        assert!(nest_dotted(json!({"a..b": "1"}).as_object().unwrap()).is_err());
+        let current = json!({"destination": {"port": "80", "network": "wanip"}, "target": "10.0.0.5"});
+        let changes = diff(&current, patch.as_object().unwrap(), &Redactor::default());
+        assert_eq!(
+            changes,
+            vec![FieldChange { field: "destination.port".into(), before: Some("80".into()), after: "443".into() }]
+        );
+        assert_eq!(field(&current, "destination.network"), Some(&json!("wanip")));
+        assert_eq!(field(&json!({"a.b": 1}), "a.b"), Some(&json!(1)), "nom pointé littéral d'abord");
     }
 
     #[test]
