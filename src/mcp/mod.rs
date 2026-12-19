@@ -1,5 +1,6 @@
 //! Adaptateur MCP (rmcp) : expose la couche applicative en outils, resources et prompts.
 mod confirm;
+mod events;
 pub mod http;
 mod prompts;
 mod resources;

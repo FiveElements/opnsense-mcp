@@ -85,6 +85,10 @@ pub struct Config {
     /// Délai maximal des requêtes HTTP, en secondes.
     #[arg(long, env = "OPNSENSE_TIMEOUT_SECS", default_value_t = 30)]
     pub timeout_secs: u64,
+    /// Intervalle (secondes, au moins 10) des sondes qui alimentent les abonnements aux resources
+    /// (resources/subscribe, subscriptions/listen). Aucune sonde sans abonné.
+    #[arg(long, env = "OPNSENSE_POLL_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(MIN_POLL_SECS..))]
+    pub poll_secs: u64,
     /// Transport MCP.
     #[arg(long, env = "MCP_TRANSPORT", value_enum, default_value_t = Transport::Stdio)]
     pub transport: Transport,
@@ -100,6 +104,9 @@ pub struct Config {
     #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
     pub allowed_origins: Vec<String>,
 }
+
+/// Intervalle minimal des sondes d'abonnement (charge sur OPNsense).
+pub const MIN_POLL_SECS: u64 = 10;
 
 /// Secrets qu'il ne faut pas passer en argument de ligne de commande.
 const CLI_SECRETS: [(&str, &str); 2] = [("api_secret", "OPNSENSE_API_SECRET"), ("http_token", "MCP_HTTP_TOKEN")];
@@ -204,6 +211,17 @@ mod tests {
         with_token.extend(["--http-token", "tok"]);
         let m = Config::command().try_get_matches_from(with_token).unwrap();
         assert_eq!(cli_secret_warnings(&m).len(), 2);
+    }
+
+    #[test]
+    fn poll_interval_defaults_to_30s_with_10s_floor() {
+        assert_eq!(Config::try_parse_from(BASE).unwrap().poll_secs, 30);
+        let mut args = BASE.to_vec();
+        args.extend(["--poll-secs", "10"]);
+        assert_eq!(Config::try_parse_from(args).unwrap().poll_secs, 10);
+        let mut too_fast = BASE.to_vec();
+        too_fast.extend(["--poll-secs", "5"]);
+        assert!(Config::try_parse_from(too_fast).is_err(), "moins de 10 s refusé");
     }
 
     #[test]

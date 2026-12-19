@@ -1,0 +1,333 @@
+//! Bout en bout des notifications : progression, journal MCP, abonnements aux resources
+//! (resources/subscribe et subscriptions/listen) — client rmcp ⇄ serveur (duplex) ⇄ faux OPNsense (wiremock).
+#![allow(clippy::unwrap_used, deprecated)]
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use opnsense_mcp::{
+    app::{OpnsenseService, ServicePolicy},
+    backup::FsBackupStore,
+    config::SecretString,
+    mcp::OpnsenseMcp,
+    opnsense::{HttpClient, HttpClientOptions},
+};
+use rmcp::{
+    ClientHandler, ClientServiceExt, RoleClient, ServiceExt,
+    model::{
+        CallToolRequestParams, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction, LoggingLevel,
+        LoggingMessageNotificationParam, ProgressNotificationParam, ProtocolVersion, ResourceUpdatedNotificationParam,
+        ServerNotification, SetLevelRequestParams, SubscribeRequestParams, SubscriptionFilter,
+        UnsubscribeRequestParams,
+    },
+    service::{NotificationContext, RequestContext, RunningService},
+};
+use serde_json::{Value, json};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+const POLL: Duration = Duration::from_millis(50);
+const UUID: &str = "3f0c6c1e-8a43-4f6b-9b1e-2d6a7c9e0f11";
+const SERVICES: &str = "opnsense://status/services";
+const XML: &str = "<?xml version=\"1.0\"?><opnsense><secret>TOPSECRET</secret></opnsense>";
+
+async fn setup(allow_writes: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDir) {
+    let opn = MockServer::start().await;
+    let client = HttpClient::new(HttpClientOptions {
+        base_url: opn.uri(),
+        api_key: SecretString::new("k"),
+        api_secret: SecretString::new("s"),
+        ca_cert: None,
+        insecure: false,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = OpnsenseService::new(
+        Arc::new(client),
+        Arc::new(FsBackupStore::new(dir.path(), 5)),
+        ServicePolicy { allow_writes, redact_pubkeys: false },
+    );
+    (opn, OpnsenseMcp::new(Arc::new(svc), false).with_poll_interval(POLL), dir)
+}
+
+/// Client qui confirme (simule l'humain) et enregistre les notifications reçues.
+#[derive(Clone, Default)]
+struct Observer {
+    progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
+    logs: Arc<Mutex<Vec<LoggingMessageNotificationParam>>>,
+    updates: Arc<Mutex<Vec<String>>>,
+}
+
+impl ClientHandler for Observer {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities.elicitation = Some(Default::default());
+        info
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _ctx: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, rmcp::ErrorData> {
+        Ok(ElicitResult::new(ElicitationAction::Accept).with_content(json!({"confirm": true})))
+    }
+
+    async fn on_progress(&self, params: ProgressNotificationParam, _ctx: NotificationContext<RoleClient>) {
+        self.progress.lock().unwrap().push(params);
+    }
+
+    async fn on_logging_message(&self, params: LoggingMessageNotificationParam, _ctx: NotificationContext<RoleClient>) {
+        self.logs.lock().unwrap().push(params);
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _ctx: NotificationContext<RoleClient>,
+    ) {
+        self.updates.lock().unwrap().push(params.uri);
+    }
+}
+
+async fn connect(server: OpnsenseMcp, observer: Observer) -> RunningService<RoleClient, Observer> {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve(a).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    observer.serve(b).await.unwrap()
+}
+
+async fn mount_firewall(opn: &MockServer) {
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(XML))
+        .mount(opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/firewall/filter/apply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK\n"})))
+        .mount(opn)
+        .await;
+    Mock::given(path("/api/core/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"metadata": {}})))
+        .mount(opn)
+        .await;
+}
+
+fn apply_firewall() -> CallToolRequestParams {
+    CallToolRequestParams::new("apply").with_arguments(json!({"kind": "firewall.rule"}).as_object().unwrap().clone())
+}
+
+fn services(running: bool) -> Value {
+    json!({"rows": [{"id": "unbound", "name": "unbound", "description": "DNS", "running": if running { 1 } else { 0 }}], "total": 1})
+}
+
+/// Mock de core/service/search : `first` pour les `n` premières lectures, puis `then`.
+async fn mount_services(opn: &MockServer, first: Value, n: u64, then: Value) {
+    Mock::given(path("/api/core/service/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(n)
+        .with_priority(1)
+        .mount(opn)
+        .await;
+    Mock::given(path("/api/core/service/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(then))
+        .with_priority(2)
+        .mount(opn)
+        .await;
+}
+
+async fn service_reads(opn: &MockServer) -> usize {
+    opn.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/api/core/service/search").count()
+}
+
+async fn wait_for(mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("délai dépassé");
+}
+
+#[tokio::test]
+async fn capabilities_advertise_subscribe_and_logging_without_list_changed() {
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect(server, Observer::default()).await;
+    let caps = &client.peer_info().unwrap().capabilities;
+    let resources = caps.resources.as_ref().unwrap();
+    assert_eq!(resources.subscribe, Some(true));
+    assert_eq!(resources.list_changed, None, "liste fixe");
+    assert!(caps.logging.is_some());
+    assert_eq!(caps.tools.as_ref().unwrap().list_changed, None);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn firewall_apply_streams_progress_and_respects_log_level() {
+    let (opn, server, _dir) = setup(true).await;
+    mount_firewall(&opn).await;
+    let observer = Observer::default();
+    let client = connect(server, observer.clone()).await;
+
+    // Sans logging/setLevel : progression, mais aucun message de journal.
+    let res = client.call_tool(apply_firewall()).await.unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    let progress = observer.progress.lock().unwrap().clone();
+    assert!(progress.len() >= 4, "{progress:?}");
+    assert!(progress.windows(2).all(|w| w[0].progress < w[1].progress), "croissante");
+    let last = progress.last().unwrap();
+    assert_eq!(Some(last.progress), last.total, "terminée");
+    assert!(progress.iter().any(|p| p.message.as_deref().unwrap_or_default().contains("sauvegarde")));
+    assert!(observer.logs.lock().unwrap().is_empty(), "journal muet sans setLevel");
+
+    // setLevel(notice) : seuls notice et au-delà.
+    client.set_level(SetLevelRequestParams::new(LoggingLevel::Notice)).await.unwrap();
+    client.call_tool(apply_firewall()).await.unwrap();
+    let logs = observer.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_eq!(logs[0].level, LoggingLevel::Notice);
+    assert_eq!(logs[0].logger.as_deref(), Some("opnsense-mcp"));
+
+    // setLevel(info) : la sauvegarde est aussi journalisée, sans contenu de config.xml.
+    client.set_level(SetLevelRequestParams::new(LoggingLevel::Info)).await.unwrap();
+    client.call_tool(apply_firewall()).await.unwrap();
+    let logs = observer.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 3, "{logs:?}");
+    assert_eq!(logs[1].level, LoggingLevel::Info);
+    let all = format!("{logs:?}{:?}", observer.progress.lock().unwrap());
+    assert!(!all.contains("TOPSECRET") && !all.contains("<opnsense"), "{all}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_streams_progress() {
+    let (opn, server, _dir) = setup(true).await;
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(XML))
+        .mount(&opn)
+        .await;
+    Mock::given(path(format!("/api/kea/dhcpv4/get_reservation/{UUID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reservation": {"hostname": "tv"}})))
+        .mount(&opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/kea/dhcpv4/del_reservation/{UUID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"result": "deleted"})))
+        .expect(1)
+        .mount(&opn)
+        .await;
+    let observer = Observer::default();
+    let client = connect(server, observer.clone()).await;
+    let res = client
+        .call_tool(
+            CallToolRequestParams::new("delete")
+                .with_arguments(json!({"kind": "kea.reservation", "uuid": UUID}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    let steps: Vec<(f64, Option<f64>)> =
+        observer.progress.lock().unwrap().iter().map(|p| (p.progress, p.total)).collect();
+    assert_eq!(steps, vec![(1.0, Some(4.0)), (2.0, Some(4.0)), (3.0, Some(4.0)), (4.0, Some(4.0))]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn resources_subscribe_notifies_changes_then_stops_polling() {
+    let (opn, server, _dir) = setup(false).await;
+    mount_services(&opn, services(true), 2, services(false)).await;
+    let observer = Observer::default();
+    let client = connect(server, observer.clone()).await;
+
+    tokio::time::sleep(POLL * 4).await;
+    assert_eq!(service_reads(&opn).await, 0, "aucune sonde sans abonné");
+
+    client.subscribe(SubscribeRequestParams::new(SERVICES)).await.unwrap();
+    client.subscribe(SubscribeRequestParams::new(SERVICES)).await.unwrap(); // idempotent
+    let updates = observer.updates.clone();
+    wait_for(|| !updates.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(POLL * 4).await;
+    assert_eq!(*observer.updates.lock().unwrap(), vec![SERVICES.to_owned()], "une notification par changement");
+
+    client.unsubscribe(UnsubscribeRequestParams::new(SERVICES)).await.unwrap();
+    tokio::time::sleep(POLL * 2).await;
+    let reads = service_reads(&opn).await;
+    tokio::time::sleep(POLL * 6).await;
+    assert_eq!(service_reads(&opn).await, reads, "sonde arrêtée après le dernier désabonnement");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_end_stops_polling() {
+    let (opn, server, _dir) = setup(false).await;
+    mount_services(&opn, services(true), 1, services(true)).await;
+    let client = connect(server, Observer::default()).await;
+    client.subscribe(SubscribeRequestParams::new(SERVICES)).await.unwrap();
+    tokio::time::sleep(POLL * 3).await;
+    assert!(service_reads(&opn).await >= 1);
+    client.cancel().await.unwrap();
+    tokio::time::sleep(POLL * 3).await;
+    let reads = service_reads(&opn).await;
+    tokio::time::sleep(POLL * 6).await;
+    assert_eq!(service_reads(&opn).await, reads, "fin de session : plus de sonde");
+}
+
+#[tokio::test]
+async fn non_watchable_resources_are_refused() {
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect(server, Observer::default()).await;
+    for uri in ["opnsense://kinds", "opnsense://status/system", "file:///etc/passwd"] {
+        assert!(client.subscribe(SubscribeRequestParams::new(uri)).await.is_err(), "{uri}");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn subscriptions_listen_streams_resource_updates() {
+    let (opn, server, _dir) = setup(false).await;
+    mount_services(&opn, services(true), 2, services(false)).await;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve(a).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    // Cycle de vie sans initialize (discover) : subscriptions/listen au lieu de resources/subscribe.
+    let client = ()
+        .serve_with_lifecycle(
+            b,
+            rmcp::ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2025_11_25] },
+        )
+        .await
+        .unwrap();
+    let mut subscription = client
+        .listen(
+            SubscriptionFilter::builder()
+                .tools_list_changed()
+                .resource_subscriptions([SERVICES, "opnsense://kinds"])
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        subscription.acknowledged(),
+        &SubscriptionFilter::builder().resource_subscription(SERVICES).build(),
+        "seule la resource observable est acceptée, pas de listChanged"
+    );
+    let n = tokio::time::timeout(Duration::from_secs(5), subscription.next()).await.unwrap().unwrap().unwrap();
+    let ServerNotification::ResourceUpdatedNotification(update) = n else { panic!("{n:?}") };
+    assert_eq!(update.params.uri, SERVICES);
+
+    subscription.cancel().await.unwrap();
+    tokio::time::sleep(POLL * 3).await;
+    let reads = service_reads(&opn).await;
+    tokio::time::sleep(POLL * 6).await;
+    assert_eq!(service_reads(&opn).await, reads, "annulation de listen : sonde arrêtée");
+    client.cancel().await.unwrap();
+}
