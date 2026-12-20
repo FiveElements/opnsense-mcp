@@ -5,6 +5,29 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ## Unreleased
 
+### Fonctionnalités
+
+- **Comptes et clés d'API en lecture** (#2) : `api_get`/`api_search` sur `auth/user`, `auth/group`, `auth/priv` et les
+  listes de clés d'API ; graine OTP, URI OTP, clés SSH, hachages et secrets masqués ; clé d'API réduite à un préfixe de
+  6 caractères (`key`, `id`, `uuid` retirés), réponse refusée si une clé entière subsiste ; recherche par phrase refusée
+  sur les comptes et les clés (oracle). Les écritures du module `auth` restent interdites (élévation de privilèges).
+- **Firmware** (#3) : `core/firmware/get`, `getOptions`, `running`, `upgradestatus` et `info` (vue réduite) sont des
+  lectures `api_get` (plus `action (critical)` dans `find_endpoints`) ; `core/firmware/log` lisible sans confirmation
+  (effacement refusé) ; réponses du firmware ramenées sous 60 Ko (`truncated: true`).
+- **Export du certificat public** (#4) : `action trust/{ca,cert}/generate_file/<uuid>/crt` sans confirmation ; tout autre
+  type (`prv`, `pkcs12`, `csr`…) refusé avant l'appel, réponse refusée si elle contient un bloc `PRIVATE KEY`, un PEM
+  encodé ou un PKCS#12.
+- **Lectures inoffensives sans confirmation** (#5) : une lecture GET reconnue n'est plus une action ; `api_get` pour
+  `diagnostics/dns/reverse_lookup` (`address` validée), `trust/cert/user_list`, `trust/*/raw_dump` (PEM retiré),
+  `captiveportal/voucher/list_providers` et `list_voucher_groups`, `core/menu/tree`, `ids/settings/check_policy_rule`,
+  `relayd/settings/dirty`, `chrony/service/chronyauthdata`, `iperf/*/view` et des tests de présence de paquets ; `action`
+  `none` pour `smart/service/{list,info,logs}` et `bind/general/zonetest`.
+
+### Sécurité
+
+- `captiveportal/voucher/list_vouchers` n'est plus lisible par `api_get` (identifiants des vouchers) : seulement par
+  `action`, avec confirmation.
+
 ### Intégration continue
 
 - **CI sur la PR de release sans secret** : la PR de release-please, ouverte avec `GITHUB_TOKEN`, ne déclenchait pas

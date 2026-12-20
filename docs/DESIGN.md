@@ -294,6 +294,26 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   valeur partiellement masquée est toujours signalée dans un diff (pas d'oracle d'égalité) et une écriture qui contient
   `<set>` au milieu d'une valeur est refusée (`normalize_patch`) : elle remplacerait le vrai secret.
 
+## Comptes et clés d'API (`domain/auth.rs`)
+- **Lecture seule masquée**, sans kind (`DENIED_MODULES` des kinds inchangé) : `auth::READS` (`user/search`, `user/get`,
+  `user/search_api_key`, `user_api_key/search`, `group/search`, `group/get`, `priv/search`, `priv/get`, `priv/get_item`) sont
+  des exceptions de `Catalog::is_denied` ; tout le reste du module reste exclu (`forbidden` dans `action`, refusé par
+  `api_get`/`api_search`) : `new_otp_seed` (GET qui génère une graine), `download` (CSV), `user_api_key/get/<id>` (l'id est
+  le base64 de la clé entière) et toutes les écritures.
+- **Faits 26.7.11** : `searchBase('user')` et `getBase` renvoient `otp_seed` en clair (et `otp_uri` qui le contient),
+  `authorizedkeys` décodé, `password` (`UpdateOnlyTextField`) et `apikeys` (`ApiKeyField`) vides ; `getApiKeys`/`ApiKey`
+  renvoient la clé entière (`key`), `id` = `base64(key)` et, pour `user_api_key`, `uuid` = `id` ; le secret est haché
+  (`crypt $6$`) et jamais renvoyé.
+- **`auth::sanitize`** (avant le `Redactor`, dans `api_get` et pour chaque ligne d'`api_search`) : `SECRET_FIELDS` →
+  `<set>`/`<empty>` ; sur les chemins de clés, `key` → `prefix` (6 caractères + « … »), `id` et `uuid` retirés ; toute chaîne
+  au format crypt masquée ; **contrôle de sortie** : si une clé ou un id lu dans la réponse brute figure encore dans la
+  réponse masquée, erreur `Unexpected` et rien n'est renvoyé.
+- **Oracle de recherche** : `searchBase` cherche dans tous les champs (graine OTP, clé) ; `searchPhrase` (`api_get`) et
+  `phrase`/`filters` (`api_search`) sont refusés sur `auth/user` et `auth/user_api_key` (`auth::phrase_refusal`).
+- **Écritures interdites, choix délibéré** : créer un compte, une clé d'API, une graine OTP ou changer des privilèges est une
+  élévation de privilèges ; la clé générée reviendrait en clair à l'agent et resterait valable hors du MCP (ni
+  confirmation, ni sauvegarde, ni changeset). Aucune confirmation humaine ne l'ouvre ; la GUI reste le seul chemin.
+
 ## Lectures et actions génériques
 - **Catalogue** (`data/opnsense_endpoints.json`) : régénéré au tag 26.7.11 en lançant le collecteur de opnsense/docs sur les sources
   du tag (la documentation publiée suit la branche de développement), plus les `__call` connus (`SUPPLEMENT` de
@@ -308,11 +328,36 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   diagnostics FRR, état des interfaces…). Restent refusés : flux SSE, exports CSV ou porteurs de secrets, contenu de trafic, cache DNS.
   Paramètres de requête dans `query` (`Catalog::check_query`), jamais de `?` dans le chemin : `limit`/`offset` partout,
   `current`/`rowCount` (≤ 50)/`searchPhrase` sur les recherches, `QUERY_BY_PATH` (`digest` du journal du pare-feu) ;
-  entiers bornés, jetons alphanumériques, texte d'une ligne ; encodés par le client HTTP. Défauts : `limit` = 50 sur les
-  journaux (`LOG_READS`), `current` = 1 et `rowCount` = 50 sur les recherches.
+  entiers bornés, jetons alphanumériques, texte d'une ligne, adresse IP (`address` de `diagnostics/dns/reverse_lookup`,
+  `QueryValue::Ip`) ; encodés par le client HTTP. Défauts : `limit` = 50 sur les journaux (`LOG_READS`), `current` = 1
+  et `rowCount` = 50 sur les recherches.
+- **Lectures confirmées** (`CONFIRMED_READS`) : GET sans effet de bord mais porteurs d'identifiants d'accès, refusés par
+  `api_get` et laissés à `action` (confirmation) : `captiveportal/voucher/list_vouchers` (`username` de chaque voucher, qui
+  suffit à se connecter au portail). **Texte avec PEM** (`PEM_TEXT_READS`, `trust/*/raw_dump` : `openssl x509|crl -text`
+  suivi du certificat) : `Redactor::redact_pem_text` retire les blocs PEM du texte au lieu de masquer toute la valeur.
+- **Balayage des faux positifs** (issue #5, vérifié dans le source 26.7.11) : endpoints GET sans écriture ni commande
+  classés `confirm`/`critical` faute de préfixe de lecture, ajoutés à `READ_PATHS` (résolution inverse, `trust/*/raw_dump`,
+  `trust/cert/user_list`, `core/menu/tree`, `ids/settings/check_policy_rule`, `relayd/settings/dirty`,
+  `chrony/service/chronyauthdata`, `iperf/*/view`, `*/service/check{clamav,redis,rspamd}` = `opnsense-version -c`), lectures
+  en POST passées en `none` (`smart/service/{list,info,logs}`, `bind/general/zonetest`). Laissés confirmés : rechargement de
+  templates (`haproxy/maintenance/cert_*`), commandes configd à effet (`core/hasync_status/remote_service`, `hwprobe/service/report`
+  qui envoie un rapport, `acmeclient/actions/*_identity`), exports CSV ou binaires (`*/download_*`, `export*`, `core/dashboard/picture`
+  au-delà de 64 Ko), `quagga/diagnostics/generalrunningconfig` et `ipsec/connections/swanctl` (configuration avec secrets).
 - **`core/firmware/info`** : jamais appelé (paquets locaux et distants d'un bloc, > 64 Ko, sans pagination ni filtre en
   26.7.11) ; `OpnsenseService::firmware_info` compose une vue réduite (`system_information`, `firmware/running`,
   `firmware/get`) et pagine les plugins configurés par `limit`/`offset`.
+- **Firmware** (issue #3) : les GET (`get`, `getOptions`, `running`, `upgradestatus`, `info`) sont des lectures `api_get`
+  (`classify` les renvoie vers `api_get` malgré la règle `core/firmware/*` critique) ; lectures en POST en `none`
+  (`status`, `changelog`, `details`, `license`, `log` : `logAction($clear)` efface le journal si le paramètre est non vide,
+  refusé par `system::check_body`). Toute réponse `core/firmware/*` (`api_get` et `action`) passe par `cap_response` :
+  sous 60 Ko de JSON, la plus grande chaîne est raccourcie (fin gardée pour un champ `*log*`) ou la plus grande liste
+  coupée, avec `truncated: true`.
+- **Export de certificat** (issue #4, `overrides/system.rs`) : `generateFileAction` (26.7.11) sert `crt` (`crt_payload`),
+  `csr`, `prv` (`prv_payload` en clair) et `pkcs12` (certificat et clé, `payload_b64`) ; type absent = `crt`. Règle `none`,
+  `check_body` n'accepte que `generate_file/<uuid>` ou `generate_file/<uuid>/crt` sans corps (refus en `dry_run` aussi) ;
+  contrôle de sortie `public_certificate` : réponse refusée si elle contient `PRIVATE KEY` (toute casse), un PEM encodé en
+  base64 ou `payload_b64`, ou si `payload` n'est pas fait que de blocs `CERTIFICATE` ; `payload` est alors renvoyé tel quel
+  (le masquage par contenu le remplacerait par `<set>`), le reste masqué.
 - **Recherches bornées** (`BOUNDED_SEARCHES`, `search` et `api_search`) : `ids/service/query_alerts` relit `eve.json` à rebours
   jusqu'à `offset + rowCount` alertes retenues (pas de filtre de date) ; 50 lignes par page, 20 pages au plus (refus avant
   tout appel), 20 s par page puis `read_timeout`.
@@ -325,7 +370,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   requête, à cause des réponses chunked corrompues au-delà de ~64 Ko) et `filters` (16 au plus, noms simples, scalaires ou listes de
   scalaires, sans écraser `current`/`rowCount`/`searchPhrase`/`sort`).
 - **`action`** (`domain/actions.rs`) : refus si l'endpoint est absent du catalogue ; `forbidden` pour les flux et l'effacement
-  des journaux ; puis table `RULES` (première règle qui correspond, `*` = segment quelconque) ; puis `forbidden` pour les
+  des journaux ; puis table `RULES` (première règle qui correspond, `*` = segment quelconque), sauf pour une lecture GET
+  reconnue (`is_safe_read`) qu'une règle non `forbidden` ne transforme jamais en action (renvoi vers `api_get`) ; puis `forbidden` pour les
   endpoints exclus des lectures (auth, sauvegardes, générateurs de clés) ; puis renvoi vers les outils de kind (CRUD et apply d'un
   type connu : l'apply du pare-feu garde ainsi ses sondes) et vers `api_get`/`api_search` (lectures) ; sinon `critical` dans un
   module critique, `confirm` ailleurs. `core/service/*` est interdit (passer par `service_control` et sa liste de services

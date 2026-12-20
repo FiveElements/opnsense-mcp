@@ -594,3 +594,163 @@ async fn ids_alert_search_is_bounded() {
     let err = svc.api_search("ids/service/query_alerts", &SearchOptions::default(), &Map::new()).await.unwrap_err();
     assert_eq!(err.code(), "read_timeout");
 }
+
+// ---------- issues #2 à #5 : auth, firmware, export de certificat, lectures inoffensives ----------
+
+/// Issue #2 : comptes, groupes et clés d'API lisibles, masqués (graine OTP, clés SSH, hachages, clé d'API réduite
+/// à un préfixe) ; écritures, génération de graine OTP et recherche par phrase refusées.
+#[tokio::test]
+async fn auth_reads_are_masked_and_writes_refused() {
+    let key = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3";
+    let id = "UVVKRFJFVkdSMGhKU2t0TVRVNVBVRkZTVTFSVlZsZFlXVnBo";
+    let api = FakeApi::new()
+        .on(
+            "auth/user/search",
+            json!({"rows": [{"uuid": UUID, "name": "alice", "otp_seed": "JBSWY3DPEHPK3PXP", "authorizedkeys": "ssh-ed25519 AAAAC3NzaC1 alice", "password": "", "is_admin": "1"}], "total": 1}),
+        )
+        .on(
+            &format!("auth/user/get/{UUID}"),
+            json!({"user": {"name": "alice", "otp_seed": "JBSWY3DPEHPK3PXP", "otp_uri": "otpauth://totp/alice@fw?secret=JBSWY3DPEHPK3PXP&issuer=OPNsense", "password": "$argon2id$v=19$m=65536$abc", "priv": "page-all"}}),
+        )
+        .on("auth/user/search_api_key", json!({"rows": [{"username": "root", "key": key, "id": id, "created": "1700000000", "descr": "mcp"}], "total": 1}))
+        .on("auth/user_api_key/search", json!({"rows": [{"uuid": id, "username": "root", "key": key, "created": "1700000000", "descr": "mcp"}], "total": 1}))
+        .on("auth/group/search", json!({"rows": [{"uuid": UUID, "name": "admins", "member": "0,2000", "priv": "page-all"}], "total": 1}));
+    let (svc, api, _) = service(api);
+    let opts = SearchOptions::default();
+    let users = svc.api_search("auth/user/search", &opts, &Map::new()).await.unwrap();
+    assert_eq!(users.rows[0]["name"], "alice");
+    assert_eq!(users.rows[0]["otp_seed"], "<set>");
+    assert_eq!(users.rows[0]["authorizedkeys"], "<set>");
+    let user = svc.api_get(&format!("auth/user/get/{UUID}"), &Map::new()).await.unwrap();
+    assert_eq!(user["user"]["otp_uri"], "<set>");
+    assert_eq!(user["user"]["password"], "<set>");
+    assert!(!user.to_string().contains("JBSWY3DP") && !user.to_string().contains("argon2"));
+    for out in [
+        svc.api_get("auth/user/search_api_key", &Map::new()).await.unwrap(),
+        serde_json::to_value(svc.api_search("auth/user_api_key/search", &opts, &Map::new()).await.unwrap().rows)
+            .unwrap(),
+    ] {
+        let text = out.to_string();
+        assert!(text.contains("QUJDRE…") && text.contains("root"), "{text}");
+        assert!(!text.contains(key) && !text.contains(id), "{text}");
+    }
+    let groups = svc.api_search("auth/group/search", &opts, &Map::new()).await.unwrap();
+    assert_eq!(groups.rows[0]["name"], "admins");
+    // recherche par phrase : oracle sur graines OTP et clés d'API, refusée avant tout appel
+    let phrase = SearchOptions { phrase: Some("JB".into()), ..Default::default() };
+    let before = api.calls().len();
+    assert!(svc.api_search("auth/user/search", &phrase, &Map::new()).await.is_err());
+    assert!(svc.api_search("auth/user_api_key/search", &phrase, &Map::new()).await.is_err());
+    assert!(svc.api_get("auth/user/search", &obj(json!({"searchPhrase": "JB"}))).await.is_err());
+    // écritures, génération de secrets, export : refusés sans appel
+    let yes = Human::says(Confirmation::Approved);
+    for p in [
+        "auth/user/add",
+        "auth/user/add_api_key/root",
+        "auth/user/set/u",
+        "auth/group/del/u",
+        "auth/user_api_key/del/u",
+        "auth/priv/set_item/page-all",
+    ] {
+        let err = svc.action(p, None, false, &yes).await.unwrap_err();
+        assert!(err.to_string().contains("jamais"), "{p}: {err}");
+    }
+    for p in ["auth/user/new_otp_seed", "auth/user/download", &format!("auth/user_api_key/get/{id}")] {
+        assert!(svc.api_get(p, &Map::new()).await.is_err(), "{p}");
+    }
+    assert!(yes.asked().is_empty());
+    assert_eq!(api.calls().len(), before);
+}
+
+/// Issue #3 : lectures du firmware sans confirmation, réponses bornées sous 64 Ko ; effacement du journal refusé.
+#[tokio::test]
+async fn firmware_reads_are_free_and_bounded() {
+    let log = "ligne de mise à jour\n".repeat(10_000);
+    let api = FakeApi::new()
+        .on("core/firmware/upgradestatus", json!({"status": "running", "log": format!("début\n{log}fin")}))
+        .on("core/firmware/log", json!({"status": "ok", "log": "x".repeat(200_000)}))
+        .on("core/firmware/getOptions", json!({"mirrors": {"default": "Default"}}));
+    let (svc, api, _) = service(firmware_fakes(api, ""));
+    let nobody = Human::says(Confirmation::Declined);
+    for p in ["core/firmware/get", "core/firmware/running", "core/firmware/getOptions", "core/firmware/info"] {
+        let out = svc.api_get(p, &Map::new()).await.unwrap();
+        assert!(out.to_string().len() < 64 * 1024, "{p}");
+        assert!(!out.to_string().contains("ABCD-1234-SECRET"), "{p}");
+    }
+    let status = svc.api_get("core/firmware/upgradestatus", &Map::new()).await.unwrap();
+    let text = status.to_string();
+    assert!(text.len() < 64 * 1024, "{}", text.len());
+    assert_eq!(status["truncated"], true);
+    assert!(status["log"].as_str().unwrap().ends_with("fin"), "fin du journal gardée");
+    let out = svc.action("core/firmware/log", None, false, &nobody).await.unwrap();
+    assert_eq!(out.risk, ActionRisk::None);
+    assert!(serde_json::to_string(&out).unwrap().len() < 64 * 1024);
+    assert!(svc.action("core/firmware/log/1", None, false, &nobody).await.is_err(), "effacement refusé");
+    assert!(nobody.asked().is_empty());
+    assert!(posts(&api).iter().all(|p| !p.contains("log/1")));
+}
+
+/// Issue #4 : export du certificat public sans confirmation ; clé privée refusée à l'entrée et à la sortie.
+#[tokio::test]
+async fn certificate_export_returns_only_the_public_certificate() {
+    let cert = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----\n";
+    let api = FakeApi::new()
+        .on(&format!("trust/ca/generate_file/{UUID}/crt"), json!({"status": "ok", "descr": "ca", "payload": cert}))
+        .on(&format!("trust/cert/generate_file/{UUID}"), json!({"status": "ok", "descr": "web", "payload": cert}))
+        .on(
+            &format!("trust/cert/generate_file/{UUID}/crt"),
+            json!({"status": "ok", "payload": format!("{cert}-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n")}),
+        );
+    let (svc, api, _) = service(api);
+    let nobody = Human::says(Confirmation::Declined);
+    for p in [format!("trust/ca/generate_file/{UUID}/crt"), format!("trust/cert/generate_file/{UUID}")] {
+        let out = svc.action(&p, None, false, &nobody).await.unwrap();
+        assert_eq!(out.risk, ActionRisk::None, "{p}");
+        assert_eq!(out.response["payload"], cert, "{p}");
+        assert!(out.backup.is_none());
+    }
+    // OPNsense renverrait une clé avec le certificat : réponse refusée, rien de la clé ne sort
+    let err = svc.action(&format!("trust/cert/generate_file/{UUID}/crt"), None, false, &nobody).await.unwrap_err();
+    assert!(err.to_string().contains("PRIVATE KEY") && !err.to_string().contains("MIIE"), "{err}");
+    let before = api.calls().len();
+    for t in ["prv", "pkcs12", "p12", "csr"] {
+        let err = svc.action(&format!("trust/cert/generate_file/{UUID}/{t}"), None, false, &nobody).await.unwrap_err();
+        assert!(err.to_string().contains("jamais"), "{t}: {err}");
+    }
+    assert!(
+        svc.action(&format!("trust/ca/generate_file/{UUID}/prv"), None, true, &nobody).await.is_err(),
+        "dry_run aussi"
+    );
+    assert_eq!(api.calls().len(), before);
+    assert!(nobody.asked().is_empty());
+}
+
+/// Issue #5 : lectures inoffensives sans confirmation (api_get), vouchers toujours confirmés.
+#[tokio::test]
+async fn harmless_reads_skip_confirmation() {
+    let dump = "Certificate:\n    Subject: CN=fw\nSHA256 Fingerprint=AB:CD\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    let api = FakeApi::new()
+        .on("diagnostics/dns/reverse_lookup", json!({"192.0.2.1": "host.example"}))
+        .on("trust/cert/user_list", json!({"rows": [{"name": "root"}], "count": 1}))
+        .on(&format!("trust/cert/raw_dump/{UUID}"), json!({"stdout": dump, "stderr": ""}))
+        .on("captiveportal/voucher/list_providers", json!(["Vouchers"]))
+        .on("captiveportal/voucher/list_voucher_groups/Vouchers", json!(["g1"]))
+        .on("captiveportal/voucher/list_vouchers/Vouchers/g1", json!([{"username": "abcdef", "state": "unused"}]));
+    let (svc, api, _) = service(api);
+    let out = svc.api_get("diagnostics/dns/reverse_lookup", &obj(json!({"address": "192.0.2.1"}))).await.unwrap();
+    assert_eq!(out["192.0.2.1"], "host.example");
+    assert!(svc.api_get("diagnostics/dns/reverse_lookup", &obj(json!({"address": "host; id"}))).await.is_err());
+    assert_eq!(svc.api_get("trust/cert/user_list", &Map::new()).await.unwrap()["rows"][0]["name"], "root");
+    let raw = svc.api_get(&format!("trust/cert/raw_dump/{UUID}"), &Map::new()).await.unwrap();
+    let stdout = raw["stdout"].as_str().unwrap();
+    assert!(stdout.contains("Subject: CN=fw") && stdout.contains("<set>") && !stdout.contains("MIIB"), "{stdout}");
+    assert_eq!(svc.api_get("captiveportal/voucher/list_providers", &Map::new()).await.unwrap()[0], "Vouchers");
+    assert_eq!(svc.api_get("captiveportal/voucher/list_voucher_groups/Vouchers", &Map::new()).await.unwrap()[0], "g1");
+    // identifiants des vouchers : api_get refusé, action confirmée
+    assert!(svc.api_get("captiveportal/voucher/list_vouchers/Vouchers/g1", &Map::new()).await.is_err());
+    let no = Human::says(Confirmation::Declined);
+    let err = svc.action("captiveportal/voucher/list_vouchers/Vouchers/g1", None, false, &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined));
+    assert_eq!(no.asked().len(), 1);
+    assert!(api.paths().iter().all(|p| !p.contains("list_vouchers")));
+}
