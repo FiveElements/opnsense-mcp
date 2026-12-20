@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::{
     backup::memory::MemoryBackupStore,
-    domain::kinds::{KindId, KindSpec},
+    domain::kinds::{CrudVerb, KindId, KindSpec},
     opnsense::fake::{Fault, ModelApi},
 };
 
@@ -399,4 +399,129 @@ async fn a_failed_rollback_is_reported_with_its_counts() {
     let json = err.to_json();
     assert_eq!(json["status"], "partial_rollback_failed");
     assert_eq!(json["not_rolled_back"], 2);
+}
+
+// ---------- toggles, suppressions en cascade et réponses perdues dans un lot ----------
+
+fn ho() -> &'static KindSpec {
+    KindId::of("unbound.host_override").spec()
+}
+
+fn ha() -> &'static KindSpec {
+    KindId::of("unbound.host_alias").spec()
+}
+
+/// Surcharges Unbound (h1 activée, portant l'alias a1 ; h2 désactivée ; h3 activée).
+fn overrides() -> ModelApi {
+    model()
+        .collection(ha())
+        .cascade(ho(), ha(), "host")
+        .row(ho(), "h1", json!({"hostname": "nas", "domain": "lan", "server": "192.0.2.5", "enabled": "1"}))
+        .row(ho(), "h2", json!({"hostname": "tv", "domain": "lan", "server": "192.0.2.6", "enabled": "0"}))
+        .row(ho(), "h3", json!({"hostname": "cam", "domain": "lan", "server": "192.0.2.7", "enabled": "1"}))
+        .row(ha(), "a1", json!({"host": "h1", "hostname": "files", "domain": "lan"}))
+}
+
+fn toggle(uuid: &str, enabled: bool) -> BatchOp {
+    op(json!({"op": "toggle", "kind": "unbound.host_override", "uuid": uuid, "enabled": enabled}))
+}
+
+/// Activer hors module critique : sans question (comme l'outil unitaire) ; déjà dans l'état demandé : rien
+/// d'écrit ; désactiver : question, avec l'état avant → après.
+#[tokio::test]
+async fn toggles_in_a_batch_are_confirmed_only_when_disabling() {
+    let (svc, api, backups) = svc(overrides());
+    let no = Recorder::new(Confirmation::Declined);
+    let out = svc.batch(vec![toggle("h2", true), toggle("h3", true)], false, &no).await.unwrap();
+    assert!(no.asked().is_empty(), "activation hors module critique : pas de question");
+    assert_eq!(out.status, "written");
+    assert_eq!((out.ops[0].status, out.ops[1].status), ("written", "unchanged"));
+    assert_eq!(out.ops[1].note.as_deref(), Some("aucun changement : déjà activé"));
+    assert_eq!(api.rows(ho())["h2"]["enabled"], "1");
+    // Rien à écrire du tout : ni question ni sauvegarde.
+    let stored = backups.stored.lock().unwrap().len();
+    let out = svc.batch(vec![toggle("h3", true)], false, &no).await.unwrap();
+    assert_eq!(out.status, "unchanged");
+    assert_eq!(backups.stored.lock().unwrap().len(), stored);
+    // Désactiver : refusé sans accord, puis écrit avec.
+    let err = svc.batch(vec![toggle("h1", false)], false, &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined), "{err}");
+    assert_eq!(api.rows(ho())["h1"]["enabled"], "1", "rien d'écrit sans accord");
+    let q = &no.asked()[0];
+    assert!(q.contains("désactiver unbound.settings.host_override h1") && q.contains("activé → désactivé"), "{q}");
+    let yes = Recorder::new(Confirmation::Approved);
+    svc.batch(vec![toggle("h1", false)], false, &yes).await.unwrap();
+    assert_eq!(yes.asked().len(), 1);
+    assert_eq!(api.rows(ho())["h1"]["enabled"], "0");
+}
+
+/// Suppression avec objets rattachés : la question les liste ; un échec plus loin dans le lot recrée le parent et
+/// ses rattachés (sous le nouvel uuid).
+#[tokio::test]
+async fn a_cascading_delete_is_shown_and_fully_undone_with_the_batch() {
+    let (svc, api, _) = svc(overrides());
+    let set_h2 = ho().crud_path(CrudVerb::Set).unwrap().arg("h2").unwrap().to_string();
+    api.fail(&set_h2, Fault::Rejected("validation"));
+    let confirm = Recorder::new(Confirmation::Approved);
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "unbound.host_override", "uuid": "h1"})),
+        op(json!({"op": "update", "kind": "unbound.host_override", "uuid": "h2", "item": {"description": "x"}})),
+    ];
+    let err = svc.batch(ops, false, &confirm).await.unwrap_err();
+    let q = &confirm.asked()[0];
+    assert!(
+        q.contains("ATTENTION : 1 objet(s) rattaché(s) supprimé(s) avec lui : unbound.settings.host_alias a1"),
+        "{q}"
+    );
+    let ServiceError::BatchFailed { index, state, report, .. } = &err else { panic!("{err}") };
+    assert_eq!((*index, *state), (2, ChangesetState::Partial));
+    let new_host = report.mutations[0].rollback.as_ref().and_then(|r| r.new_uuid.clone()).expect("parent recréé");
+    let hosts = api.rows(ho());
+    assert_eq!(hosts.len(), 3);
+    assert_eq!(hosts[&new_host]["hostname"], "nas");
+    let aliases = api.rows(ha());
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases.values().next().unwrap()["host"], json!(new_host), "alias rattaché au parent recréé");
+}
+
+/// Objets rattachés illisibles : le lot est refusé avant toute question et toute écriture.
+#[tokio::test]
+async fn unreadable_attached_objects_refuse_the_batch() {
+    let (svc, api, _) = svc(overrides());
+    api.fail_always(&ha().search_path().unwrap().to_string(), Fault::Http(500));
+    let confirm = Recorder::new(Confirmation::Approved);
+    let ops = vec![op(json!({"op": "delete", "kind": "unbound.host_override", "uuid": "h1"}))];
+    let err = svc.batch(ops, false, &confirm).await.unwrap_err();
+    assert!(err.to_string().contains("rattachés (suppression en cascade) illisibles"), "{err}");
+    assert!(confirm.asked().is_empty());
+    assert!(api.rows(ho()).contains_key("h1"));
+    assert!(api.posts().iter().all(|p| p.contains("search")), "{:?}", api.posts());
+}
+
+/// Réponse perdue au milieu du lot : l'écriture est vérifiée par relecture (jamais renvoyée) et le lot continue.
+#[tokio::test]
+async fn a_lost_response_in_a_batch_is_verified_by_rereading() {
+    let (svc, api, _) = svc(model());
+    api.fail_after_effect("kea/dhcpv4/set_reservation/r2", Fault::Interrupted);
+    let out = svc.batch(three_ops(), false, &Recorder::new(Confirmation::Approved)).await.unwrap();
+    assert_eq!(out.status, "written");
+    assert!(out.ops[1].warnings.iter().any(|w| w.contains("confirmée par relecture")), "{:?}", out.ops[1]);
+    let rows = api.rows(res());
+    assert_eq!(rows["r2"]["description"], "salon");
+    assert!(!rows.contains_key("r3"), "le lot a continué après la réponse perdue");
+    assert_eq!(api.posts().iter().filter(|p| p.ends_with("set_reservation/r2")).count(), 1, "jamais renvoyée");
+}
+
+/// Écriture du lot dont la réponse est perdue et qui n'a pas eu lieu (relecture) : le lot échoue, ses écritures
+/// précédentes sont défaites.
+#[tokio::test]
+async fn a_batch_write_that_did_not_happen_fails_and_undoes_the_batch() {
+    let (svc, api, _) = svc(model());
+    api.fail("kea/dhcpv4/set_reservation/r2", Fault::Interrupted);
+    let err = svc.batch(three_ops(), false, &Recorder::new(Confirmation::Approved)).await.unwrap_err();
+    let ServiceError::BatchFailed { index, cause, .. } = &err else { panic!("{err}") };
+    assert_eq!((*index, *cause), (2, "not_applied"));
+    let rows = api.rows(res());
+    assert_eq!(rows.len(), 3, "création du lot défaite, r3 jamais supprimé");
+    assert_eq!(rows["r2"]["description"], "old");
 }

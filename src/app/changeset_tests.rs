@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::{
     backup::memory::MemoryBackupStore,
-    domain::kinds::{KindId, KindSpec},
+    domain::kinds::{CrudVerb, KindId, KindSpec},
     opnsense::fake::{Fault, MCP_USER, ModelApi},
 };
 
@@ -449,7 +449,6 @@ async fn create_then_delete_is_not_recreated_by_rollback() {
 /// donc jamais supprimé par le rollback. Reproduction audit2 (apply simple, puis avec accept_drift).
 #[tokio::test]
 async fn foreign_object_created_meanwhile_is_never_adopted() {
-    use crate::domain::kinds::CrudVerb;
     let (svc, api, _) = svc(model());
     let k = KindId::of("kea.reservation");
     svc.update(k, "r1", obj(json!({"description": "salon"})), false, &yes()).await.unwrap();
@@ -657,4 +656,175 @@ async fn deletion_checks_cascade_before_and_after_the_question() {
     let err = svc.delete(KindId::of("unbound.host_override"), "h1", &yes()).await.unwrap_err();
     assert!(err.to_string().contains("rattachés"), "{err}");
     assert!(api.rows(ho).contains_key("h1"));
+}
+
+// ---------- toggles et créations indéterminés, recréation en cascade interrompue ----------
+
+fn dnat() -> &'static KindSpec {
+    KindId::of("firewall.d_nat").spec()
+}
+
+fn haproxy() -> &'static KindSpec {
+    KindId::of("haproxy.settings.server").spec()
+}
+
+/// Un objet par mode de toggle : NAT de destination (`Inverted`, porte aussi un champ `enabled` que le mode
+/// inversé doit ignorer), surcharge Unbound (`Target`), serveur HAProxy (`Flip`).
+fn toggles() -> ModelApi {
+    model()
+        .collection(dnat())
+        .collection(haproxy())
+        .row(dnat(), "n1", json!({"descr": "web", "disabled": "0", "enabled": "1"}))
+        .row(
+            KindId::of("unbound.host_override").spec(),
+            "h1",
+            json!({"hostname": "nas", "domain": "lan", "server": "192.0.2.5", "enabled": "1"}),
+        )
+        .row(haproxy(), "s1", json!({"name": "web", "enabled": "1"}))
+}
+
+/// (kind, uuid, état demandé, chemin envoyé, champ d'état, valeur du champ une fois l'écriture faite).
+type ToggleCase = (&'static str, &'static str, Option<bool>, String, &'static str, &'static str);
+
+fn toggle_cases() -> Vec<ToggleCase> {
+    let path = |spec: &'static KindSpec, uuid: &str, bit: Option<&str>| {
+        let p = spec.crud_path(CrudVerb::Toggle).unwrap().arg(uuid).unwrap();
+        bit.map_or(p.clone(), |b| p.arg(b).unwrap()).to_string()
+    };
+    vec![
+        // désactiver un NAT de destination : paramètre « disabled » = 1
+        ("firewall.d_nat", "n1", Some(false), path(dnat(), "n1", Some("1")), "disabled", "1"),
+        (
+            "unbound.host_override",
+            "h1",
+            Some(false),
+            path(KindId::of("unbound.host_override").spec(), "h1", Some("0")),
+            "enabled",
+            "0",
+        ),
+        ("haproxy.settings.server", "s1", None, path(haproxy(), "s1", None), "enabled", "0"),
+    ]
+}
+
+#[tokio::test]
+async fn indeterminate_toggle_that_happened_is_confirmed_by_rereading_in_every_mode() {
+    for (kind, uuid, enabled, path, field, after) in toggle_cases() {
+        let (svc, api, _) = svc(toggles());
+        let k = KindId::of(kind);
+        api.fail_after_effect(&path, Fault::Interrupted);
+        let out = svc.toggle(k, uuid, enabled, &yes()).await.unwrap_or_else(|e| panic!("{kind} : {e}"));
+        assert!(out.warnings.iter().any(|w| w.contains("confirmée par relecture")), "{kind} : {:?}", out.warnings);
+        assert_eq!(api.rows(k.spec())[uuid][field], after, "{kind}");
+        assert_eq!(api.posts().iter().filter(|p| **p == path).count(), 1, "{kind} : jamais de nouvel essai");
+        // Écriture suivie : le rollback la défait (état d'avant restauré).
+        let out = svc.rollback_pending(k, &yes()).await.unwrap_or_else(|e| panic!("{kind} : {e}"));
+        assert_eq!(out.status, "not_loaded", "{kind} : {:?}", out.report.mutations);
+        let before = toggles().rows(k.spec())[uuid][field].clone();
+        assert_eq!(api.rows(k.spec())[uuid][field], before, "{kind} : état d'avant non restauré");
+    }
+}
+
+#[tokio::test]
+async fn indeterminate_toggle_that_did_not_happen_is_reported_not_applied_in_every_mode() {
+    for (kind, uuid, enabled, path, field, _) in toggle_cases() {
+        let (svc, api, backups) = svc(toggles());
+        let k = KindId::of(kind);
+        let before = api.rows(k.spec())[uuid].clone();
+        api.fail(&path, Fault::Interrupted);
+        let err = svc.toggle(k, uuid, enabled, &yes()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::NotApplied { .. }), "{kind} : {err}");
+        assert_eq!(api.rows(k.spec())[uuid], before, "{kind} : {field} inchangé");
+        assert!(backups.pinned.lock().unwrap().is_empty(), "{kind} : aucune écriture en attente");
+    }
+}
+
+/// Relecture directe : mode inversé (`disabled` prime sur `enabled`), bascule seule, objet ou champ absent,
+/// relecture en échec.
+#[tokio::test]
+async fn verify_toggle_reads_the_state_field_of_each_mode() {
+    use changeset::{Verified, verify_toggle};
+    let api = toggles().row(haproxy(), "s2", json!({"name": "sans état"}));
+    let pre_nat = json!({"descr": "web", "disabled": "0", "enabled": "1"});
+    // NAT relu non désactivé (champ enabled toujours à 1) : non appliqué ; puis désactivé : appliqué.
+    assert_eq!(verify_toggle(&api, dnat(), "n1", Some(false), &pre_nat).await, Verified::NotApplied);
+    api.external_set(dnat(), "n1", "disabled", "1", MCP_USER);
+    assert_eq!(verify_toggle(&api, dnat(), "n1", Some(false), &pre_nat).await, Verified::Applied(None));
+    assert_eq!(verify_toggle(&api, dnat(), "n1", Some(true), &pre_nat).await, Verified::NotApplied);
+    // Bascule seule : comparée à l'état d'avant.
+    let pre_on = json!({"name": "web", "enabled": "1"});
+    assert_eq!(verify_toggle(&api, haproxy(), "s1", None, &pre_on).await, Verified::NotApplied);
+    api.external_set(haproxy(), "s1", "enabled", "0", MCP_USER);
+    assert_eq!(verify_toggle(&api, haproxy(), "s1", None, &pre_on).await, Verified::Applied(None));
+    // Indéterminé : champ d'état absent, objet absent, relecture impossible.
+    let unknown = |v: Verified, needle: &str| match v {
+        Verified::Unknown(d) => assert!(d.contains(needle), "{d}"),
+        other => panic!("{other:?}"),
+    };
+    unknown(verify_toggle(&api, haproxy(), "s2", None, &pre_on).await, "absent");
+    unknown(verify_toggle(&api, haproxy(), "zz", None, &pre_on).await, "introuvable");
+    let get = dnat().crud_path(CrudVerb::Get).unwrap().arg("n1").unwrap().to_string();
+    api.fail(&get, Fault::Http(500));
+    unknown(verify_toggle(&api, dnat(), "n1", Some(false), &pre_nat).await, "relecture impossible");
+}
+
+/// Création à réponse perdue : un nouvel objet sans nos valeurs (tiers), plusieurs candidats, ou une collection
+/// illisible ne permettent pas de conclure ; un seul candidat parmi des objets de tiers est retrouvé.
+#[tokio::test]
+async fn verify_create_never_guesses_which_new_object_is_ours() {
+    use changeset::{Verified, verify_create};
+    let known: std::collections::BTreeSet<String> = ["r1".to_owned(), "r2".to_owned()].into();
+    let sent = obj(json!({"hostname": "new", "hw_address": "aa:bb:cc:dd:ee:09"}));
+    let unknown = |v: Verified, needle: &str| match v {
+        Verified::Unknown(d) => assert!(d.contains(needle), "{d}"),
+        other => panic!("{other:?}"),
+    };
+    let api = model();
+    assert_eq!(verify_create(&api, res(), &known, &sent).await, Verified::NotApplied);
+    api.external_set(res(), "gui-1", "hostname", "gui-printer", GUI_USER);
+    unknown(verify_create(&api, res(), &known, &sent).await, "aucun ne porte les valeurs envoyées");
+    api.external_set(res(), "ours", "hostname", "new", MCP_USER);
+    assert_eq!(verify_create(&api, res(), &known, &sent).await, Verified::Applied(Some("ours".into())));
+    api.external_set(res(), "twin", "hostname", "new", GUI_USER);
+    unknown(verify_create(&api, res(), &known, &sent).await, "impossible d'identifier");
+    api.fail_always(&res().search_path().unwrap().to_string(), Fault::Http(500));
+    unknown(verify_create(&api, res(), &known, &sent).await, "relecture de la collection impossible");
+}
+
+/// Rollback d'une suppression en cascade dont un objet rattaché n'est pas recréé : le parent recréé et les seuls
+/// rattachés manquants restent à défaire ; un second rollback termine sans recréer le parent une deuxième fois.
+#[tokio::test]
+async fn cascade_recreation_failing_halfway_is_resumed_by_a_second_rollback() {
+    let ho = KindId::of("unbound.host_override").spec();
+    let ha = KindId::of("unbound.host_alias").spec();
+    let api = model()
+        .row(ho, "h1", json!({"hostname": "nas", "domain": "lan", "server": "192.0.2.5"}))
+        .row(ha, "a1", json!({"host": "h1", "hostname": "files", "domain": "lan"}))
+        .row(ha, "a2", json!({"host": "h1", "hostname": "media", "domain": "lan"}));
+    let (svc, api, backups) = svc(api);
+    let k = KindId::of("unbound.host_override");
+    svc.delete(k, "h1", &yes()).await.unwrap();
+    assert!(api.rows(ha).is_empty(), "cascade côté OPNsense");
+    let add_alias = ha.crud_path(CrudVerb::Add).unwrap().to_string();
+    let add_host = ho.crud_path(CrudVerb::Add).unwrap().to_string();
+    api.fail(&add_alias, Fault::Rejected("validation"));
+    let first = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(first.status, "partial_rollback_failed");
+    let step = first.report.mutations[0].rollback.clone().unwrap();
+    assert_eq!(step.status, changeset::RollbackStatus::RollbackFailed);
+    let detail = step.detail.unwrap_or_default();
+    assert!(detail.contains("objet recréé, mais") && detail.contains("non recréé"), "{detail}");
+    let new_host = step.new_uuid.expect("nouvel uuid du parent recréé");
+    assert_eq!(api.rows(ho).len(), 1);
+    assert_eq!(api.rows(ha).len(), 1, "un seul alias recréé");
+    assert_eq!(*backups.pinned.lock().unwrap(), vec!["mem-1".to_owned()], "reste à défaire : référence gardée");
+    let second = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(second.status, "not_loaded", "{:?}", second.report.mutations);
+    assert_eq!(api.rows(ho).len(), 1, "parent jamais recréé deux fois");
+    assert_eq!(api.posts().iter().filter(|p| **p == add_host).count(), 1);
+    let aliases = api.rows(ha);
+    let mut names: Vec<&str> = aliases.values().map(|a| a["hostname"].as_str().unwrap_or_default()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["files", "media"]);
+    assert!(aliases.values().all(|a| a["host"] == json!(new_host)), "{aliases:?}");
+    assert!(backups.pinned.lock().unwrap().is_empty(), "tout est défait : changeset fermé");
 }

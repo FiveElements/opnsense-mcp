@@ -70,10 +70,16 @@ in
       tcp.fail("ss -Htln | grep 8765 | grep -v -e '127.0.0.1:8765'")
 
     with subtest("TCP : compte non root, état en 0700, secrets hors environnement et ligne de commande"):
-      tcp.fail("test \"$(ps -o user= -C opnsense-mcp)\" = root")
+      # PID du processus principal du service : sans lui, les contrôles ci-dessous passeraient à vide (ps sans
+      # processus, /proc//cmdline illisible).
+      pid = tcp.succeed("systemctl show -P MainPID opnsense-mcp.service").strip()
+      assert pid.isdigit() and pid != "0", f"processus opnsense-mcp introuvable (MainPID={pid!r})"
+      tcp.succeed(f"test -r /proc/{pid}/cmdline && test -r /proc/{pid}/environ")
+      tcp.succeed(f"test \"$(stat -c %u /proc/{pid})\" -ne 0")
       tcp.succeed("test \"$(stat -c %a /var/lib/private/opnsense-mcp)\" = 700")
-      tcp.fail("grep -a '${token}' /proc/$(pgrep -x opnsense-mcp)/cmdline")
-      tcp.fail("grep -a -e '${token}' -e test-secret /proc/$(pgrep -x opnsense-mcp)/environ")
+      # grep -c écrit 0 sans correspondance ; rien (échec) si le fichier est illisible.
+      tcp.succeed(f"grep -a -c '${token}' /proc/{pid}/cmdline | grep -qx 0")
+      tcp.succeed(f"grep -a -c -e '${token}' -e test-secret /proc/{pid}/environ | grep -qx 0")
       print(tcp.succeed("systemd-analyze security opnsense-mcp.service --no-pager | tail -n 1"))
 
     with subtest("Socket Unix : 0660, groupe des clients, aucun port TCP"):

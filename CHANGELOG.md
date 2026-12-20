@@ -65,6 +65,28 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 - **Client HTTP : `error sending request` sur connexion keep-alive fermée.** Connexions inactives gardées 3 s au plus
   (moins que le keep-alive de la WebGUI) ; une lecture (GET, recherche paginée) dont l'envoi échoue est retentée une
   fois sur une connexion neuve. Les POST d'écriture ne sont jamais retentés.
+- **Profil release sans `panic = "abort"`.** Un panic dans une opération lancée en tâche MCP (apply, sonde, rollback)
+  ou dans un handler tuait tout le processus (autres sessions coupées, écritures non appliquées perdues de vue) :
+  les binaires publiés sont désormais en unwind, le panic est rendu en « opération interrompue » (`tasks::detached`),
+  comme dans les tests. Test : profil release sans `panic`, panic d'une opération rendu en erreur d'outil.
+- **Release : plus de double exécution ni de release publiée sans binaires.** `release.yml` n'a plus de déclencheur
+  `push: tags` (doublon avec l'appel de `release-please.yml` dès que `RELEASE_PLEASE_TOKEN` existe ; relance manuelle
+  par `workflow_dispatch`) et sérialise les runs d'un même tag (`concurrency`). release-please crée la release en
+  brouillon (`draft` + `force-tag-creation`, tag créé tout de suite) ; le job `publish` la publie une fois les
+  binaires, sommes et attestations attachés.
+- **CI : `timeout-minutes`** sur tous les jobs de `ci.yml`, `release.yml` et `scheduled.yml` (un test bloqué
+  consommait jusqu'à 6 h de runner).
+- **Tests des chemins transactionnels.** Toggle à réponse perdue dans les trois modes (`Flip`, `Target`, `Inverted`
+  du NAT de destination, où `disabled` prime sur `enabled`), appliqué ou non, puis défait ; relectures
+  indéterminées de toggle et de création (objet de tiers, plusieurs candidats, collection illisible) ; rollback d'une
+  suppression en cascade dont un objet rattaché n'est pas recréé, repris par un second rollback sans recréer le
+  parent. Lot : toggles (désactivation confirmée, activation sans question, sans effet), suppression avec objets
+  rattachés (question et rollback), rattachés illisibles, réponse perdue au milieu du lot. Le faux OPNsense
+  (`ModelApi`) suit le mode de toggle du type. `src/app/service/batch.rs` entre dans le seuil de couverture des
+  modules transactionnels (80 %).
+- **Test VM NixOS : contrôles de sécurité non vacants.** Compte non root et secrets absents de la ligne de commande et
+  de l'environnement vérifiés sur le `MainPID` du service (échec si le processus est absent ou `/proc` illisible),
+  au lieu de `ps -C`/`pgrep` qui passaient à vide sans processus.
 
 ## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
 
