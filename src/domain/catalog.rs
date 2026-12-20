@@ -418,6 +418,15 @@ impl Catalog {
         {
             return Err(refusal);
         }
+        // GET d'une recherche : la phrase partirait telle quelle vers `searchBase`, qui cherche aussi dans les champs
+        // secrets du modèle (oracle par sous-chaînes) ; `api_search` et `search` l'appliquent après masquage.
+        if query.get("searchPhrase").is_some_and(|v| v.as_str() != Some(""))
+            && super::kinds::controller_has_secrets(module, controller)
+        {
+            return Err(format!(
+                "{module}/{controller} : searchPhrase refusée dans api_get (la recherche d'OPNsense porterait aussi sur les champs secrets du modèle et permettrait de les deviner) ; utiliser api_search ou search, qui appliquent la phrase localement après masquage"
+            ));
+        }
         let mut out = std::collections::BTreeMap::new();
         for (key, value) in query {
             let shown: String = key.chars().take(64).filter(|c| !c.is_control()).collect();

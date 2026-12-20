@@ -8,7 +8,7 @@
 //! 3. les kinds sans contrôleur CRUD (baux, services, `*_dot` routés par `__call`), dans `super::overrides::MANUAL`.
 //!
 //! Le niveau de confirmation est dérivé du risque (voir [`Risk`]) puis ajustable par surcharge.
-use std::{borrow::Cow, collections::BTreeMap, collections::HashMap, fmt, sync::OnceLock};
+use std::{borrow::Cow, collections::BTreeMap, collections::BTreeSet, collections::HashMap, fmt, sync::OnceLock};
 
 use serde_json::{Map, Value};
 
@@ -841,6 +841,45 @@ pub fn unknown_kind_message(name: &str) -> String {
         "kind inconnu : {shown:?} ; les plus proches : {} (voir list_kinds, filtre par module ou texte)",
         near.join(", ")
     )
+}
+
+// ---------- secrets par module et contrôleur ----------
+
+/// Champs secrets déclarés par les modèles de tous les kinds d'un module (union triée, sans doublon). Sert au masquage
+/// des lectures génériques (`api_get`, `api_search`) : le masquage par nom seul ne reconnaît pas tous les secrets
+/// (`dns_namecheap_api` d'acmeclient), et un `settings/get` imbrique les collections de plusieurs contrôleurs du
+/// module. Masquer un champ de même nom ailleurs dans le module ne fait que cacher davantage.
+pub fn module_secret_fields(module: &str) -> &'static [String] {
+    static BY_MODULE: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    BY_MODULE
+        .get_or_init(|| {
+            let mut by: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for k in KindId::all() {
+                let s = k.spec();
+                if !s.secret_fields.is_empty() {
+                    by.entry(s.module.clone()).or_default().extend(s.secret_fields.iter().cloned());
+                }
+            }
+            by.into_iter().map(|(m, f)| (m, f.into_iter().collect())).collect()
+        })
+        .get(module)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Le contrôleur porte un kind à champs secrets : sa recherche OPNsense (`searchBase` sans liste de champs) cherche
+/// la phrase dans **tous** les champs du modèle, secrets compris, et un `total` non nul suffirait à reconstruire un
+/// secret par sous-chaînes. La phrase n'y est donc jamais transmise : elle est appliquée localement après masquage.
+pub fn controller_has_secrets(module: &str, controller: &str) -> bool {
+    static CONTROLLERS: OnceLock<BTreeSet<(String, String)>> = OnceLock::new();
+    CONTROLLERS
+        .get_or_init(|| {
+            KindId::all()
+                .map(KindId::spec)
+                .filter(|s| !s.secret_fields.is_empty())
+                .map(|s| (s.module.clone(), s.controller.clone()))
+                .collect()
+        })
+        .contains(&(module.to_owned(), controller.to_owned()))
 }
 
 // ---------- identifiant ----------

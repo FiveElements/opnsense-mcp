@@ -33,8 +33,16 @@ pub fn credential(dir: Option<&Path>, name: &str) -> Option<PathBuf> {
 /// du service et à root). Ses fichiers sont en 0400 mais, quand le système de fichiers le permet, systemd y ajoute une
 /// ACL de lecture pour le compte du service : le masque ACL apparaît alors dans les bits « groupe » (mode 0440). Le
 /// contrôle « lisible par d'autres comptes » ne s'y applique donc pas.
+///
+/// Comparaison sur les chemins canonisés : `Path::starts_with` est lexical, un `..` (`$CREDENTIALS_DIRECTORY/../..`)
+/// ou un lien symbolique ferait sinon sauter le contrôle de mode pour un fichier situé ailleurs. Chemin introuvable :
+/// faux (le contrôle s'applique).
 pub fn is_in_credentials_dir(path: &Path, dir: Option<&Path>) -> bool {
-    dir.is_some_and(|d| path.starts_with(d))
+    let Some(dir) = dir else { return false };
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
 }
 
 /// Signale à systemd que le service est prêt (`READY=1`) si `NOTIFY_SOCKET` est défini (`Type=notify`). Renvoie
@@ -106,6 +114,32 @@ mod tests {
         assert!(is_in_credentials_dir(&inside, Some(dir.path())));
         assert!(!is_in_credentials_dir(Path::new("/etc/apikey"), Some(dir.path())));
         assert!(!is_in_credentials_dir(&inside, None));
+    }
+
+    #[test]
+    fn dot_dot_does_not_escape_the_credentials_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let creds = root.path().join("creds");
+        std::fs::create_dir(&creds).unwrap();
+        std::fs::write(root.path().join("apikey.txt"), "key=a\nsecret=b\n").unwrap();
+        // lexicalement sous le répertoire des credentials, en réalité à côté
+        let escaped = creds.join("..").join("apikey.txt");
+        assert!(escaped.starts_with(&creds), "prémisse : comparaison lexicale trompée");
+        assert!(!is_in_credentials_dir(&escaped, Some(&creds)));
+        assert!(!is_in_credentials_dir(&creds.join("absent"), Some(&creds)), "introuvable : contrôle appliqué");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_the_credentials_dir_is_not_a_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let creds = root.path().join("creds");
+        std::fs::create_dir(&creds).unwrap();
+        let outside = root.path().join("apikey.txt");
+        std::fs::write(&outside, "key=a\nsecret=b\n").unwrap();
+        let link = creds.join(CREDENTIAL_API_KEY);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(!is_in_credentials_dir(&link, Some(&creds)));
     }
 
     #[test]

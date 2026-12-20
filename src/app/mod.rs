@@ -24,6 +24,8 @@ mod tests_batch;
 #[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
+mod tests_secrets;
+#[cfg(test)]
 mod tests_system;
 #[cfg(test)]
 mod tests_vpn_plugins;
