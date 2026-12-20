@@ -5,8 +5,12 @@ use async_trait::async_trait;
 pub enum Confirmation {
     Approved,
     Declined,
-    /// Le client ne sait pas demander (pas d'élicitation) ou n'a pas répondu à temps.
+    /// Le client ne sait pas demander (pas d'élicitation) ou la demande a échoué.
     Unavailable(String),
+    /// Question posée, mais pas de réponse de l'humain dans le délai (`secs` secondes) : rien n'est fait.
+    TimedOut {
+        secs: u64,
+    },
     /// La question est transmise à l'humain hors de cet appel (ex. MCP 2026-07-28 : résultat « input required ») :
     /// l'opération s'arrête **sans aucun effet** et sera rejouée avec la réponse. Un rejeu ne vaut accord que si
     /// l'adaptateur peut prouver que l'humain a approuvé exactement ce message.

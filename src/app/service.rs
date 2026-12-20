@@ -1250,6 +1250,7 @@ impl OpnsenseService {
             Confirmation::Approved => Ok(()),
             Confirmation::Declined => Err(ServiceError::Declined),
             Confirmation::Unavailable(why) => Err(ServiceError::ConfirmationUnavailable(why)),
+            Confirmation::TimedOut { secs } => Err(ServiceError::ConfirmationTimeout { secs }),
             Confirmation::Deferred => Err(ServiceError::ConfirmationPending),
         }
     }

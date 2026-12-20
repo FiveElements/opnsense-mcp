@@ -19,6 +19,11 @@ pub enum ServiceError {
     Declined,
     #[error("confirmation utilisateur impossible ({0}) : action refusée par sécurité")]
     ConfirmationUnavailable(String),
+    /// Question posée sans réponse de l'humain dans le délai : distinct d'un client incapable de confirmer.
+    #[error(
+        "pas de réponse de l'utilisateur à la confirmation dans le délai ({secs} s) : rien n'a été modifié ; une acceptation tardive du dialogue est sans effet, relancer l'appel pour reposer la question"
+    )]
+    ConfirmationTimeout { secs: u64 },
     /// Confirmation transmise à l'humain hors de cet appel : rien n'a été modifié, l'appel sera rejoué avec sa réponse.
     #[error("confirmation demandée à l'utilisateur : aucune modification effectuée, relancer l'appel avec sa réponse")]
     ConfirmationPending,
@@ -163,6 +168,7 @@ impl ServiceError {
             ServiceError::NotFound { .. } => "not_found",
             ServiceError::Declined => "declined",
             ServiceError::ConfirmationUnavailable(_) => "confirmation_unavailable",
+            ServiceError::ConfirmationTimeout { .. } => "confirmation_timeout",
             ServiceError::ConfirmationPending => "confirmation_pending",
             ServiceError::InvalidInput(_) => "invalid_input",
             ServiceError::IncompleteListing { .. } => "incomplete_listing",
@@ -184,6 +190,24 @@ impl ServiceError {
     /// Échec d'une lecture (search, get, api_get…) : jamais `indeterminate`, drapeau réservé aux écritures dont la
     /// réponse est perdue. Une lecture qui échoue est un échec simple, sans effet, qu'on peut relancer.
     pub fn to_read_json(&self) -> Value {
+        self.with_code(self.read_json_body())
+    }
+
+    /// Représentation structurée pour le client MCP : toujours un champ `code` (voir [`Self::code`]), aussi pour
+    /// `api_error`, `apply_failed`, `refused_stale` et `indeterminate`, pour que l'agent n'ait pas à lire le message.
+    pub fn to_json(&self) -> Value {
+        self.with_code(self.json_body())
+    }
+
+    /// Ajoute `code` s'il manque (un code déjà posé, ex. `batch_failed`, est conservé).
+    fn with_code(&self, mut v: Value) -> Value {
+        if let Some(o) = v.as_object_mut() {
+            o.entry("code").or_insert_with(|| json!(self.code()));
+        }
+        v
+    }
+
+    fn read_json_body(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_read_json(),
             ServiceError::ApiAt { path, source } => {
@@ -203,7 +227,7 @@ impl ServiceError {
         }
     }
 
-    pub fn to_json(&self) -> Value {
+    fn json_body(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_json(),
             ServiceError::ApiAt { path, source } => {

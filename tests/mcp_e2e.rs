@@ -1060,6 +1060,52 @@ async fn api_search_reads_paged_and_masked() {
     client.cancel().await.unwrap();
 }
 
+/// Les arguments de `prompts/get` sont des chaînes : `subdomains: "true"` est accepté.
+#[tokio::test]
+async fn block_domain_prompt_accepts_string_flags() {
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect(server).await;
+    let get = |sub: &'static str| {
+        rmcp::model::GetPromptRequestParams::new("block-domain")
+            .with_arguments(args(json!({"domain": "ads.example", "subdomains": sub})))
+    };
+    let on = client.get_prompt(get("true")).await.unwrap();
+    let text = serde_json::to_string(&on.messages).unwrap();
+    assert!(text.contains("type: \\\"wildcards\\\"") && text.contains("sous-domaines"), "{text}");
+    let off = client.get_prompt(get("false")).await.unwrap();
+    assert!(serde_json::to_string(&off.messages).unwrap().contains("blocklists"));
+    assert!(client.get_prompt(get("peut-être")).await.is_err(), "valeur inconnue refusée");
+    client.cancel().await.unwrap();
+}
+
+/// `structuredContent` est toujours un objet : un tableau (table ARP) ou un corps vide renvoyé par OPNsense est
+/// enveloppé dans `{"result": …}`.
+#[tokio::test]
+async fn api_get_wraps_non_object_bodies_in_an_object() {
+    let (opn, server, _dir) = setup(false).await;
+    let arp = json!([{"mac": "02:00:00:00:00:01", "ip": "192.0.2.10", "intf": "lan"}]);
+    Mock::given(method("GET"))
+        .and(path("/api/diagnostics/interface/get_arp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(arp.clone()))
+        .mount(&opn)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/diagnostics/interface/get_ndp"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&opn)
+        .await;
+    let client = connect(server).await;
+    let res = call(&client, "api_get", json!({"path": "diagnostics/interface/get_arp"})).await;
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    let s = res.structured_content.unwrap();
+    assert!(s.is_object(), "{s}");
+    assert_eq!(s["result"], arp);
+    let res = call(&client, "api_get", json!({"path": "diagnostics/interface/get_ndp"})).await;
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    assert_eq!(res.structured_content.unwrap(), json!({"result": null}));
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn api_get_passes_query_separately_and_reports_oversized_bodies() {
     let (opn, server, _dir) = setup(false).await;

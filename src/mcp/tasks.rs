@@ -71,7 +71,7 @@ impl Confirmer for TaskConfirmer {
                 self.cancelled.store(true, Ordering::SeqCst);
                 Confirmation::Declined
             }
-            Err(_) => Confirmation::Unavailable("pas de réponse de l'utilisateur dans le délai imparti".into()),
+            Err(_) => Confirmation::TimedOut { secs: CONFIRMATION_TTL.as_secs() },
         }
     }
 

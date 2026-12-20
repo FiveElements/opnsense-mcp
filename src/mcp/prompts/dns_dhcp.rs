@@ -25,7 +25,8 @@ pub struct ReserveIpArgs {
 pub struct BlockDomainArgs {
     /// Domaine à bloquer (ex. ads.example.com)
     pub domain: String,
-    /// Bloquer aussi tous les sous-domaines
+    /// Bloquer aussi tous les sous-domaines (« true » ou « false »)
+    #[serde(default, deserialize_with = "flag")]
     pub subdomains: Option<bool>,
     /// Réseaux clients concernés (CIDR séparés par des virgules) ; tous par défaut
     pub source_nets: Option<String>,
@@ -59,6 +60,29 @@ hw_address OU client_id, jamais les deux. Montrer le diff, puis dry_run=false.\n
 En cas d'échec, citer les validations renvoyées.",
         mac = a.mac,
     )
+}
+
+/// Booléen d'argument de prompt : MCP transmet les arguments de `prompts/get` en chaînes (« true », « false »),
+/// un booléen JSON reste accepté. Une autre valeur est refusée (erreur d'argument) plutôt que devinée.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Text(String),
+    }
+    match Option::<Raw>::deserialize(d)? {
+        None => Ok(None),
+        Some(Raw::Bool(b)) => Ok(Some(b)),
+        Some(Raw::Text(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" | "oui" | "yes" | "1" => Ok(Some(true)),
+            "false" | "non" | "no" | "0" => Ok(Some(false)),
+            other => {
+                Err(serde::de::Error::custom(format!("booléen attendu (« true » ou « false »), reçu « {other} »")))
+            }
+        },
+    }
 }
 
 pub fn block_domain(a: &BlockDomainArgs) -> String {
@@ -132,6 +156,27 @@ mod tests {
         for t in [kea, dm, block] {
             kinds_exist(&t);
         }
+    }
+
+    /// Arguments de prompt MCP = chaînes : « true »/« false » acceptés, comme un booléen JSON.
+    #[test]
+    fn subdomains_accepts_string_and_bool() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<BlockDomainArgs>(v).map(|a| a.subdomains);
+        let d = "ads.example";
+        for (raw, want) in [
+            (serde_json::json!("true"), Some(true)),
+            (serde_json::json!("True"), Some(true)),
+            (serde_json::json!("false"), Some(false)),
+            (serde_json::json!(""), None),
+            (serde_json::json!(true), Some(true)),
+            (serde_json::json!(false), Some(false)),
+            (serde_json::Value::Null, None),
+        ] {
+            assert_eq!(parse(serde_json::json!({"domain": d, "subdomains": raw})).ok(), Some(want), "{raw}");
+        }
+        assert_eq!(parse(serde_json::json!({"domain": d})).ok(), Some(None));
+        assert!(parse(serde_json::json!({"domain": d, "subdomains": "peut-être"})).is_err());
+        assert!(parse(serde_json::json!({"domain": d, "subdomains": 1})).is_err());
     }
 
     #[test]

@@ -155,7 +155,7 @@ Un plugin non installé répond HTTP 404 : l'erreur l'indique avec son paquet (`
 
 | Révision du client | Démarrage | Confirmations humaines | Opérations longues |
 |---|---|---|---|
-| `2025-06-18`, `2025-11-25` | `initialize` | élicitation (requête serveur → client, 45 s) | appel bloquant |
+| `2025-06-18`, `2025-11-25` | `initialize` | élicitation (requête serveur → client, 120 s) | appel bloquant |
 | `2026-07-28` | `server/discover` puis `_meta` par requête (stdio, ou Streamable HTTP **sans session**) | **MRTR** : `InputRequiredResult` (élicitation « confirm » + `requestState`), puis nouvel appel avec `inputResponses` | extension **Tasks** si le client la déclare |
 
 - Le serveur annonce `2026-07-28` ; un client qui fait encore `initialize` obtient au plus `2025-11-25` (la révision 2026 n'a plus de poignée de main). `2024-11-05` et `2025-03-26` (sans élicitation ni `structuredContent`) ne sont jamais retenues : le serveur propose `2025-11-25`, au client de continuer ou non.

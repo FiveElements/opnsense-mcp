@@ -230,6 +230,21 @@ async fn delete_refused_without_elicitation() {
     assert!(matches!(err, ServiceError::ConfirmationUnavailable(_)));
 }
 
+/// Pas de réponse dans le délai : erreur dédiée (`confirmation_timeout`), rien n'est supprimé.
+#[tokio::test]
+async fn delete_refused_when_the_confirmation_times_out() {
+    let api = FakeApi::new().on(&format!("kea/dhcpv4/get_reservation/{UUID}"), reservation());
+    let (svc, api, _) = service(api, true);
+    let confirmer = ScriptedConfirmer::new(Confirmation::TimedOut { secs: 120 });
+    let err = svc.delete(KindId::of("kea.reservation"), UUID, &confirmer).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConfirmationTimeout { secs: 120 }), "{err}");
+    let json = err.to_json();
+    assert_eq!(json["code"], "confirmation_timeout");
+    let msg = json["error"].as_str().unwrap();
+    assert!(msg.contains("120 s") && msg.contains("rien n'a été modifié") && msg.contains("relancer"), "{msg}");
+    assert!(api.paths().iter().all(|p| !p.contains("del_")));
+}
+
 #[tokio::test]
 async fn delete_confirmed() {
     let api = FakeApi::new()
@@ -1343,4 +1358,55 @@ async fn unbound_stats_counters_are_not_masked() {
     let v = svc.api_get("unbound/diagnostics/stats", &Map::new()).await.unwrap();
     assert_eq!(v["data"]["dnscrypt"]["cert"], 3);
     assert_eq!(v["data"]["key"]["cache"]["count"], 12);
+}
+
+/// Toute réponse d'erreur porte `code` : l'agent teste le code, jamais le texte français.
+#[test]
+fn every_error_json_carries_its_code() {
+    use super::changeset::{ApplyReport, ChangesetState};
+    let rejected = || ApiError::Rejected { result: "failed".into(), validations: Default::default() };
+    let report = || Box::new(ApplyReport::default());
+    let cases = [
+        (ServiceError::Api(rejected()), "api_error"),
+        (ServiceError::Api(ApiError::Interrupted("x".into())), "api_error"),
+        (ServiceError::ApiAt { path: "core/x/y".into(), source: rejected() }, "api_error"),
+        (ServiceError::Stale { kind: "kea.reservation", report: report() }, "refused_stale"),
+        (
+            ServiceError::Indeterminate {
+                kind: "kea.reservation",
+                action: "add",
+                message: "m".into(),
+                detail: "d".into(),
+            },
+            "indeterminate",
+        ),
+        (
+            ServiceError::ApplyFailed {
+                kind: "kea.reservation",
+                message: "m".into(),
+                api: Some(rejected().to_json()),
+                reference: None,
+                state: ChangesetState::NotLoaded,
+                report: report(),
+            },
+            "apply_failed",
+        ),
+        (ServiceError::Declined, "declined"),
+    ];
+    for (err, code) in cases {
+        assert_eq!(err.to_json()["code"], code, "{err}");
+        assert_eq!(err.to_read_json()["code"], code, "{err}");
+    }
+    // Un code déjà posé n'est pas écrasé.
+    let batch = ServiceError::BatchFailed {
+        index: 1,
+        total: 2,
+        message: "m".into(),
+        cause: "api_error",
+        api: None,
+        reference: None,
+        state: ChangesetState::Partial,
+        report: report(),
+    };
+    assert_eq!(batch.to_json()["code"], "batch_failed");
 }

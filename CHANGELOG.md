@@ -7,6 +7,21 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ### Corrections
 
+- **`structuredContent` toujours un objet JSON.** Un résultat qui n'est pas un objet (tableau renvoyé par
+  `api_get` pour `diagnostics/interface/get_arp`, corps vide lu comme `null`, scalaire) est enveloppé dans
+  `{"result": …}` : un client strict (SDK TypeScript) rejetait toute la réponse.
+- **Prompt `block-domain` : `subdomains` accepté en chaîne.** Les arguments de `prompts/get` sont des chaînes ;
+  `"true"`/`"false"` (ainsi que `oui`/`non`, `1`/`0`) sont acceptés au même titre qu'un booléen JSON, au lieu
+  d'une erreur -32602. Une autre valeur reste refusée.
+- **Champ `code` dans toutes les réponses d'erreur** (`api_error`, `apply_failed`, `refused_stale`,
+  `indeterminate`… comprises, lectures et écritures) : l'agent teste le code au lieu d'analyser le message.
+- **Élicitation : mode formulaire exigé en MRTR et en tâche.** Un client qui ne déclare que l'élicitation par URL
+  reçoit `confirmation_unavailable` au lieu d'un formulaire qu'il ne sait pas afficher (comme déjà en élicitation
+  directe).
+- **Délai de confirmation homogène et expiration explicite.** L'élicitation directe attend 120 s comme MRTR et les
+  tâches (45 s auparavant). Sans réponse dans le délai, l'erreur dédiée `confirmation_timeout` dit que rien n'a été
+  modifié, qu'une acceptation tardive est sans effet et qu'il faut relancer, au lieu d'un `confirmation_unavailable`
+  laissant croire que le client ne sait pas confirmer.
 - **Anti-lockout : faux positif `lockout_refused`** : un blocage déjà en place (refus par défaut, `sshlockout`,
   `virusprot`… sur une interface où la WebGUI est volontairement fermée) faisait refuser tout apply qui recharge pf. Le
   contrôle compare désormais la simulation pf **avant** (écritures en attente du MCP défaites d'après leurs pre-images)

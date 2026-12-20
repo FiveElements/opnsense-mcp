@@ -345,11 +345,18 @@ pub(super) fn respond_read<T: Serialize>(result: Result<T, ServiceError>) -> Res
     }
 }
 
+/// `structuredContent` doit être un objet JSON (schéma MCP `{ [key: string]: unknown }`) : un tableau, `null` (corps
+/// vide) ou un scalaire renvoyé tel quel par OPNsense (ex. `api_get` de `diagnostics/interface/get_arp`) est enveloppé
+/// dans `{"result": …}`, sinon un client strict (SDK TypeScript) rejette toute la réponse.
+pub(super) fn structured_object(v: serde_json::Value) -> serde_json::Value {
+    if v.is_object() { v } else { serde_json::json!({ "result": v }) }
+}
+
 pub(super) fn respond<T: Serialize>(result: Result<T, ServiceError>) -> Result<CallToolResult, McpError> {
     Ok(match result {
-        Ok(v) => CallToolResult::structured(
+        Ok(v) => CallToolResult::structured(structured_object(
             serde_json::to_value(v).map_err(|e| McpError::internal_error(e.to_string(), None))?,
-        ),
+        )),
         Err(e) => {
             let e = scrub(e);
             // debug : le message peut reprendre des données renvoyées par OPNsense (validations, corps d'erreur).

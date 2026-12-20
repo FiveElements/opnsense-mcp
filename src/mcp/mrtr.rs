@@ -188,10 +188,17 @@ impl ToolRound {
         self.ctx.client_capabilities().is_some_and(|c| c.supports_tasks())
     }
 
-    /// Le client déclare l'élicitation (formulaires).
+    /// Le client déclare l'élicitation en mode formulaire (seul mode utilisé pour les confirmations).
     pub fn supports_elicitation(&self) -> bool {
-        self.ctx.client_capabilities().is_some_and(|c| c.elicitation.is_some())
+        self.ctx.client_capabilities().is_some_and(|c| declares_form_elicitation(&c))
     }
+}
+
+/// Le client sait afficher un formulaire d'élicitation : `elicitation: {}` (forme 2025-06-18, formulaire implicite) ou
+/// `elicitation: { form: {} }`. Un client qui ne déclare que `{ url: {} }` ne sait pas l'afficher : la confirmation est
+/// alors impossible (`confirmation_unavailable`), jamais une question qu'il rejouerait sans fin.
+pub fn declares_form_elicitation(c: &rmcp::model::ClientCapabilities) -> bool {
+    c.elicitation.as_ref().is_some_and(|e| e.supports_form())
 }
 
 /// Confirmeur MRTR : rejoue l'accord signé s'il correspond exactement à la question posée, sinon diffère la question.
@@ -371,6 +378,16 @@ mod tests {
         // Une seule fois.
         assert_eq!(ledger.redeem(&state, &bound), Ok(()));
         assert_eq!(ledger.redeem(&state, &bound), Err(Refusal::Replayed));
+    }
+
+    #[test]
+    fn only_form_elicitation_allows_a_confirmation() {
+        let caps = |v: Value| serde_json::from_value::<rmcp::model::ClientCapabilities>(v).unwrap_or_default();
+        assert!(!declares_form_elicitation(&caps(json!({}))));
+        assert!(declares_form_elicitation(&caps(json!({"elicitation": {}}))));
+        assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}}}))));
+        assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}, "url": {}}}))));
+        assert!(!declares_form_elicitation(&caps(json!({"elicitation": {"url": {}}}))));
     }
 
     #[test]

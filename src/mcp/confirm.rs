@@ -3,7 +3,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rmcp::{
     Peer, RoleServer,
-    model::{ElicitRequestParams, ElicitationSchema},
+    model::{ElicitRequestParams, ElicitResult, ElicitationSchema},
     service::ElicitationMode,
 };
 use serde_json::Value;
@@ -36,8 +36,9 @@ pub struct PeerConfirmer {
 }
 
 impl PeerConfirmer {
-    /// Délai maximal d'attente de la réponse de l'utilisateur.
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+    /// Délai maximal d'attente de la réponse de l'utilisateur : le même qu'en MRTR et en tâche
+    /// ([`CONFIRMATION_TTL`](super::mrtr::CONFIRMATION_TTL)), pour laisser lire une confirmation longue.
+    pub const DEFAULT_TIMEOUT: Duration = super::mrtr::CONFIRMATION_TTL;
 
     pub fn new(peer: Peer<RoleServer>) -> Self {
         Self { peer, timeout: Self::DEFAULT_TIMEOUT }
@@ -55,10 +56,16 @@ impl Confirmer for PeerConfirmer {
             message: message.to_owned(),
             requested_schema: confirmation_schema(),
         };
-        match self.peer.create_elicitation_with_timeout(params, Some(self.timeout)).await {
-            Ok(result) => decision(serde_json::to_value(&result).ok().as_ref()),
-            Err(e) => Confirmation::Unavailable(e.to_string()),
-        }
+        outcome(self.peer.create_elicitation_with_timeout(params, Some(self.timeout)).await)
+    }
+}
+
+/// Issue d'une élicitation directe : l'expiration du délai est distinguée d'un client incapable de confirmer.
+fn outcome(answer: Result<ElicitResult, rmcp::ServiceError>) -> Confirmation {
+    match answer {
+        Ok(result) => decision(serde_json::to_value(&result).ok().as_ref()),
+        Err(rmcp::ServiceError::Timeout { timeout }) => Confirmation::TimedOut { secs: timeout.as_secs() },
+        Err(e) => Confirmation::Unavailable(e.to_string()),
     }
 }
 
@@ -91,6 +98,17 @@ mod tests {
             assert_eq!(decision(Some(&no)), Confirmation::Declined, "{no}");
         }
         assert_eq!(decision(None), Confirmation::Declined);
+    }
+
+    #[test]
+    fn a_timeout_is_reported_as_such() {
+        let secs = PeerConfirmer::DEFAULT_TIMEOUT.as_secs();
+        assert_eq!(secs, super::super::mrtr::CONFIRMATION_TTL.as_secs(), "délai homogène");
+        let late = outcome(Err(rmcp::ServiceError::Timeout { timeout: PeerConfirmer::DEFAULT_TIMEOUT }));
+        assert_eq!(late, Confirmation::TimedOut { secs });
+        assert!(matches!(outcome(Err(rmcp::ServiceError::TransportClosed)), Confirmation::Unavailable(_)));
+        let accepted = serde_json::from_value::<ElicitResult>(json!({"action": "accept"}));
+        assert_eq!(outcome(accepted.map_err(|_| rmcp::ServiceError::UnexpectedResponse)), Confirmation::Approved);
     }
 
     #[test]
