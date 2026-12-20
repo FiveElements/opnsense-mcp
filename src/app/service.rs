@@ -493,9 +493,14 @@ const MAX_LISTED_MUTATIONS: usize = 15;
 /// Âge au-delà duquel une protection `.keep` sans changeset (processus arrêté) est levée.
 const ORPHAN_PIN_SECS: u64 = crate::backup::STALE_PIN_AGE.as_secs();
 
-/// Attente maximale du verrou d'écriture (une autre écriture attend peut-être une confirmation humaine).
+/// Attente maximale du verrou d'écriture (une autre écriture attend peut-être une confirmation humaine) : au-delà du
+/// délai de réponse d'une confirmation ([`CONFIRMATION_TTL`](crate::app::confirm::CONFIRMATION_TTL)), marge comprise
+/// pour les relectures qui suivent l'accord. Plus courte, une écriture échouait en `busy` pendant qu'une question
+/// légitime tenait encore le verrou.
+const LOCK_WAIT_MAX: Duration = Duration::from_secs(crate::app::confirm::CONFIRMATION_TTL.as_secs() + 30);
+const _: () = assert!(LOCK_WAIT_MAX.as_secs() > crate::app::confirm::CONFIRMATION_TTL.as_secs());
 #[cfg(not(test))]
-const LOCK_WAIT: Duration = Duration::from_secs(60);
+const LOCK_WAIT: Duration = LOCK_WAIT_MAX;
 #[cfg(test)]
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
@@ -686,9 +691,9 @@ impl OpnsenseService {
         };
         let fetched = fingerprint::fetch_range(send, &base, offset, count).await.map_err(|e| match e {
             fingerprint::RangeError::Api(e) => ServiceError::Api(e),
-            fingerprint::RangeError::RowTooLarge { position, received } => ServiceError::Unexpected(format!(
+            fingerprint::RangeError::RowTooLarge { position, received, paged } => ServiceError::Unexpected(format!(
                 "{path} : {}",
-                fingerprint::RangeError::row_too_large(position, received)
+                fingerprint::RangeError::row_too_large(position, received, paged)
             )),
         })?;
         let total = fetched.totals.iter().flatten().next().copied();
@@ -923,6 +928,8 @@ impl OpnsenseService {
             return Err(ServiceError::WritesDisabled);
         }
         let _guard = self.lock_writes().await?;
+        // Écritures en attente relues sous le verrou (`changesets`) : celles lues plus haut pouvaient être périmées.
+        let base = ActionOutcome { pending_targets: self.pending_targets(""), ..base };
         let mut lockout_note = String::new();
         if reloads_filter {
             lockout_note = self.filter_reload_guard(&path).await?;
@@ -1221,6 +1228,21 @@ impl OpnsenseService {
         Ok((backup, reference))
     }
 
+    /// Écriture unitaire : [`Self::pre_write`], sauf pour un type sans apply (écriture effective immédiatement) : rien
+    /// ne restera en attente, donc ni référence épinglée, ni révisions, ni empreinte de collection (une collection
+    /// illisible ne refuse plus une écriture qui n'en a pas besoin) ; seule la sauvegarde ponctuelle est prise. Renvoie
+    /// (sauvegarde, référence), sans référence dans ce cas.
+    async fn pre_write_unit(
+        &self,
+        spec: &'static KindSpec,
+    ) -> Result<(BackupRecord, Option<BackupRecord>), ServiceError> {
+        if spec.apply == Apply::None {
+            return Ok((self.backup().await?, None));
+        }
+        let (backup, reference) = self.pre_write(spec).await?;
+        Ok((backup, Some(reference)))
+    }
+
     /// uuid que la collection doit contenir selon nos écritures (création d'issue inconnue : comparaison).
     fn known_uuids(&self, target: &str, spec: &KindSpec) -> BTreeSet<String> {
         self.changesets(|m| {
@@ -1389,7 +1411,21 @@ impl OpnsenseService {
         let before = self.changesets(|m| m.get(&target).map_or(0, |c| c.mutations.len()));
         let done = self.commit(op).await;
         self.settle_immediate(spec, before).await;
-        done
+        match done {
+            // Rien n'est gardé en attente pour un type sans apply, pre-image comprise : le dire plutôt que laisser
+            // croire qu'un rollback_pending pourra défaire cette écriture.
+            Err(ServiceError::Indeterminate { kind, action, message, detail }) if spec.apply == Apply::None => {
+                Err(ServiceError::Indeterminate {
+                    kind,
+                    action,
+                    message,
+                    detail: format!(
+                        "{detail} ; type sans apply : si elle a eu lieu, l'écriture est déjà active et n'est pas gardée en attente (pre-image non conservée, rollback_pending ne la défera pas) : corriger à la main au besoin, depuis la sauvegarde prise avant l'écriture"
+                    ),
+                })
+            }
+            other => other,
+        }
     }
 
     /// Type sans apply : ses écritures sont déjà actives, aucun apply ne les chargera ni ne fermera leur changeset.
@@ -1410,28 +1446,43 @@ impl OpnsenseService {
     }
 
     /// Après la confirmation : l'objet doit être celui lu avant la question (diff montré, champs réinjectés,
-    /// pre-image), sinon rien n'est écrit (`concurrent_modification`, nouvel essai possible).
+    /// pre-image), sinon rien n'est écrit (`concurrent_modification`, nouvel essai possible). Suppression : `cascade`
+    /// porte les objets rattachés lus avant la question ([`cascade_value`]), relus et comparés de même.
+    ///
+    /// Seule revérification des écritures unitaires et du lot (create exclu) : valeurs **enregistrées**
+    /// ([`batch::stored`]), jamais l'objet brut, dont les options de select changent quand un tiers ajoute un objet
+    /// ailleurs (faux `concurrent_modification`).
     async fn recheck_confirmed(
         &self,
         spec: &'static KindSpec,
         uuid: &str,
         current: &Value,
-    ) -> Result<(), ServiceError> {
+        cascade: Option<&Value>,
+    ) -> Result<Value, ServiceError> {
+        let changed = |detail: &str| ServiceError::ConcurrentModification {
+            kind: spec.id.as_str(),
+            uuid: sanitize(uuid),
+            detail: detail.into(),
+        };
         let again = self.fetch(spec, uuid).await?;
         if batch::stored(&again) != batch::stored(current) {
-            return Err(ServiceError::ConcurrentModification {
-                kind: spec.id.as_str(),
-                uuid: sanitize(uuid),
-                detail: "objet modifié pendant la confirmation".into(),
-            });
+            return Err(changed("objet modifié pendant la confirmation"));
         }
-        Ok(())
+        if let Some(before) = cascade {
+            let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
+            let now = self.cascade_children(kind, uuid).await.map(|c| batch::stored(&cascade_value(&c)));
+            if now != Some(batch::stored(before)) {
+                return Err(changed("objets rattachés modifiés ou illisibles"));
+            }
+        }
+        Ok(again)
     }
 
     async fn require_confirmation(&self, confirmer: &dyn Confirmer, message: &str) -> Result<(), ServiceError> {
         match confirmer.confirm(message).await {
-            // Annulée pendant la question : rien n'est fait, même avec un accord.
-            Confirmation::Approved if confirmer.is_cancelled() => Err(ServiceError::Cancelled),
+            // Annulée pendant la question (attente interrompue, voir `Confirmer::is_cancelled`) : rien n'est fait,
+            // même avec un accord.
+            Confirmation::Approved | Confirmation::Declined if confirmer.is_cancelled() => Err(ServiceError::Cancelled),
             Confirmation::Approved => Ok(()),
             Confirmation::Declined => Err(ServiceError::Declined),
             Confirmation::Unavailable(why) => Err(ServiceError::ConfirmationUnavailable(why)),
@@ -1689,7 +1740,7 @@ impl OpnsenseService {
             changes = self.diff(spec, &Value::Object(Map::new()), &op.sent);
             op.shown = format!("créer {} : {}", spec.id, changes_line(&changes));
         }
-        let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
+        let (backup, reference) = self.pre_write_unit(spec).await.map_err(|e| module_missing(spec, e))?;
         let done = self.commit_unit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             kind: spec.id.as_str(),
@@ -1698,7 +1749,7 @@ impl OpnsenseService {
             dry_run: false,
             changes,
             backup: Some(backup),
-            reference_backup: Some(reference),
+            reference_backup: reference,
             ignored_fields,
             response: done.response,
             warnings: done.warnings,
@@ -1769,7 +1820,7 @@ impl OpnsenseService {
                 ) + &keygen_warning(keygen)),
             )
             .await?;
-            self.recheck_confirmed(spec, uuid, &current).await?;
+            self.recheck_confirmed(spec, uuid, &current, None).await?;
         }
         let mut patch = patch;
         let mut base = base;
@@ -1780,11 +1831,11 @@ impl OpnsenseService {
         }
         let mut op = Self::prepare_update(kind, uuid, patch, &current)?;
         op.shown = format!("modifier {} {} : {}", spec.id, sanitize(uuid), changes_line(&base.changes));
-        let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
+        let (backup, reference) = self.pre_write_unit(spec).await.map_err(|e| module_missing(spec, e))?;
         let done = self.commit_unit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             backup: Some(backup),
-            reference_backup: Some(reference),
+            reference_backup: reference,
             response: done.response,
             warnings: done.warnings,
             next_step: Self::next_step(spec),
@@ -1849,29 +1900,15 @@ impl OpnsenseService {
         if spec.critical_writes || critical_module(spec) {
             message.push_str(Self::write_warning(spec));
         }
+        message.push_str(&write_only_note(spec));
         // Empreinte de l'objet exact (et de ses rattachés) : l'accord ne vaut que pour ce contenu.
         message.push_str(&format!(" Empreinte : {}.", content_digest(&[&current, &cascade_value(&cascade)])));
         self.require_confirmation(confirmer, &message).await?;
         steps.step("suppression confirmée par l'utilisateur").await;
         // L'objet et ses rattachés ont pu changer pendant que l'humain lisait la confirmation (GUI, autre session).
-        let again = self.fetch(spec, uuid).await?;
-        if again != current {
-            return Err(ServiceError::ConcurrentModification {
-                kind: spec.id.as_str(),
-                uuid: sanitize(uuid),
-                detail: "objet modifié".into(),
-            });
-        }
-        let cascade_again = self.cascade_children(kind, uuid).await;
-        if cascade_again.as_deref().map(cascade_value) != Some(cascade_value(&cascade)) {
-            return Err(ServiceError::ConcurrentModification {
-                kind: spec.id.as_str(),
-                uuid: sanitize(uuid),
-                detail: "objets rattachés modifiés ou illisibles".into(),
-            });
-        }
+        let again = self.recheck_confirmed(spec, uuid, &current, Some(&cascade_value(&cascade))).await?;
         steps.step("objet inchangé depuis la confirmation").await;
-        let (backup, reference) = self.pre_write(spec).await?;
+        let (backup, reference) = self.pre_write_unit(spec).await?;
         steps.step("sauvegarde de configuration prise").await;
         steps
             .event(EventLevel::Info, &format!("sauvegarde {} prise avant suppression ({})", backup.file, spec.id))
@@ -1905,7 +1942,7 @@ impl OpnsenseService {
             dry_run: false,
             changes: vec![],
             backup: Some(backup),
-            reference_backup: Some(reference),
+            reference_backup: reference,
             ignored_fields: vec![],
             response: done.response,
             warnings: done.warnings,
@@ -1972,9 +2009,9 @@ impl OpnsenseService {
                 ),
             )
             .await?;
-            self.recheck_confirmed(spec, uuid, &current).await?;
+            self.recheck_confirmed(spec, uuid, &current, None).await?;
         }
-        let (backup, reference) = self.pre_write(spec).await?;
+        let (backup, reference) = self.pre_write_unit(spec).await?;
         let shown = format!(
             "{} {} {} ({}) : {change}",
             toggle_verb(enabled).to_lowercase(),
@@ -2002,7 +2039,7 @@ impl OpnsenseService {
             dry_run: false,
             changes: vec![],
             backup: Some(backup),
-            reference_backup: Some(reference),
+            reference_backup: reference,
             ignored_fields: vec![],
             response: done.response,
             warnings: done.warnings,
@@ -2377,6 +2414,21 @@ impl OpnsenseService {
         refresh: &[(&'static KindSpec, Option<String>, String)],
         report: &mut ApplyReport,
     ) {
+        // Les écritures restantes qui visent un objet recréé (création antérieure du MCP, modification d'avant le lot)
+        // suivent son nouvel uuid : sinon l'apply verrait la création du MCP disparue et un objet ajouté
+        // (`refused_stale` à tort) et un rollback ultérieur viserait un uuid disparu. Résidu d'un rollback partiel
+        // (`recreated`) : garde l'ancien uuid, qu'il décrit.
+        self.changesets(|m| {
+            let Some(c) = m.get_mut(target) else { return };
+            for (s, old, new) in refresh {
+                let Some(old) = old else { continue };
+                for mu in c.mutations.iter_mut().filter(|mu| {
+                    mu.spec.id == s.id && mu.recreated.is_none() && mu.uuid.as_deref() == Some(old.as_str())
+                }) {
+                    mu.uuid = Some(new.clone());
+                }
+            }
+        });
         let mut specs: Vec<&'static KindSpec> = Vec::new();
         for (s, _, _) in refresh {
             if !specs.iter().any(|x| x.id == s.id) {
@@ -3065,6 +3117,20 @@ fn content_digest(values: &[&Value]) -> String {
         data.push('\u{1f}');
     }
     fingerprint::sha256_hex(data.as_bytes()).chars().take(12).collect()
+}
+
+/// Suppression d'un type à secret en écriture seule : la question dit qu'un rollback ne pourra pas le restaurer.
+pub(super) fn write_only_note(spec: &KindSpec) -> String {
+    let fields: Vec<&str> = spec.write_only_fields().map(|w| w.field).collect();
+    if fields.is_empty() {
+        return String::new();
+    }
+    let required = spec.write_only_fields().any(|w| w.required);
+    format!(
+        " Secret(s) en écriture seule ({}) : illisibles par l'API, un rollback ne pourra pas les restaurer{} (à ressaisir).",
+        fields.join(", "),
+        if required { " ni recréer l'objet" } else { "" }
+    )
 }
 
 /// Pre-images des objets rattachés, comparables.

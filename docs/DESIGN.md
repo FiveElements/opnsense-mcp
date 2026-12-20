@@ -110,7 +110,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   au plus) et une **empreinte salée** (SHA-256, sel aléatoire du processus) de leur contenu exact, secrets compris : liée au
   message, donc à l'accord MRTR, elle change dès que le contenu change. La suppression porte l'empreinte de l'objet et de ses
   rattachés. Une requête annulée (`notifications/cancelled`, `tasks/cancel`) avant le premier effet ne fait rien, même avec
-  un accord (`Confirmer::is_cancelled`, erreur `cancelled`). Le verrou d'écriture s'attend 60 s au plus (`busy`).
+  un accord (`Confirmer::is_cancelled`, erreur `cancelled`). Le verrou d'écriture s'attend 150 s au plus (`busy`) : plus que le délai de réponse d'une
+  confirmation (`CONFIRMATION_TTL`, 120 s), sous assertion de compilation ; l'annulation de la requête interrompt l'attente.
 - **Durée de vie** : les changesets vivent en mémoire du processus. Au redémarrage, pre-images et empreintes sont perdues ;
   seuls restent les marqueurs `.keep`. Gestion unique (`backup::STALE_PIN_AGE`, 7 jours) : signalés au démarrage
   (journal, `FsBackupStore::pins_at_startup`) puis à la première écriture ou au premier apply (avertissement et question

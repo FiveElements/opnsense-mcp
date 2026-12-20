@@ -319,6 +319,26 @@ async fn deleting_an_alias_does_not_look_like_a_change_of_the_next_one() {
     assert!(confirm.asked()[0].contains("jamais réordonnées"), "{}", confirm.asked()[0]);
 }
 
+/// Suppression unitaire : un alias créé par un tiers pendant la question ajoute une option aux selects des autres
+/// alias sans les changer ; la revérification compare les valeurs enregistrées, comme le lot (pas de faux
+/// `concurrent_modification`). Une vraie modification de l'objet reste détectée.
+#[tokio::test]
+async fn unit_delete_ignores_select_options_added_meanwhile() {
+    let (svc, api, _) = svc(aliases());
+    let shared = api.clone();
+    let mut confirm = Recorder::new(Confirmation::Approved);
+    confirm.meanwhile = Some(Box::new(move || shared.external_set(alias(), "a9", "name", "C", "root@192.0.2.9")));
+    svc.delete(KindId::of("firewall.alias"), "a2", &confirm).await.unwrap();
+    assert!(!api.rows(alias()).contains_key("a2"), "supprimé malgré l'option ajoutée ailleurs");
+    let shared = api.clone();
+    let mut confirm = Recorder::new(Confirmation::Approved);
+    confirm.meanwhile =
+        Some(Box::new(move || shared.external_set(alias(), "a1", "description", "tiers", "root@192.0.2.9")));
+    let err = svc.delete(KindId::of("firewall.alias"), "a1", &confirm).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
+    assert!(api.rows(alias()).contains_key("a1"), "rien n'est supprimé");
+}
+
 /// Une vraie modification de B pendant la question reste détectée ; le rollback recrée A puis la règle, et
 /// `mutations[]` suit l'ordre d'exécution, rang de l'opération compris, d'une cible à l'autre.
 #[tokio::test]
@@ -547,4 +567,39 @@ async fn object_recreated_by_a_batch_rollback_is_not_drift() {
     let out = svc.apply(k, &yes).await.unwrap();
     assert_eq!(out.status, "applied");
     assert!(out.report.drift.is_empty(), "{:?}", out.report.drift);
+}
+
+/// Objet créé plus tôt par le MCP (en attente), supprimé par un lot en échec puis recréé par son rollback : la
+/// création en attente suit le nouvel uuid. L'apply n'y voit aucune dérive ; un rollback ultérieur supprime l'objet
+/// recréé (et non l'uuid disparu).
+#[tokio::test]
+async fn own_create_recreated_by_a_batch_rollback_follows_its_new_uuid() {
+    let yes = Recorder::new(Confirmation::Approved);
+    let k = KindId::of("kea.reservation");
+    let item = obj(json!({"hostname": "nouveau", "hw_address": "aa:bb:cc:dd:ee:09", "ip_address": "192.0.2.9"}));
+    for rollback in [false, true] {
+        let (svc, api, _) = svc(model());
+        let created = svc.create(k, item.clone(), false, &yes).await.unwrap().uuid.unwrap();
+        api.fail("kea/dhcpv4/set_reservation/r2", Fault::Rejected("validation"));
+        let ops = vec![
+            op(json!({"op": "delete", "kind": "kea.reservation", "uuid": created})),
+            op(json!({"op": "update", "kind": "kea.reservation", "uuid": "r2", "item": {"description": "salon"}})),
+        ];
+        let err = svc.batch(ops, false, &yes).await.unwrap_err();
+        let ServiceError::BatchFailed { state, report, .. } = &err else { panic!("{err}") };
+        assert_eq!(*state, ChangesetState::Partial);
+        let readded = report.mutations[0].rollback.as_ref().unwrap().new_uuid.clone().unwrap();
+        assert_ne!(readded, created);
+        if rollback {
+            let opts = ApplyOptions { rollback_pending: true, ..Default::default() };
+            svc.apply_with(k, opts, &yes, &NoProgress).await.unwrap();
+            let rows = api.rows(res());
+            assert!(!rows.contains_key(&readded), "objet recréé supprimé par le rollback : {rows:?}");
+            assert_eq!(rows.len(), 3);
+        } else {
+            let out = svc.apply(k, &yes).await.unwrap();
+            assert_eq!(out.status, "applied");
+            assert!(out.report.drift.is_empty(), "{:?}", out.report.drift);
+        }
+    }
 }

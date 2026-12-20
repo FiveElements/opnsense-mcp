@@ -1,4 +1,11 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
+
+/// Délai de réponse de l'humain à une confirmation (élicitation directe, tâche) et durée de validité d'une demande
+/// MRTR. Le verrou d'écriture, tenu pendant une question directe, s'attend plus longtemps (voir `LOCK_WAIT` du
+/// service) : une écriture en attente n'échoue jamais en `busy` alors que la question qui la bloque court encore.
+pub const CONFIRMATION_TTL: Duration = Duration::from_secs(120);
 
 /// Réponse de l'utilisateur à une demande de confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]

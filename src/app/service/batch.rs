@@ -514,7 +514,12 @@ impl OpnsenseService {
                             .join(", ")
                     )
                 };
-                let line = format!("supprimer {} {} ({summary}){children}", spec.id, sanitize(&uuid));
+                let line = format!(
+                    "supprimer {} {} ({summary}){children}{}",
+                    spec.id,
+                    sanitize(&uuid),
+                    super::write_only_note(spec)
+                );
                 let shown = format!(
                     "supprimer {} {} ({summary}){}",
                     spec.id,
@@ -610,23 +615,10 @@ impl OpnsenseService {
         cascade: Option<&Value>,
     ) -> Result<(), ServiceError> {
         let (Some(uuid), Some(current)) = (uuid, current) else { return Ok(()) };
-        let changed = |detail: &str| ServiceError::ConcurrentModification {
-            kind: spec.id.as_str(),
-            uuid: sanitize(uuid),
-            detail: detail.into(),
-        };
-        let again = self.fetch(spec, uuid).await?;
-        if stored(&again) != stored(current) {
-            return Err(changed("objet modifié"));
-        }
-        if *verb == BatchVerb::Delete {
-            let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
-            let now = self.cascade_children(kind, uuid).await.map(|c| stored(&cascade_value(&c)));
-            if now != cascade.map(stored) {
-                return Err(changed("objets rattachés modifiés ou illisibles"));
-            }
-        }
-        Ok(())
+        // Suppression sans objets rattachés lus : aucun n'est attendu (côté refus).
+        let none = Value::Array(vec![]);
+        let cascade = (*verb == BatchVerb::Delete).then(|| cascade.unwrap_or(&none));
+        self.recheck_confirmed(spec, uuid, current, cascade).await.map(|_| ())
     }
 
     /// Échec d'une opération : défait les écritures du lot (cibles dans l'ordre inverse de leur dernière écriture ;

@@ -20,7 +20,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -41,7 +41,7 @@ use super::{PeerConfirmer, confirm::confirmation_schema};
 use crate::app::{Confirmation, Confirmer, ServiceError, confirm::AlwaysApprove};
 
 /// Durée de validité d'une demande de confirmation MRTR (et délai de réponse d'une confirmation dans une tâche).
-pub const CONFIRMATION_TTL: Duration = Duration::from_secs(120);
+pub use crate::app::confirm::CONFIRMATION_TTL;
 /// Clé de la demande d'élicitation dans `inputRequests` / `inputResponses`.
 pub const INPUT_KEY: &str = "confirm";
 /// Séparation de domaine des données associées (version du format comprise).
@@ -262,11 +262,19 @@ struct Cancellable<'a> {
 
 #[async_trait]
 impl Confirmer for Cancellable<'_> {
+    /// La question est mise en concurrence avec l'annulation de la requête : un client qui abandonne l'appel
+    /// (`notifications/cancelled`) libère aussitôt le verrou d'écriture tenu pendant la question, au lieu de le garder
+    /// jusqu'à la fin du délai de réponse. L'attente abandonnée retire la demande d'élicitation ; le service conclut
+    /// `cancelled` (`is_cancelled`), rien n'est fait.
     async fn confirm(&self, message: &str) -> Confirmation {
         if self.cancel.is_cancelled() {
             return Confirmation::Declined;
         }
-        self.inner.confirm(message).await
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Confirmation::Declined,
+            answer = self.inner.confirm(message) => answer,
+        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -343,6 +351,8 @@ pub fn tool_result<T: Serialize>(result: Result<T, ServiceError>) -> CallToolRes
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
@@ -388,6 +398,32 @@ mod tests {
         assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}}}))));
         assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}, "url": {}}}))));
         assert!(!declares_form_elicitation(&caps(json!({"elicitation": {"url": {}}}))));
+    }
+
+    /// Question sans réponse : seule l'annulation peut la terminer.
+    struct Silent;
+
+    #[async_trait]
+    impl Confirmer for Silent {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_stops_waiting_for_the_human() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let gate = Cancellable { inner: Box::new(Silent), cancel: cancel.clone() };
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(5), gate.confirm("Supprimer ?")).await;
+        assert_eq!(answer, Ok(Confirmation::Declined), "attente interrompue par l'annulation");
+        assert!(gate.is_cancelled());
+        // Déjà annulée : la question n'est même pas posée.
+        assert_eq!(gate.confirm("Supprimer ?").await, Confirmation::Declined);
     }
 
     #[test]

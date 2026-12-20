@@ -30,6 +30,21 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 - **Rechargements asynchrones signalés.** Signature ACME : la confirmation et le compte rendu disent que le
   rechargement de pf viendra plus tard, hors de la sonde ; une écriture pare-feu laissée en attente est signalée
   comme chargeable à tout moment par OPNsense (DHCP/PPPoE du WAN, passerelles, cron des règles planifiées, ACME).
+- **Verrou d'écriture et confirmation.** Le verrou s'attend désormais 150 s (au-delà du délai de confirmation de
+  120 s, sous assertion de compilation) : une écriture n'échoue plus en `busy` pendant qu'une question légitime le
+  tient. Un client qui annule l'appel pendant la question (`notifications/cancelled`) interrompt l'attente et libère
+  aussitôt le verrou (`cancelled`, rien n'est fait).
+- **Rollback : objet recréé que le MCP avait créé.** Les écritures en attente qui visent un objet recréé sous un
+  nouvel uuid le suivent : plus de faux `refused_stale` à l'apply suivant ni de rollback vers un uuid disparu.
+- **Suppression : revérification sur les valeurs enregistrées**, comme update, bascule et lot (une seule fonction) :
+  un objet créé ailleurs pendant la question (options de select) ne provoque plus de faux `concurrent_modification`.
+- **Secrets en écriture seule** (`UpdateOnlyTextField` : mot de passe Caddy basic_auth, DynDNS) : un rollback ne les
+  annonce plus restaurés (« secret non restauré, à ressaisir »), ne tente plus la recréation impossible d'un objet
+  dont le secret est requis (pas d'échec en boucle) et la question de suppression le dit. Une réponse perdue sur le
+  seul secret est d'issue inconnue, plus « non enregistrée ».
+- **Types sans apply** : plus de changeset préparé (référence, révisions, empreinte) pour une écriture unitaire ; une
+  écriture d'issue inconnue dit que sa pre-image n'est pas gardée. `action` lit les écritures en attente sous le
+  verrou. Le message « ligne de plus de 64 Ko » signale aussi une pagination ignorée quand rien ne les distingue.
 
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 
