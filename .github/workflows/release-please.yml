@@ -37,7 +37,8 @@ jobs:
 
   # La CI d'une PR de release ouverte par GITHUB_TOKEN : workflow_dispatch est l'exception documentée (« workflow_dispatch
   # and repository_dispatch events always create workflow runs »). Le run part sur le dernier commit de la branche de la
-  # PR, ses jobs créent leurs check runs sur ce SHA, dont « ci-success », check requis par la protection de main.
+  # PR, ses jobs créent leurs check runs sur ce SHA, dont « ci-success » et « flake-check » (nix.yml), checks requis par la
+  # protection de main.
   # Pas de checkout ni de code de la PR exécuté ici ; seul droit : actions: write. Pas de boucle : ci.yml ne déclenche
   # rien. Pas de doublon : rien n'est lancé si la PR est inchangée (prs_created faux) ou si RELEASE_PLEASE_TOKEN existe.
   release-pr-ci:
@@ -61,8 +62,9 @@ jobs:
               release-please--*) ;;
               *) echo "::error::branche de PR inattendue : $branch"; exit 1 ;;
             esac
-            echo "workflow_dispatch de ci.yml sur $branch"
+            echo "workflow_dispatch de ci.yml et nix.yml sur $branch"
             gh workflow run ci.yml --ref "$branch"
+            gh workflow run nix.yml --ref "$branch"
           done
 
   binaries:

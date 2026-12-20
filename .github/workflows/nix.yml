@@ -1,5 +1,6 @@
 # Flake Nix : nix flake check (paquet et cargo test, clippy, rustfmt, nixfmt, test NixOS en VM du module).
-# Pas encore un check requis par la protection de main (ci-success reste le seul) : à rendre requis une fois stable.
+# « flake-check » est un check requis par la protection de main, avec ci-success : Dependabot ne fusionne plus une mise
+# à jour qui casse le build Nix. Sur la PR de release-please, release-pr-ci lance ce workflow par workflow_dispatch.
 name: Nix
 
 on:
