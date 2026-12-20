@@ -122,10 +122,19 @@ pub(crate) async fn verify_toggle(
 }
 
 /// `del_*` : l'objet existe-t-il encore ?
+///
+/// Absent : suppression faite. Présent : **jamais** « non appliquée » : la requête est partie (réponse perdue,
+/// connexion coupée pendant l'échange) et OPNsense a pu la traiter après notre relecture (verrou de `config.xml`
+/// tenu par la suppression en cours, relecture servie par une autre connexion). Conclure « non supprimé » invitait à
+/// un nouvel essai (`not_found`) et laissait la suppression hors des écritures en attente, que l'apply prenait ensuite
+/// pour une dérive (`refused_stale`). L'écriture reste donc indéterminée : suivie comme telle (objet présent ou
+/// absent, sans dérive) et vérifiée au rollback.
 pub(crate) async fn verify_delete(api: &dyn OpnsenseApi, spec: &'static KindSpec, uuid: &str) -> Verified {
     match fetch_raw(api, spec, uuid).await {
         Ok(None) => Verified::Applied(None),
-        Ok(Some(_)) => Verified::NotApplied,
+        Ok(Some(_)) => Verified::Unknown(
+            "objet encore présent à la relecture, mais la suppression envoyée a pu être traitée après elle".into(),
+        ),
         Err(e) => Verified::Unknown(format!("relecture impossible ({e})")),
     }
 }

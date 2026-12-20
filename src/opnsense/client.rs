@@ -23,6 +23,12 @@ pub trait OpnsenseApi: Send + Sync {
     /// POST JSON (corps optionnel). Les réponses décrivant un échec sont converties en erreur.
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
 
+    /// POST de **lecture** sans effet (recherche paginée `search_*`, journal) : comme [`Self::post`], mais le client
+    /// réel peut le retenter une fois sur une connexion neuve si l'envoi échoue. Jamais pour une écriture.
+    async fn post_read(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        self.post(path, body).await
+    }
+
     /// GET brut (ex. sauvegarde XML de la configuration).
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError>;
     /// Hôte et port joints par ce client (ceux de la WebGUI, qui sert l'API) : contrôle anti-lockout avant un
@@ -67,8 +73,12 @@ pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Au-delà de cette taille, un corps interrompu ou un JSON tronqué relève du bug chunked d'OPNsense 26.7 (~64 Ko).
 pub const CHUNKED_BUG_BYTES: usize = 60 * 1024;
-/// Pause avant l'unique nouvel essai d'un GET en échec de connexion.
+/// Pause avant l'unique nouvel essai d'une lecture en échec d'envoi.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Durée maximale de garde d'une connexion inactive dans le pool. Inférieure au keep-alive du serveur (lighttpd de la
+/// WebGUI : 5 s par défaut) : réutiliser une connexion qu'OPNsense vient de fermer donnait `error sending request`
+/// (environ 2 écritures sur 15), d'issue inconnue pour un POST d'écriture.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Client HTTP réel (reqwest + rustls, authentification Basic).
 #[derive(Clone)]
@@ -142,6 +152,8 @@ impl HttpClient {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::CONNECTION, reqwest::header::HeaderValue::from_static("close"));
             builder = builder.pool_max_idle_per_host(0).default_headers(headers);
+        } else {
+            builder = builder.pool_idle_timeout(POOL_IDLE_TIMEOUT);
         }
         if let Some(fingerprint) = pin {
             builder = builder.tls_backend_preconfigured(super::pin::client_config(fingerprint));
@@ -170,21 +182,24 @@ impl HttpClient {
         format!("{}/{}", self.base, path)
     }
 
-    /// Envoie la requête construite par `build`. Un GET (`retry`) en échec de connexion est retenté une fois :
-    /// rien n'a atteint OPNsense, le nouvel essai est donc sans effet de bord.
+    /// Envoie la requête construite par `build` avec le client donné. Une lecture (`retry` : GET, recherche) dont
+    /// l'envoi échoue (connexion impossible, ou connexion keep-alive fermée par OPNsense pendant l'échange) est
+    /// retentée une fois, sur une connexion neuve (client sans pool) : une lecture est sans effet de bord. Jamais
+    /// une écriture (`retry` faux) : elle a pu être enregistrée, son issue est vérifiée par relecture.
     async fn send(
         &self,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
         path: &ApiPath,
         retry: bool,
     ) -> Result<reqwest::Response, ApiError> {
         tracing::debug!(%path, "appel API OPNsense");
-        let attempt = || build().basic_auth(self.key.expose(), Some(self.secret.expose())).send();
-        let resp = match attempt().await {
-            Err(e) if retry && e.is_connect() => {
-                tracing::debug!(%path, "échec de connexion, nouvel essai");
+        let attempt =
+            |client: &reqwest::Client| build(client).basic_auth(self.key.expose(), Some(self.secret.expose())).send();
+        let resp = match attempt(&self.http).await {
+            Err(e) if retry && retryable_read(&e) => {
+                tracing::debug!(%path, "échec d'envoi d'une lecture, nouvel essai sur une connexion neuve");
                 tokio::time::sleep(RETRY_DELAY).await;
-                attempt().await
+                attempt(&self.fresh).await
             }
             other => other,
         }
@@ -213,7 +228,7 @@ impl HttpClient {
     /// peut légitimement renvoyer `status: failed`, par exemple l'état d'une passerelle).
     async fn json(
         &self,
-        build: impl Fn() -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
         path: &ApiPath,
         retry: bool,
         check: bool,
@@ -230,6 +245,12 @@ impl HttpClient {
         }
         Ok(value)
     }
+}
+
+/// Échec d'envoi qu'une lecture peut retenter : connexion impossible, ou requête perdue avant toute réponse
+/// (connexion réutilisée fermée par le serveur). Pas un délai dépassé : OPNsense est lent, pas injoignable.
+fn retryable_read(e: &reqwest::Error) -> bool {
+    e.is_connect() || (e.is_request() && !e.is_timeout())
 }
 
 /// Classe une erreur reqwest : connexion impossible (rien n'est parti), requête mal construite,
@@ -371,7 +392,7 @@ impl OpnsenseApi for HttpClient {
 
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
         let url = self.url(path);
-        self.json(|| self.http.get(&url), path, true, false).await
+        self.json(|c| c.get(&url), path, true, false).await
     }
 
     async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
@@ -381,7 +402,7 @@ impl OpnsenseApi for HttpClient {
             // encodé par le constructeur d'URL (application/x-www-form-urlencoded), jamais concaténé au chemin
             url.query_pairs_mut().extend_pairs(query);
         }
-        self.json(|| self.http.get(url.clone()), path, true, false).await
+        self.json(|c| c.get(url.clone()), path, true, false).await
     }
 
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
@@ -389,19 +410,27 @@ impl OpnsenseApi for HttpClient {
         let empty = Value::Object(Default::default());
         let body = body.unwrap_or(&empty);
         let url = self.url(path);
-        self.json(|| self.http.post(&url).json(body), path, false, true).await
+        self.json(|c| c.post(&url).json(body), path, false, true).await
+    }
+
+    async fn post_read(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        // Recherche sans effet : nouvel essai possible sur une connexion neuve, comme un GET.
+        let empty = Value::Object(Default::default());
+        let body = body.unwrap_or(&empty);
+        let url = self.url(path);
+        self.json(|c| c.post(&url).json(body), path, true, true).await
     }
 
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         let url = self.url(path);
-        let resp = self.send(|| self.http.get(&url), path, true).await?;
+        let resp = self.send(|c| c.get(&url), path, true).await?;
         read_limited(resp, MAX_DOWNLOAD_BYTES).await
     }
 
     async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
         let url = self.url(path);
         // Pas de nouvel essai : chaque sonde doit refléter l'état du filtre à cet instant.
-        self.json(|| self.fresh.get(&url), path, false, false).await
+        self.json(|_| self.fresh.get(&url), path, false, false).await
     }
 }
 
@@ -478,6 +507,70 @@ mod tests {
         client.probe(&path).await.unwrap();
         client.probe(&path).await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3, "une connexion neuve par sonde");
+    }
+
+    /// Serveur qui ferme la première connexion sans répondre (connexion keep-alive fermée par OPNsense pendant
+    /// l'échange), puis répond normalement ; compte les connexions acceptées.
+    fn drops_first_connection() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let mut length = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    if n == 0 {
+                        return; // fermée sans réponse
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    /// Lecture (GET, recherche) dont l'envoi échoue : un seul nouvel essai, sur une connexion neuve.
+    #[tokio::test]
+    async fn reads_are_retried_once_on_a_new_connection() {
+        let path = ApiPath::new("core", "system", "status");
+        let (url, count) = drops_first_connection();
+        assert_eq!(local_client(url).get(&path).await.unwrap(), serde_json::json!({}));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (url, count) = drops_first_connection();
+        let search = ApiPath::new("firewall", "alias", "search_item");
+        assert!(local_client(url).post_read(&search, None).await.is_ok());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Écriture dont l'envoi échoue : jamais retentée, issue inconnue (vérifiée par relecture plus haut).
+    #[tokio::test]
+    async fn writes_are_never_retried() {
+        let (url, count) = drops_first_connection();
+        let err = local_client(url).post(&ApiPath::new("firewall", "alias", "del_item"), None).await.unwrap_err();
+        assert!(err.is_indeterminate(), "{err:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "un seul envoi");
     }
 
     #[test]

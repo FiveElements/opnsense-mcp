@@ -16,6 +16,27 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   défaut réseau d'interface qui la contient). Prudence conservée : état de départ inconnu (mutation indéterminée, groupe
   d'interfaces modifié, dérive, révision d'un autre compte) → comportement précédent ; blocage déjà enregistré sur le
   chemin actuel du MCP (modification non appliquée hors MCP) → refusé. Sonde sur connexion neuve après apply inchangée.
+- **Lot (`batch`) : plus de `concurrent_modification` causée par le lot lui-même.** Le contrôle « modifié pendant la
+  confirmation » compare les valeurs enregistrées de l'objet (selects réduits aux options choisies) et non sa lecture
+  brute : `get_*` renvoie avec chaque select toutes les options possibles, et supprimer l'alias A plus tôt dans le lot
+  retirait A des options de l'alias B. Une vraie modification (valeur, option choisie, objet rattaché) reste détectée.
+- **Lot : message exact après un échec.** « rien n'a été modifié » (propre à l'opération refusée) n'est plus repris
+  pour le lot : le message et la réponse (`written`, `rolled_back`, `not_rolled_back`) disent combien d'écritures
+  ont été faites, défaites et laissées en place ; `mutations[]` suit l'ordre d'exécution, avec le rang de
+  l'opération (`index`), d'une cible d'apply à l'autre.
+- **Lot : ordre d'exécution documenté.** Les opérations sont exécutées dans l'ordre donné, jamais réordonnées
+  (description de l'outil et question) : pour des suppressions, les référents avant les objets référencés ; le
+  rollback défait en ordre inverse.
+- **Rollback : recréation et restauration en HTTP 500.** Le corps rejoué depuis une pre-image ne contient plus que des
+  chaînes : un select sans option lu `[]` ou `{}` (catégories quand il n'en existe aucune…) était renvoyé tel quel et
+  faisait échouer `BaseField::setNodes` ; champs d'affichage `%…` retirés.
+- **Suppression d'issue inconnue jamais déclarée « non appliquée ».** Après une réponse perdue, un objet encore présent
+  à la relecture laisse la suppression indéterminée (OPNsense a pu la traiter après la relecture) : elle est suivie
+  dans les écritures en attente, l'apply ne la prend plus pour une dérive (`refused_stale`) et aucun nouvel essai
+  n'est suggéré.
+- **Client HTTP : `error sending request` sur connexion keep-alive fermée.** Connexions inactives gardées 3 s au plus
+  (moins que le keep-alive de la WebGUI) ; une lecture (GET, recherche paginée) dont l'envoi échoue est retentée une
+  fois sur une connexion neuve. Les POST d'écriture ne sont jamais retentés.
 
 ## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
 

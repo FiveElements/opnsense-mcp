@@ -75,7 +75,7 @@ pub(crate) async fn fetch_all(
     let mut page = 1u64;
     loop {
         let body = json!({"current": page, "rowCount": FETCH_CHUNK, "searchPhrase": "", "sort": {}});
-        let resp = api.post(path, Some(&body)).await?;
+        let resp = api.post_read(path, Some(&body)).await?;
         let page_total = read_total(&resp).ok_or_else(|| incomplete("total absent de la réponse".into()))?;
         if *total.get_or_insert(page_total) != page_total {
             return Err(incomplete("total modifié pendant la lecture".into()));
