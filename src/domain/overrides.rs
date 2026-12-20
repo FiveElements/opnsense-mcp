@@ -12,14 +12,23 @@
 //! 2. contributions des domaines, dans l'ordre de [`DOMAINS`] : leurs surcharges s'appliquent après les surcharges
 //!    centrales et se cumulent ; une règle d'action de domaine précise une règle centrale ;
 //! 3. un domaine **ne peut pas assouplir** une décision centrale : risque d'apply abaissé, confirmation d'écriture
-//!    retirée, `apply_none` sur un kind confirmé, règle d'action moins stricte que la règle centrale ou ouvrant un
-//!    endpoint exclu du catalogue. La construction du registre échoue (surcharges) ou la règle centrale l'emporte
-//!    (actions), sauf exception explicite : champ `relax` renseigné avec sa justification.
+//!    retirée, `apply_none` sur un kind confirmé, règle d'action moins stricte que la règle centrale ou que le défaut
+//!    du module (critique pour pare-feu, interfaces, routes, VPN…), ou ouvrant un endpoint exclu du catalogue. La
+//!    construction du registre échoue (surcharges) ou la règle la plus stricte l'emporte (actions), sauf exception
+//!    explicite : champ `relax` renseigné avec sa justification ;
+//! 4. **jamais**, même avec `relax` : rouvrir un kind en lecture seule, retirer un champ secret, déclarer « à état »
+//!    un toggle qui ne fait que basculer, retirer la confirmation d'un kind qui exécute des commandes
+//!    ([`ExecField`]).
+//!
+//! **Exécution de commandes** (Monit, NRPE, Zabbix, HAProxy Lua, automatisations ACME, cron) : les champs concernés
+//! sont déclarés ici ([`ExecField`]) ; une commande ou du code arbitraire est refusé avant toute confirmation (à
+//! saisir dans la GUI), une action configd ou des options brutes sont confirmées en critique avec la valeur affichée
+//! en entier. Les mêmes champs sont refusés dans le corps de l'outil `action` (`set` global d'un module).
 use serde_json::{Map, Value};
 
 use super::{
     actions::Rule,
-    kinds::{Cascade, KeyGen, Risk, ToggleMode},
+    kinds::{Cascade, ExecField, KeyGen, Risk, ToggleMode},
 };
 use crate::opnsense::ApiPath;
 
@@ -145,7 +154,8 @@ pub struct Override {
     /// Recherche mêlant des lignes générées par OPNsense (lecture seule, paramètre `scope`).
     pub system_rows: bool,
     pub toggle_mode: Option<ToggleMode>,
-    pub cascade: Option<Cascade>,
+    /// Kinds supprimés avec l'objet (cumulés d'une surcharge à l'autre).
+    pub cascades: &'static [Cascade],
     pub preserve_fields: &'static [&'static str],
     /// Retire create/update/delete/toggle/apply.
     pub read_only: bool,
@@ -159,6 +169,8 @@ pub struct Override {
     pub relax: Option<&'static str>,
     /// Génération de clé par l'API (déclencheur `<generate>`, toujours confirmée).
     pub keygen: Option<KeyGen>,
+    /// Champs qui font exécuter une commande : refusés ou confirmés en critique (cumulés, jamais retirés).
+    pub exec_fields: &'static [ExecField],
 }
 
 impl Override {
@@ -173,7 +185,7 @@ impl Override {
             secret_fields: &[],
             system_rows: false,
             toggle_mode: None,
-            cascade: None,
+            cascades: &[],
             preserve_fields: &[],
             read_only: false,
             apply_none: false,
@@ -181,9 +193,16 @@ impl Override {
             notes: &[],
             relax: None,
             keygen: None,
+            exec_fields: &[],
         }
     }
 }
+
+/// Champs d'exécution des modules sans kind exposé, refusés dans le corps de l'outil `action` (module, champ).
+pub const ACTION_EXEC_FIELDS: &[(&str, ExecField)] = &[(
+    "relayd",
+    ExecField::forbidden("path", "script de contrôle d'une table exécuté par relayd (contrôle de type script)"),
+)];
 
 const SAFE_DELETE: &[&str] =
     &["suppression refusée par OPNsense si l'objet est encore référencé (SafeDelete) ; pas d'action toggle"];
@@ -205,7 +224,7 @@ pub const OVERRIDES: &[Override] = &[
     Override {
         aliases: &["unbound.host_override"],
         description: Some("Surcharges d'hôtes Unbound (A/AAAA/MX)"),
-        cascade: Some(Cascade { kind: "unbound.settings.host_alias", field: "host" }),
+        cascades: &[Cascade { kind: "unbound.settings.host_alias", field: "host" }],
         ..Override::new("unbound.settings.host_override")
     },
     Override {
@@ -262,6 +281,162 @@ pub const OVERRIDES: &[Override] = &[
     // ---- divers ----
     Override { aliases: &["cron.job"], ..Override::new("cron.settings.job") },
     Override { aliases: &["syslog.destination"], ..Override::new("syslog.settings.destination") },
+    // ---- alias courts (plugins et cas courants) ----
+    Override { aliases: &["routes.gateway"], ..Override::new("routing.settings.gateway") },
+    Override { aliases: &["routes.gateway_group"], ..Override::new("routing.group_settings.gateway_group") },
+    Override { aliases: &["routes.route"], ..Override::new("routes.routes.route") },
+    Override { aliases: &["openvpn.instance"], ..Override::new("openvpn.instances.instance") },
+    Override { aliases: &["openvpn.static_key"], ..Override::new("openvpn.instances.static_key") },
+    Override { aliases: &["openvpn.cso"], ..Override::new("openvpn.client_overwrites.cso") },
+    Override { aliases: &["ipsec.connection"], ..Override::new("ipsec.connections.connection") },
+    Override { aliases: &["ipsec.local"], ..Override::new("ipsec.connections.local") },
+    Override { aliases: &["ipsec.remote"], ..Override::new("ipsec.connections.remote") },
+    Override { aliases: &["ipsec.child"], ..Override::new("ipsec.connections.child") },
+    Override { aliases: &["ipsec.psk"], ..Override::new("ipsec.pre_shared_keys.item") },
+    Override { aliases: &["ipsec.key_pair"], ..Override::new("ipsec.key_pairs.item") },
+    Override { aliases: &["ipsec.pool"], ..Override::new("ipsec.pools.pool") },
+    Override { aliases: &["ipsec.vti"], ..Override::new("ipsec.vti.vti") },
+    Override {
+        aliases: &["caddy.reverse_proxy", "caddy.domain"],
+        ..Override::new("caddy.reverse_proxy.reverse_proxy")
+    },
+    Override { aliases: &["caddy.handle"], ..Override::new("caddy.reverse_proxy.handle") },
+    Override { aliases: &["caddy.subdomain"], ..Override::new("caddy.reverse_proxy.subdomain") },
+    Override { aliases: &["caddy.basic_auth"], ..Override::new("caddy.reverse_proxy.basic_auth") },
+    Override { aliases: &["caddy.header"], ..Override::new("caddy.reverse_proxy.header") },
+    Override { aliases: &["caddy.access_list"], ..Override::new("caddy.reverse_proxy.access_list") },
+    Override { aliases: &["caddy.layer4"], ..Override::new("caddy.reverse_proxy.layer4") },
+    Override {
+        aliases: &["acme.certificate", "acmeclient.certificate"],
+        ..Override::new("acmeclient.certificates.certificate")
+    },
+    Override { aliases: &["acme.account", "acmeclient.account"], ..Override::new("acmeclient.accounts.account") },
+    Override {
+        aliases: &["acme.validation", "acmeclient.validation"],
+        ..Override::new("acmeclient.validations.validation")
+    },
+    Override { aliases: &["acme.action", "acmeclient.action"], ..Override::new("acmeclient.actions.action") },
+    Override { aliases: &["haproxy.frontend"], ..Override::new("haproxy.settings.frontend") },
+    Override { aliases: &["haproxy.backend"], ..Override::new("haproxy.settings.backend") },
+    Override { aliases: &["haproxy.server"], ..Override::new("haproxy.settings.server") },
+    Override { aliases: &["haproxy.acl"], ..Override::new("haproxy.settings.acl") },
+    Override { aliases: &["haproxy.action"], ..Override::new("haproxy.settings.action") },
+    Override { aliases: &["haproxy.healthcheck"], ..Override::new("haproxy.settings.healthcheck") },
+    Override { aliases: &["haproxy.user"], ..Override::new("haproxy.settings.user") },
+    Override { aliases: &["haproxy.group"], ..Override::new("haproxy.settings.group") },
+    Override { aliases: &["haproxy.lua"], ..Override::new("haproxy.settings.lua") },
+    Override { aliases: &["nginx.location"], ..Override::new("nginx.settings.location") },
+    Override { aliases: &["nginx.httpserver"], ..Override::new("nginx.settings.httpserver") },
+    Override { aliases: &["nginx.upstream"], ..Override::new("nginx.settings.upstream") },
+    Override { aliases: &["nginx.upstreamserver"], ..Override::new("nginx.settings.upstreamserver") },
+    Override { aliases: &["nginx.streamserver"], ..Override::new("nginx.settings.streamserver") },
+    Override { aliases: &["frr.bgp.neighbor", "bgp.neighbor"], ..Override::new("quagga.bgp.neighbor") },
+    Override { aliases: &["frr.ospf.area"], ..Override::new("quagga.ospfsettings.area") },
+    Override { aliases: &["frr.ospf.interface"], ..Override::new("quagga.ospfsettings.interface") },
+    Override { aliases: &["frr.ospf.network"], ..Override::new("quagga.ospfsettings.network") },
+    Override { aliases: &["frr.static.route"], ..Override::new("quagga.static.route") },
+    Override { aliases: &["tailscale.subnet"], ..Override::new("tailscale.settings.subnet") },
+    Override { aliases: &["zerotier.network"], ..Override::new("zerotier.network.network") },
+    // ---- secrets que ni le type de champ ni le nom ne trahissent (TextField), vérifiés dans les formulaires ----
+    Override {
+        // « API Key » (namecheap, dnsexit), « API Password » (netcup), « KAS Authdata » (type password du formulaire)
+        secret_fields: &["dns_namecheap_api", "dns_dnsexit_api", "dns_kas_authdata", "dns_netcup_pw"],
+        ..Override::new("acmeclient.validations.validation")
+    },
+    Override {
+        // cookie d'authentification client d'un service onion (secret partagé)
+        secret_fields: &["auth_cookie"],
+        ..Override::new("tor.general.hidservauth")
+    },
+    // ---- exécution de commandes (P0, vérifié dans le source 26.7.11) ----
+    // Monit tourne en root : « check program … with path "{{path}}" », « start/stop program = … »,
+    // « if … then exec {{test.path}} » (template OPNsense/Monit/monitrc).
+    Override {
+        exec_fields: &[
+            ExecField::values("type", &["custom"], "type custom = « check program » : Monit exécute path en root"),
+            ExecField::forbidden("path", "programme exécuté en root par Monit pour le type custom"),
+            ExecField::forbidden("start", "commande de démarrage exécutée en root par Monit"),
+            ExecField::forbidden("stop", "commande d'arrêt exécutée en root par Monit"),
+        ],
+        notes: &["type custom, path, start et stop (commandes exécutées en root par Monit) : à saisir dans la GUI"],
+        ..Override::new("monit.settings.service")
+    },
+    Override {
+        exec_fields: &[
+            ExecField::values("action", &["exec"], "action exec : Monit exécute path en root quand le test échoue"),
+            ExecField::forbidden("path", "commande exécutée en root par Monit (action exec)"),
+        ],
+        notes: &["action exec et path (commande exécutée en root) : à saisir dans la GUI"],
+        ..Override::new("monit.settings.test")
+    },
+    Override {
+        exec_fields: &[
+            ExecField::forbidden("nrpecommand", "commande exécutée par l'agent NRPE à la demande du serveur Nagios"),
+            ExecField::forbidden("arguments", "arguments de la commande exécutée par l'agent NRPE"),
+        ],
+        notes: &["commandes NRPE : création et modification réservées à la GUI (exécution de commandes)"],
+        ..Override::new("nrpe.command.command")
+    },
+    Override {
+        exec_fields: &[ExecField::forbidden(
+            "command",
+            "UserParameter : commande shell exécutée par l'agent Zabbix à chaque collecte",
+        )],
+        notes: &["UserParameter (commande shell) : création et modification réservées à la GUI"],
+        ..Override::new("zabbixagent.settings.userparameter")
+    },
+    Override {
+        exec_fields: &[ExecField::forbidden(
+            "content",
+            "script Lua chargé par HAProxy (io.popen, os.execute : exécution de commandes)",
+        )],
+        notes: &["contenu des scripts Lua réservé à la GUI (exécution de code par HAProxy)"],
+        ..Override::new("haproxy.settings.lua")
+    },
+    Override {
+        exec_fields: &[
+            ExecField::critical("customOptions", "lignes brutes injectées dans la configuration HAProxy"),
+            ExecField::critical("ssl_customOptions", "options brutes injectées dans les lignes bind de HAProxy"),
+        ],
+        ..Override::new("haproxy.settings.frontend")
+    },
+    Override {
+        exec_fields: &[ExecField::critical(
+            "customOptions",
+            "lignes brutes injectées dans la configuration HAProxy (external-check…)",
+        )],
+        ..Override::new("haproxy.settings.backend")
+    },
+    Override {
+        exec_fields: &[
+            ExecField::forbidden("remote_ssh_command", "commande shell exécutée par SSH sur un hôte distant"),
+            ExecField::values(
+                "type",
+                &["configd_remote_ssh"],
+                "commande SSH distante (remote_ssh_command) exécutée après chaque émission",
+            ),
+            ExecField::critical(
+                "type",
+                "automatisation exécutée après chaque émission (envoi du certificat et de sa clé)",
+            ),
+            ExecField::critical("configd", "action configd exécutée en root après chaque émission"),
+            ExecField::critical("configd_generic_command", "action configd exécutée en root après chaque émission"),
+            ExecField::critical("sftp_host", "hôte qui reçoit le certificat et sa clé privée"),
+            ExecField::critical("remote_ssh_host", "hôte joint par SSH avec l'identité du pare-feu"),
+        ],
+        notes: &[
+            "automatisations : action configd ou envoi du certificat et de sa clé vers un hôte ; chaque écriture est confirmée en critique avec les valeurs complètes",
+            "remote_ssh_command (commande shell distante) : réservé à la GUI",
+        ],
+        ..Override::new("acmeclient.actions.action")
+    },
+    Override {
+        exec_fields: &[
+            ExecField::critical("command", "action configd exécutée en root par cron (liste fermée d'OPNsense)"),
+            ExecField::critical("parameters", "paramètres passés à l'action configd"),
+        ],
+        ..Override::new("cron.settings.job")
+    },
 ];
 
 /// CRUD d'un [`ManualKind`] (chaîne vide = action absente).

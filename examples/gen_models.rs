@@ -216,6 +216,17 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Arguments littéraux (chaînes) d'un appel `->name(` dans un corps de méthode ; `None` pour un argument non littéral.
+/// La variable `$name` est lue dans le corps de la méthode (au-delà de sa déclaration dans la signature).
+fn uses_var(body: &str, name: &str) -> bool {
+    let needle = format!("${name}");
+    body.match_indices(&needle)
+        .filter(|(i, _)| {
+            body[i + needle.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        })
+        .count()
+        > 1
+}
+
 fn call_args(body: &str, name: &str) -> Option<Vec<Option<String>>> {
     let needle = format!("->{name}(");
     let start = body.find(&needle)? + needle.len();
@@ -580,7 +591,10 @@ fn main() -> anyhow::Result<()> {
             }
             let toggle = has("toggle");
             let toggle_mode = toggle.as_ref().and_then(|t| methods.iter().find(|m| &m.url == t)).map(|m| {
+                // Un paramètre d'état déclaré mais jamais transmis à toggleBase (HAProxy, client ACME…) : bascule
+                // seule, l'état demandé est ignoré par OPNsense.
                 match m.params.get(1).map(String::as_str) {
+                    Some(p) if !uses_var(&m.body, p) => "flip",
                     Some("disabled") => "inverted",
                     Some(_) => "target",
                     None => "flip",

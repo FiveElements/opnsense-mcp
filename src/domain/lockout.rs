@@ -68,13 +68,9 @@ impl ApiTarget {
 }
 
 /// Caractère invisible ou trompeur dans un texte montré à l'humain : contrôles (Cc), formats (Cf : bidi, largeur
-/// nulle…), séparateurs de ligne et de paragraphe (Zl, Zp).
+/// nulle…), séparateurs de ligne et de paragraphe (Zl, Zp). Liste des formats unique : [`super::text::is_invisible`].
 pub fn is_invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || super::text::is_invisible(c)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]

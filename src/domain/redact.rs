@@ -27,6 +27,10 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "hmac",
     "salt",
     "credential",
+    // « KAS Authdata » (acme all-inkl), cookie d'authentification d'un service onion (Tor)
+    "authdata",
+    "auth_cookie",
+    "authcookie",
 ];
 
 /// Noms exacts considérés comme secrets.
@@ -88,6 +92,8 @@ const NGINX_ZONE_KEYS: &[&str] =
 
 /// Suffixe secret (basicauthpass, smtp_pass…), hors exceptions.
 const PASS_SUFFIX: &str = "pass";
+/// Suffixe secret abrégé (`dns_netcup_pw` : « API Password »).
+const PW_SUFFIX: &str = "_pw";
 const PASS_ALLOWLIST: &[&str] = &["bypass", "compass"];
 
 const PUBLIC_KEY_FRAGMENTS: &[&str] = &["pubkey", "public_key", "public-key", "publickey"];
@@ -122,6 +128,9 @@ impl Redactor {
             return true;
         }
         if n.ends_with(PASS_SUFFIX) && !PASS_ALLOWLIST.iter().any(|a| n.ends_with(a)) {
+            return true;
+        }
+        if n.ends_with(PW_SUFFIX) {
             return true;
         }
         let stripped = KEY_ALLOWLIST.iter().fold(n, |acc, a| acc.replace(a, "_"));
@@ -283,7 +292,9 @@ fn is_public_value(name: &str, v: &Value) -> bool {
         Value::Number(_) | Value::Bool(_) => true,
         Value::Object(o) => is_option_list(o) || (!o.is_empty() && is_counters(v)),
         Value::String(s) => {
-            (name.contains("community") && is_bgp_community(s))
+            // compteur Unbound (`unbound/diagnostics/stats` : data.thread0.num.dnscrypt.cert = "0", valeurs en texte)
+            (name == "cert" && !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()))
+                || (name.contains("community") && is_bgp_community(s))
                 || (name == "key" && NGINX_ZONE_KEYS.contains(&s.strip_prefix('$').unwrap_or(s)))
                 || (name == "pass" && s == "pass")
         }
@@ -727,5 +738,41 @@ mod tests {
         for s in ["hunter2", "s3cret", "LS0tLS1CRUdJTi", "QUJD", "c3NoLXJzYSBBQUFB"] {
             assert!(!all.contains(s), "{s}");
         }
+    }
+
+    #[test]
+    fn acme_dns_credentials_and_tor_cookie_are_masked() {
+        let r = Redactor::default();
+        // par le nom (sans le modèle)
+        for name in ["dns_kas_authdata", "dns_netcup_pw", "auth_cookie"] {
+            let out = r.redact(&json!({ name: "s3cr3t-value" }));
+            assert_eq!(out[name], json!(SET), "{name}");
+        }
+        // « _api » n'est pas un suffixe secret (dns_ispconfig_api est une URL) : le modèle les déclare
+        let extra = vec!["dns_namecheap_api".to_owned(), "dns_dnsexit_api".to_owned()];
+        let out = r.redact_fields(&json!({"dns_namecheap_api": "k", "dns_dnsexit_api": "k"}), &extra);
+        assert_eq!(out, json!({"dns_namecheap_api": SET, "dns_dnsexit_api": SET}));
+        for (kind, field) in [
+            ("acmeclient.validations.validation", "dns_namecheap_api"),
+            ("acmeclient.validations.validation", "dns_dnsexit_api"),
+            ("acmeclient.validations.validation", "dns_kas_authdata"),
+            ("acmeclient.validations.validation", "dns_netcup_pw"),
+            ("tor.general.hidservauth", "auth_cookie"),
+        ] {
+            assert!(
+                crate::domain::kinds::KindId::of(kind).spec().secret_fields.iter().any(|f| f == field),
+                "{kind}.{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn dnscrypt_counter_named_cert_is_not_a_secret() {
+        let r = Redactor::default();
+        let v = json!({"data": {"thread0": {"num": {"dnscrypt": {"cert": "0", "key": "1"}}}}});
+        assert_eq!(r.redact(&v)["data"]["thread0"]["num"]["dnscrypt"]["cert"], json!("0"));
+        // un vrai certificat reste masqué
+        let pem = json!({"cert": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"});
+        assert_ne!(r.redact(&pem)["cert"], pem["cert"]);
     }
 }

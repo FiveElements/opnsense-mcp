@@ -103,21 +103,19 @@ pub(crate) async fn verify_toggle(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    // Toggle inversé (firewall/d_nat) : l'état est porté par « disabled » (1 = désactivé). Certains modèles en mode
-    // Target portent aussi l'état dans « disabled » (passerelles : toggleGateway inverse en interne).
+    // État porté par « enabled », sinon par « disabled » (1 = désactivé : NAT de destination, passerelles). Toggle
+    // inversé (firewall/d_nat) : « disabled » prime même si l'objet porte aussi un champ « enabled ».
     let inverted_mode =
         spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Inverted);
-    let (field, inverted) = match (inverted_mode, now.get("enabled").is_some(), now.get("disabled").is_some()) {
-        (true, _, _) => ("disabled", true),
-        (false, false, true) => ("disabled", true),
-        _ => ("enabled", false),
+    let state = |v: &Value| match (inverted_mode, v.get("disabled")) {
+        (true, Some(d)) => spec.enabled_state(&serde_json::json!({ "disabled": d })),
+        _ => spec.enabled_state(v),
     };
-    let (Some(now), Some(before)) = (now.get(field), before.get(field)) else {
-        return Verified::Unknown(format!("champ {field} absent"));
+    let (Some(now), Some(before)) = (state(&now), state(&before)) else {
+        return Verified::Unknown("champ enabled/disabled absent".into());
     };
-    let (now, before) = (item::as_text(now), item::as_text(before));
     let applied = match enabled {
-        Some(e) => now == if e != inverted { "1" } else { "0" },
+        Some(e) => now == e,
         None => now != before,
     };
     if applied { Verified::Applied(None) } else { Verified::NotApplied }

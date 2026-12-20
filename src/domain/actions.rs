@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use super::{
     catalog::Catalog,
-    kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, KindId},
+    kinds::{Apply, CRITICAL_APPLY_MODULES, CrudVerb, Exec, ExecField, KindId},
     overrides,
 };
 use crate::opnsense::ApiPath;
@@ -69,6 +69,50 @@ impl Rule {
 
 pub use ActionRisk::{Confirm, Critical, Forbidden, None as Free};
 
+/// Services (`service_control`) dont l'arrêt ou le redémarrage peut couper l'accès d'administration ou la
+/// journalisation : refusés (console seulement).
+pub const PROTECTED_SERVICES: &[&str] = &["webgui", "configd", "pf", "filter", "openssh", "sshd", "login"];
+pub const PROTECTED_SERVICE_PREFIXES: &[&str] = &["syslog"];
+/// Services réseau critiques (DNS, DHCP, VPN, reverse proxy, passerelles) : confirmation avec avertissement renforcé.
+/// Les VPN portent souvent la session de l'administrateur distant.
+pub const CRITICAL_SERVICE_PREFIXES: &[&str] = &[
+    "unbound",
+    "kea",
+    "dnsmasq",
+    "wireguard",
+    "openvpn",
+    "strongswan",
+    "ipsec",
+    "tailscale",
+    "zerotier",
+    "netbird",
+    "openconnect",
+    "tinc",
+    "caddy",
+    "haproxy",
+    "nginx",
+    "dpinger",
+];
+
+/// Service protégé (`service_control` refuse stop et restart).
+pub fn is_protected_service(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    PROTECTED_SERVICES.contains(&n.as_str()) || PROTECTED_SERVICE_PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// Service réseau critique (avertissement renforcé dans la confirmation de `service_control`).
+pub fn is_critical_service(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    CRITICAL_SERVICE_PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
+/// Risque par défaut d'une action d'un module : critique pour les modules qui portent l'accès (pare-feu,
+/// interfaces, routes, VPN, IPS…), confirmation simple ailleurs. Une règle de domaine ne descend pas en dessous
+/// sans exception `relax` (voir [`find_rule`]).
+pub fn module_default_risk(module: &str) -> ActionRisk {
+    if CRITICAL_APPLY_MODULES.contains(&module) { Critical } else { Confirm }
+}
+
 /// Table des actions connues, la première règle qui correspond l'emporte.
 pub const RULES: &[Rule] = &[
     // ---- jamais exposé ----
@@ -104,7 +148,6 @@ pub const RULES: &[Rule] = &[
     rule("dyndns/accounts/force_refresh", Free, "mise à jour DynDNS immédiate"),
     rule("wol/wol/set", Free, "réveil Wake-on-LAN d'un hôte"),
     rule("core/snapshots/add", Free, "instantané ZFS (point de retour)"),
-    rule("*/*/toggle_rule_log", Free, "journalisation d'une règle (actif après apply)"),
     // ---- confirmation simple ----
     rule("unbound/service/dnsbl", Confirm, "rafraîchit les listes DNSBL (brève interruption DNS)"),
     rule("unbound/settings/update_blocklist", Confirm, "modifie une liste d'autorisation ou de blocage"),
@@ -113,10 +156,33 @@ pub const RULES: &[Rule] = &[
     rule("*/*/move_rule_before", Confirm, "réordonne les règles (la sémantique change ; actif après apply)"),
     rule("wol/wol/wakeall", Confirm, "réveille tous les hôtes"),
     rule("crowdsec/decisions/del", Confirm, "lève une décision CrowdSec (débloque une IP)"),
+    // écrit la configuration hors changeset (dérive, pre-image) : confirmé
+    rule("*/*/toggle_rule_log", Confirm, "journalisation d'une règle (configuration écrite, actif après apply)"),
     // ---- confirmation renforcée ----
     rule("core/firmware/*", Critical, "mise à jour, installation ou redémarrage : indisponibilité possible"),
     rule("core/system/reboot", Critical, "redémarrage : indisponibilité totale"),
     rule("core/snapshots/activate", Critical, "change l'environnement de démarrage"),
+    rule(
+        "core/snapshots/del",
+        Critical,
+        "supprime un environnement de démarrage : point de retour perdu (irréversible)",
+    ),
+    rule(
+        "trust/crl/del",
+        Critical,
+        "supprime une liste de révocation (irréversible : certificats révoqués de nouveau acceptés)",
+    ),
+    rule("proxysso/service/deletekeytab", Critical, "supprime le keytab Kerberos du proxy (irréversible, SSO coupé)"),
+    rule(
+        "captiveportal/voucher/drop_voucher_group",
+        Critical,
+        "supprime un groupe de vouchers (irréversible : clients du portail déconnectés)",
+    ),
+    // haute disponibilité : agit sur le pair, dont la configuration est écrasée par la synchronisation
+    rule("core/hasync_status/stop", Forbidden, "arrête un service sur le pair HA (contourne les services protégés)"),
+    rule("core/hasync_status/start", Critical, "démarre un service sur le pair HA"),
+    rule("core/hasync_status/restart", Critical, "redémarre un service sur le pair HA (accès possible coupé)"),
+    rule("core/hasync_status/restart_all", Critical, "redémarre tous les services du pair HA"),
     rule("diagnostics/interface/del_route", Critical, "supprime une route du noyau : perte d'accès possible"),
     rule("interfaces/overview/reload_interface", Critical, "recharge une interface : coupure réseau"),
     rule("unbound/service/reconfigure_general", Critical, "recharge le DNS et redémarre le DHCP"),
@@ -130,9 +196,15 @@ pub fn all_rules() -> impl Iterator<Item = &'static Rule> {
 /// Règle applicable à un chemin, et `true` si une règle centrale correspond. La règle de domaine (plus précise)
 /// l'emporte sur la règle centrale, sauf si elle est moins stricte sans exception (`relax`) : la règle centrale
 /// est alors gardée, avec le verbe imposé par le domaine s'il y en a un.
+///
+/// Une règle de domaine sans exception ne descend pas non plus sous le défaut critique d'un module qui porte l'accès
+/// ([`module_default_risk`] : pare-feu, interfaces, routes, VPN…) : elle est alors relevée à ce défaut.
 pub fn find_rule(path: &ApiPath) -> Option<(Rule, bool)> {
     let central = RULES.iter().find(|r| matches(r.pattern, path)).copied();
-    let domain = overrides::domain_rules().find(|r| matches(r.pattern, path)).copied();
+    let domain = overrides::domain_rules().find(|r| matches(r.pattern, path)).copied().map(|d| {
+        let floor = module_default_risk(path.module());
+        if floor == Critical && d.relax.is_none() && d.risk < floor { Rule { risk: floor, ..d } } else { d }
+    });
     let rule = match (domain, central) {
         (Some(d), Some(c)) if d.risk < c.risk && d.relax.is_none() => Rule { method: d.method.or(c.method), ..c },
         (Some(d), Some(c)) => Rule { method: d.method.or(c.method), ..d },
@@ -150,10 +222,16 @@ pub struct ActionPolicy {
     pub method: &'static str,
 }
 
+/// Segment normalisé comme le routeur d'OPNsense (module insensible à la casse, action sans `_` ni casse) : une
+/// variante de casse ou de soulignés d'un chemin désigne la même action PHP et doit tomber sous la même règle.
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| *c != '_').map(|c| c.to_ascii_lowercase()).collect()
+}
+
 fn matches(pattern: &str, path: &ApiPath) -> bool {
     let mut p = pattern.split('/');
     let segs = [path.module(), path.controller(), path.command()];
-    segs.iter().all(|s| p.next().is_some_and(|pat| pat == "*" || pat == *s)) && p.next().is_none()
+    segs.iter().all(|s| p.next().is_some_and(|pat| pat == "*" || norm(pat) == norm(s))) && p.next().is_none()
 }
 
 /// Kind dont l'endpoint est une action CRUD ou d'application (à passer par les outils dédiés).
@@ -240,8 +318,60 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
 
 /// Paramètres d'une action, contrôlés par le domaine concerné (`overrides::Domain::check_body`) avant toute
 /// confirmation : un paramètre trop large ou invalide est refusé sans déranger l'humain.
+///
+/// Le corps ne peut jamais écrire un champ d'exécution de commande ([`ExecField`]) d'un kind du module (un `set`
+/// global écrit aussi les collections) : refusé, avec renvoi vers create/update du kind (valeur montrée en entier).
 pub fn check_body(path: &ApiPath, body: Option<&Map<String, Value>>) -> Result<(), String> {
+    if let Some(b) = body {
+        check_exec_body(path, b)?;
+    }
     overrides::body_checks().find_map(|check| check(path, body)).unwrap_or(Ok(()))
+}
+
+/// Champs d'exécution des kinds du module de `path` (et des modules sans kind exposé).
+fn module_exec_fields(module: &str) -> Vec<(String, ExecField)> {
+    let mut out: Vec<(String, ExecField)> = KindId::all()
+        .filter(|k| k.spec().module.eq_ignore_ascii_case(module))
+        .flat_map(|k| k.spec().exec_fields.iter().map(move |e| (k.id().to_owned(), *e)))
+        .collect();
+    out.extend(
+        overrides::ACTION_EXEC_FIELDS
+            .iter()
+            .filter(|(m, _)| m.eq_ignore_ascii_case(module))
+            .map(|(m, e)| ((*m).to_owned(), *e)),
+    );
+    out
+}
+
+fn check_exec_body(path: &ApiPath, body: &Map<String, Value>) -> Result<(), String> {
+    let fields = module_exec_fields(path.module());
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let mut stack: Vec<&Map<String, Value>> = vec![body];
+    while let Some(map) = stack.pop() {
+        for (k, v) in map {
+            for (kind, e) in fields.iter().filter(|(_, e)| e.field.eq_ignore_ascii_case(k)) {
+                let hit = match e.exec {
+                    Exec::Forbidden | Exec::Critical => !matches!(v, Value::Object(_)),
+                    Exec::ForbiddenValues(values) => v.as_str().is_some_and(|s| {
+                        s.split(',').map(str::trim).any(|t| values.iter().any(|x| x.eq_ignore_ascii_case(t)))
+                    }),
+                };
+                if hit {
+                    return Err(format!(
+                        "{path} : le corps écrit le champ {} ({}) ; exécution de commandes : utiliser create/update(kind=\"{kind}\") ou la GUI",
+                        super::text::for_human(k, 40),
+                        e.why
+                    ));
+                }
+            }
+            if let Value::Object(child) = v {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -333,5 +463,67 @@ mod tests {
             }) || c.lookup(segs[0], segs[1], segs[2]).is_some();
             assert!(hit, "règle sans endpoint : {}", r.pattern);
         }
+    }
+
+    #[test]
+    fn irreversible_and_ha_actions_are_critical() {
+        for p in [
+            "core/snapshots/del/x",
+            "trust/crl/del/x",
+            "proxysso/service/deletekeytab",
+            "captiveportal/voucher/drop_voucher_group/p/g",
+            "core/hasync_status/restart/unbound",
+            "core/hasync_status/restart_all",
+            "firewall/alias_util/add/BLOCK",
+        ] {
+            assert_eq!(class(p).map(|a| a.risk), Ok(ActionRisk::Critical), "{p}");
+        }
+        assert_eq!(class("core/hasync_status/stop/sshd").map(|a| a.risk), Ok(ActionRisk::Forbidden));
+        assert_eq!(class("acmeclient/actions/sftp_test_connection").map(|a| a.risk), Ok(ActionRisk::Confirm));
+        // casse et soulignés : même règle que la forme canonique
+        assert!(matches("core/snapshots/del", &ApiPath::parse("core/Snapshots/De_l/x").unwrap()));
+        assert!(class("core/Snapshots/Del/x").is_err_and(|e| e.contains("catalogue")));
+    }
+
+    #[test]
+    fn vpn_services_are_critical_and_access_services_protected() {
+        for s in ["openvpn", "strongswan", "ipsec", "wireguard", "unbound", "haproxy"] {
+            assert!(is_critical_service(s), "{s}");
+        }
+        for s in ["webgui", "configd", "openssh", "syslog-ng", "SSHD"] {
+            assert!(is_protected_service(s), "{s}");
+        }
+        assert!(!is_critical_service("ntpd") && !is_protected_service("ntpd"));
+    }
+
+    /// Une règle de domaine moins stricte que le défaut critique de son module doit le justifier (relax).
+    #[test]
+    fn domain_rules_below_a_critical_module_default_are_justified() {
+        for d in overrides::domain_rules() {
+            let module = d.pattern.split('/').next().unwrap();
+            if module != "*" && module_default_risk(module) == Critical && d.risk < Critical {
+                assert!(d.relax.is_some(), "règle {} ({:?}) sous le défaut critique sans relax", d.pattern, d.risk);
+            }
+        }
+    }
+
+    #[test]
+    fn action_bodies_cannot_write_command_fields() {
+        let check = |p: &str, b: serde_json::Value| check_body(&ApiPath::parse(p).unwrap(), b.as_object());
+        let err = check(
+            "monit/settings/set",
+            serde_json::json!({"monit": {"test": {"x": {"action": "exec", "path": "/bin/id"}}}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("monit.settings.test") && err.contains("create/update"), "{err}");
+        assert!(
+            check("cron/settings/set", serde_json::json!({"job": {"jobs": {"u": {"command": "system reboot"}}}}))
+                .is_err()
+        );
+        assert!(check("relayd/settings/set", serde_json::json!({"relayd": {"host": {"path": "/x"}}})).is_err());
+        assert!(check("monit/settings/set", serde_json::json!({"monit": {"general": {"interval": "120"}}})).is_ok());
+        assert!(
+            check("monit/settings/set", serde_json::json!({"monit": {"test": {"x": {"action": "alert"}}}})).is_ok()
+        );
     }
 }

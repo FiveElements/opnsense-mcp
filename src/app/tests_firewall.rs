@@ -155,7 +155,8 @@ fn cases() -> Vec<Case> {
             create: json!({"name": "iot", "color": "00ff00"}),
             created_field: "name",
             update: json!({"color": "0000ff"}),
-            sent: json!({"category": {"color": "0000ff"}}),
+            // name renvoyé : absent, CategoryController renommerait la catégorie à vide dans les règles et alias
+            sent: json!({"category": {"color": "0000ff", "name": "web"}}),
         },
         Case {
             kind: "firewall.group.item",
@@ -164,7 +165,8 @@ fn cases() -> Vec<Case> {
             create: json!({"ifname": "IOT", "members": "opt2,opt3"}),
             created_field: "members",
             update: json!({"members": "lan"}),
-            sent: json!({"group": {"members": "lan"}}),
+            // ifname renvoyé : absent, GroupController::refactor viderait interface/source/destination des règles
+            sent: json!({"group": {"members": "lan", "ifname": "ADMIN"}}),
         },
     ]
 }
@@ -622,22 +624,28 @@ async fn enabling_a_filter_rule_is_confirmed() {
     assert!(human.asked()[0].contains("désactivé → activé"), "{}", human.asked()[0]);
 }
 
-/// alias_util sur une table système (blocages automatiques) : critique ; corps montré ; action inverse proposée.
+/// alias_util sur une table interne d'OPNsense (sshlockout, virusprot, bogons, __*) : refusé avant toute question
+/// (audit : bloquée à prio 1, avant l'anti-lockout) ; sur un alias de l'administration : critique, corps montré,
+/// action inverse proposée.
 #[tokio::test]
-async fn alias_util_on_system_tables_is_critical_and_shows_the_body() {
-    let api = lockout_api(vec![], vec![])
-        .on("firewall/alias_util/delete/sshlockout", json!({"status": "done"}))
-        .on("firewall/alias_util/add/ADMINS", json!({"status": "done"}));
-    let (svc, _, _) = service(api);
+async fn alias_util_on_system_tables_is_refused_and_admin_alias_is_critical() {
+    let api = lockout_api(vec![], vec![]).on("firewall/alias_util/delete/sshlockout", json!({"status": "done"}));
+    let (svc, fake, _) = service(api);
     let body = json!({"address": "10.0.0.5"}).as_object().unwrap().clone();
-    let dry = svc.action("firewall/alias_util/delete/sshlockout", Some(body.clone()), true, &yes()).await.unwrap();
-    assert_eq!(dry.risk, crate::domain::actions::ActionRisk::Critical);
-    let human = yes();
-    let out = svc.action("firewall/alias_util/delete/sshlockout", Some(body.clone()), false, &human).await.unwrap();
-    let asked = human.asked()[0].clone();
-    assert!(asked.starts_with("ACTION CRITIQUE") && asked.contains("\"address\": \"10.0.0.5\""), "{asked}");
-    assert!(out.undo.as_deref().unwrap().contains("alias_util/add/sshlockout"), "{:?}", out.undo);
-    // alias cité par une règle qui laisse entrer l'administration : critique aussi
+    for path in [
+        "firewall/alias_util/delete/sshlockout",
+        "firewall/alias_util/add/virusprot",
+        "firewall/alias_util/add/__lan_network",
+    ] {
+        for dry_run in [true, false] {
+            let human = yes();
+            let err = svc.action(path, Some(body.clone()), dry_run, &human).await.unwrap_err();
+            assert!(err.to_string().contains("table interne"), "{path} : {err}");
+            assert!(human.asked().is_empty(), "{path}");
+        }
+    }
+    assert!(!fake.paths().iter().any(|p| p.contains("alias_util")), "{:?}", fake.paths());
+    // alias cité par une règle qui laisse entrer l'administration : critique
     let rule = json!({"uuid": "u-a", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan",
         "direction": "in", "ipprotocol": "inet", "source_net": "ADMINS", "destination_net": "(self)",
         "destination_port": "443", "description": "admins"});
@@ -646,7 +654,10 @@ async fn alias_util_on_system_tables_is_critical_and_shows_the_body() {
     let human = yes();
     let out = svc.action("firewall/alias_util/add/ADMINS", Some(body), false, &human).await.unwrap();
     assert_eq!(out.risk, crate::domain::actions::ActionRisk::Critical);
-    assert!(human.asked()[0].contains("RISQUE DE PERTE D'ACCÈS"), "{}", human.asked()[0]);
+    let asked = human.asked()[0].clone();
+    assert!(asked.contains("RISQUE DE PERTE D'ACCÈS"), "{asked}");
+    assert!(asked.starts_with("ACTION CRITIQUE") && asked.contains("\"address\": \"10.0.0.5\""), "{asked}");
+    assert!(out.undo.as_deref().unwrap().contains("alias_util/delete/ADMINS"), "{:?}", out.undo);
 }
 
 /// Erreur d'API d'une action : typée, avec le chemin.

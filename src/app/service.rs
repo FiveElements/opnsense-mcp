@@ -27,7 +27,6 @@ use crate::{
         catalog::Catalog,
         item::{self, FieldChange},
         kinds::{Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
-        lockout::is_invisible,
         redact::Redactor,
     },
     opnsense::{ApiError, ApiPath, OpnsenseApi},
@@ -281,28 +280,6 @@ const FETCH_CHUNK: u64 = 50;
 /// Colonnes de recherche sans intérêt pour un agent (tri, compteurs), retirées hors `full`.
 const NOISE_PREFIXES: &[&str] = &["sort_", "in_block_", "in_pass_", "out_block_", "out_pass_"];
 const NOISE_FIELDS: &[&str] = &["eval_match"];
-
-/// Services dont l'arrêt/redémarrage peut couper l'accès d'administration ou la journalisation.
-const PROTECTED_SERVICES: &[&str] = &["webgui", "configd", "pf", "filter", "openssh", "sshd", "login"];
-const PROTECTED_SERVICE_PREFIXES: &[&str] = &["syslog"];
-/// Services réseau critiques : confirmation avec avertissement renforcé.
-const CRITICAL_SERVICE_PREFIXES: &[&str] = &[
-    "unbound",
-    "kea",
-    "dnsmasq",
-    "wireguard",
-    "openvpn",
-    "strongswan",
-    "ipsec",
-    "tailscale",
-    "zerotier",
-    "caddy",
-    "dpinger",
-];
-
-/// Tables pf gérées par OPNsense lui-même (blocages automatiques, listes de bogons) : les modifier à la main
-/// (`alias_util`) est une opération critique.
-const SYSTEM_TABLES: &[&str] = &["sshlockout", "virusprot", "bogons", "bogonsv6"];
 
 /// Corps d'action montré à l'humain au plus (caractères) : au-delà, l'action est refusée.
 const MAX_SHOWN_BODY: usize = 1500;
@@ -623,20 +600,17 @@ impl OpnsenseService {
         if policy.method == "GET" && body.as_ref().is_some_and(|b| !b.is_empty()) {
             return Err(ServiceError::InvalidInput(format!("{path} n'accepte que GET : pas de corps")));
         }
-        let ActionPolicy { mut risk, mut reason, method } = policy;
-        // alias_util add/delete/flush : effet immédiat sur une table pf. Table système (blocages automatiques, bogons)
-        // ou alias cité par les règles du trafic d'administration : critique.
+        // Paramètres contrôlés par le domaine avant tout (dry_run compris) : tables internes d'OPNsense (sshlockout,
+        // virusprot, bogons, __*) refusées pour alias_util, champs d'exécution de commandes refusés dans le corps.
+        actions::check_body(&path, body.as_ref()).map_err(ServiceError::InvalidInput)?;
+        let ActionPolicy { mut risk, reason, method } = policy;
+        // alias_util add/delete/flush : effet immédiat sur une table pf ; alias cité par les règles du trafic
+        // d'administration : critique (voir plus bas).
         let alias_util = matches!(
             (path.module(), path.controller(), path.command()),
             ("firewall", "alias_util", "add" | "delete" | "flush")
         );
         let alias = if alias_util { path.args().first().cloned() } else { None };
-        if let Some(a) = &alias
-            && (SYSTEM_TABLES.contains(&a.to_ascii_lowercase().as_str()) || a.starts_with("__"))
-        {
-            risk = ActionRisk::Critical;
-            reason = format!("{reason} ; table système d'OPNsense ({})", sanitize(a));
-        }
         let undo = match (path.command(), &alias, body.as_ref().and_then(|b| b.get("address")).and_then(Value::as_str))
         {
             ("add", Some(a), Some(addr)) => {
@@ -669,7 +643,6 @@ impl OpnsenseService {
         if !self.policy.allow_writes {
             return Err(ServiceError::WritesDisabled);
         }
-        actions::check_body(&path, body.as_ref()).map_err(ServiceError::InvalidInput)?;
         let _guard = self.lock_writes().await?;
         let mut lockout_note = String::new();
         if let Some(a) = &alias {
@@ -692,10 +665,7 @@ impl OpnsenseService {
                             text.chars().count()
                         )));
                     }
-                    format!(
-                        " Corps : {}.",
-                        text.chars().map(|c| if is_invisible(c) { ' ' } else { c }).collect::<String>()
-                    )
+                    format!(" Corps : {}.", crate::domain::text::for_human(&text, usize::MAX))
                 }
                 _ => String::new(),
             };
@@ -1098,6 +1068,8 @@ impl OpnsenseService {
         patch: &Map<String, Value>,
     ) -> Result<(Map<String, Value>, Vec<String>), ServiceError> {
         let mut patch = item::normalize_patch(patch, &|f| spec.separator(f)).map_err(ServiceError::InvalidInput)?;
+        // Champs d'exécution de commandes interdits et caractères de contrôle refusés avant toute confirmation.
+        spec.check_write(&patch).map_err(ServiceError::InvalidInput)?;
         let ignored = item::strip_masked(&mut patch);
         Ok((patch, ignored))
     }
@@ -1217,29 +1189,45 @@ impl OpnsenseService {
             (Some(e), ToggleMode::Target) => Ok(path.arg(if e { "1" } else { "0" })?),
             // firewall/d_nat : le paramètre est « disabled » (1 = désactiver).
             (Some(e), ToggleMode::Inverted) => Ok(path.arg(if e { "0" } else { "1" })?),
-            (Some(_), ToggleMode::Flip) => {
-                Err(ServiceError::InvalidInput(format!("{} ne permet qu'une bascule : omettre 'enabled'", spec.id)))
-            }
-            (None, _) => Ok(path),
+            // bascule seule : l'état demandé est obtenu en lisant l'état courant (voir `flip_needed`)
+            (Some(_), ToggleMode::Flip) | (None, _) => Ok(path),
+        }
+    }
+
+    /// Toggle à bascule seule (`ToggleMode::Flip`, haproxy, acmeclient… : OPNsense inverse l'état sans lire de
+    /// paramètre) avec un état demandé : faut-il basculer ? `false` si l'objet y est déjà ; refus si l'état courant
+    /// est illisible (basculer à l'aveugle pourrait désactiver au lieu d'activer).
+    fn flip_needed(spec: &'static KindSpec, current: &Value, enabled: Option<bool>) -> Result<bool, ServiceError> {
+        let flip = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Flip);
+        match (flip, enabled) {
+            (true, Some(e)) => match spec.enabled_state(current) {
+                Some(state) => Ok(state != e),
+                None => Err(ServiceError::InvalidInput(format!(
+                    "{} : toggle à bascule seule et état actuel illisible ; omettre 'enabled' pour basculer",
+                    spec.id
+                ))),
+            },
+            _ => Ok(true),
         }
     }
 
     /// Objets supprimés en cascade avec `uuid` (champ `cascade` du kind : ex. alias d'une surcharge d'hôte
     /// Unbound), pre-images comprises. `None` si la liste n'a pas pu être lue.
     async fn cascade_children(&self, kind: KindId, uuid: &str) -> Option<Vec<CascadeChild>> {
-        let Some(cascade) = kind.spec().cascade else { return Some(vec![]) };
-        let child_spec = KindId::parse(cascade.kind)?.spec();
-        let rows = fingerprint::fetch_collection(&*self.api, child_spec).await.ok()?;
         let mut children = Vec::new();
-        for r in rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)) {
-            let Some(child) = r.get("uuid").and_then(Value::as_str) else { continue };
-            if let Some(pre) = fetch_raw(&*self.api, child_spec, child).await.ok()? {
-                children.push(CascadeChild {
-                    spec: child_spec,
-                    uuid: child.to_owned(),
-                    preimage: Preimage::new(pre),
-                    parent_field: cascade.field,
-                });
+        for cascade in &kind.spec().cascades {
+            let child_spec = KindId::parse(cascade.kind)?.spec();
+            let rows = fingerprint::fetch_collection(&*self.api, child_spec).await.ok()?;
+            for r in rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)) {
+                let Some(child) = r.get("uuid").and_then(Value::as_str) else { continue };
+                if let Some(pre) = fetch_raw(&*self.api, child_spec, child).await.ok()? {
+                    children.push(CascadeChild {
+                        spec: child_spec,
+                        uuid: child.to_owned(),
+                        preimage: Preimage::new(pre),
+                        parent_field: cascade.field,
+                    });
+                }
             }
         }
         Some(children)
@@ -1286,8 +1274,13 @@ impl OpnsenseService {
         if spec.critical_writes || keygen.is_some() || critical_module(spec) {
             self.require_confirmation(
                 confirmer,
-                (format!("Créer {} ? Valeurs : {}.{}", spec.id, changes_line(&changes), Self::write_warning(spec))
-                    + &keygen_warning(keygen))
+                (format!(
+                    "Créer {} ? Valeurs : {}.{}{}",
+                    spec.id,
+                    changes_line(&changes),
+                    Self::write_warning(spec),
+                    spec.exec_notice(&op.sent)
+                ) + &keygen_warning(keygen))
                     .as_str(),
             )
             .await?;
@@ -1371,12 +1364,13 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 &(format!(
-                    "Modifier {} {} ({}) ? Changements : {}.{}",
+                    "Modifier {} {} ({}) ? Changements : {}.{}{}",
                     spec.id,
                     sanitize(uuid),
                     self.summary(spec, &current),
                     changes_line(&base.changes),
-                    Self::write_warning(spec)
+                    Self::write_warning(spec),
+                    spec.exec_notice(&patch)
                 ) + &keygen_warning(keygen)),
             )
             .await?;
@@ -1436,14 +1430,19 @@ impl OpnsenseService {
             ))
         })?;
         let mut message = format!("Supprimer {} {} ? {}", spec.id, sanitize(uuid), self.summary(spec, &current));
-        if let Some(c) = spec.cascade {
-            message.push_str(&match cascade.len() {
+        // Plusieurs cascades possibles (IPsec : local, remote, child) : un décompte par type rattaché.
+        for c in &spec.cascades {
+            let child = KindId::parse(c.kind).map(KindId::spec);
+            let mine: Vec<&CascadeChild> = cascade
+                .iter()
+                .filter(|ch| child.is_some_and(|s| std::ptr::eq(s, ch.spec)) && ch.parent_field == c.field)
+                .collect();
+            message.push_str(&match mine.len() {
                 0 => format!(" (aucun objet {} rattaché)", c.kind),
                 n => format!(
                     " ATTENTION : {n} objet(s) {} rattaché(s) seront supprimés en cascade : {}.",
                     c.kind,
-                    cascade
-                        .iter()
+                    mine.iter()
                         .take(5)
                         .map(|ch| format!("{} ({})", sanitize(&ch.uuid), self.summary(ch.spec, ch.preimage.value())))
                         .collect::<Vec<_>>()
@@ -1532,11 +1531,10 @@ impl OpnsenseService {
         let _guard = self.lock_writes().await?;
         let current = self.fetch_writable(spec, uuid).await.map_err(|e| module_missing(spec, e))?;
         let before = enabled_state(spec, &current);
-        let mode = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).map(|t| t.mode);
-        // Déjà dans l'état demandé : rien à écrire (une bascule l'inverserait).
-        if let (Some(want), Some(now)) = (enabled, before)
-            && want == now
-        {
+        // Bascule seule (Flip) avec un état demandé : refus si l'état courant est illisible (basculer à l'aveugle
+        // pourrait désactiver au lieu d'activer) ; rien à écrire s'il est déjà celui demandé.
+        let needed = Self::flip_needed(spec, &current, enabled)?;
+        if !needed || matches!((enabled, before), (Some(want), Some(now)) if want == now) {
             return Ok(WriteOutcome {
                 kind: spec.id.as_str(),
                 action: "toggle",
@@ -1548,14 +1546,14 @@ impl OpnsenseService {
                 ignored_fields: vec![],
                 response: Value::Null,
                 warnings: vec![],
-                next_step: format!("aucun changement : déjà {}", if now { "activé" } else { "désactivé" }),
+                next_step: match before.or(enabled) {
+                    Some(now) => format!("aucun changement : déjà {}", if now { "activé" } else { "désactivé" }),
+                    None => "aucun changement : déjà dans l'état demandé".into(),
+                },
             });
         }
-        // Bascule seule (Flip) : un état demandé se traduit en bascule quand l'état courant est connu.
-        let path = match (mode, enabled, before) {
-            (Some(ToggleMode::Flip), Some(_), Some(_)) => Self::toggle_path(spec, uuid, None)?,
-            _ => Self::toggle_path(spec, uuid, enabled)?,
-        };
+        // Bascule seule (Flip) : le chemin ne porte pas l'état ; la bascule n'est faite que si elle est nécessaire.
+        let path = Self::toggle_path(spec, uuid, enabled)?;
         let after = enabled.or(before.map(|b| !b));
         let state = |s: Option<bool>| match s {
             Some(true) => "activé",
@@ -2339,7 +2337,7 @@ impl OpnsenseService {
         if let Some(id) = instance.filter(|s| !s.is_empty()) {
             path = path.arg(id)?;
         }
-        if action != ServiceAction::Start && is_protected_service(name) {
+        if action != ServiceAction::Start && crate::domain::actions::is_protected_service(name) {
             return Err(ServiceError::ProtectedService(format!(
                 "{} du service {} refusé : il peut couper l'accès d'administration ou la journalisation (utiliser la console)",
                 action.as_str(),
@@ -2348,8 +2346,7 @@ impl OpnsenseService {
         }
         let _guard = self.lock_writes().await?;
         if action != ServiceAction::Start {
-            let lower = name.to_ascii_lowercase();
-            let warning = if CRITICAL_SERVICE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            let warning = if crate::domain::actions::is_critical_service(name) {
                 " ATTENTION : service réseau critique (DNS/DHCP/VPN/proxy/passerelles), coupure pour les clients."
             } else {
                 ""
@@ -2451,11 +2448,6 @@ fn system_rule_error(uuid: &str) -> ServiceError {
     ))
 }
 
-fn is_protected_service(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    PROTECTED_SERVICES.contains(&n.as_str()) || PROTECTED_SERVICE_PREFIXES.iter().any(|p| n.starts_with(p))
-}
-
 fn crud_path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ServiceError> {
     match &spec.crud {
         None => Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
@@ -2480,18 +2472,10 @@ fn split_service_id(row: &Value) -> (Value, Value) {
     }
 }
 
-/// Neutralise une valeur venant d'OPNsense ou de l'agent avant de la montrer à l'humain qui confirme : caractères
-/// de contrôle, de mise en forme invisibles (bidi, largeur nulle) et séparateurs de ligne remplacés ; troncature
-/// signalée avec la longueur réelle.
+/// Neutralise une valeur venant d'OPNsense ou de l'agent avant de la montrer à l'humain qui confirme.
+/// Contrôles remplacés, caractères invisibles et bidirectionnels retirés, troncature annoncée (`domain::text`).
 fn sanitize(s: &str) -> String {
-    const MAX: usize = 80;
-    let clean: String = s.chars().map(|c| if is_invisible(c) { ' ' } else { c }).collect();
-    let n = clean.chars().count();
-    let mut out: String = clean.chars().take(MAX).collect();
-    if n > MAX {
-        out.push_str(&format!("…[{n} caractères]"));
-    }
-    out
+    crate::domain::text::for_human(s, 80)
 }
 
 /// Valeur citée pour l'humain, entre guillemets français (une valeur ne peut pas se faire passer pour du texte
@@ -2608,16 +2592,19 @@ mod unit {
 
     #[test]
     fn sanitize_strips_invisible_characters_and_shows_real_length() {
-        assert_eq!(sanitize("a\u{202E}b\u{200B}c\u{2028}d"), "a b c d");
+        // invisibles et bidirectionnels retirés, séparateurs de ligne remplacés (text::for_human)
+        assert_eq!(sanitize("a\u{202E}b\u{200B}c\u{2028}d"), "abc d");
         let long = "x".repeat(100);
-        assert!(sanitize(&long).ends_with("…[100 caractères]"));
-        assert_eq!(quoted("v\u{2066}"), "«v »");
+        assert!(sanitize(&long).ends_with("… (100 caractères)"));
+        assert_eq!(quoted("v\u{2066}"), "«v»");
     }
 
     #[test]
     fn sanitize_strips_control_and_truncates() {
         assert_eq!(sanitize("a\nb\tc"), "a b c");
-        assert!(sanitize(&"x".repeat(100)).starts_with(&"x".repeat(80)));
+        assert_eq!(sanitize(&"x".repeat(100)), format!("{}… (100 caractères)", "x".repeat(80)));
+        // contrôles bidirectionnels et espaces de largeur nulle retirés du texte montré à l'humain
+        assert_eq!(sanitize("sans\u{200B} impact\u{202E}lmth.exe"), "sans impactlmth.exe");
     }
 
     #[test]
@@ -2629,6 +2616,7 @@ mod unit {
 
     #[test]
     fn protected_services() {
+        use crate::domain::actions::is_protected_service;
         for n in ["webgui", "configd", "pf", "filter", "openssh", "login", "syslog-ng", "SYSLOG"] {
             assert!(is_protected_service(n), "{n}");
         }

@@ -114,7 +114,12 @@ pub const OVERRIDES: &[Override] = &[
     Override {
         description: Some("Connexions IPsec (swanctl : version IKE, adresses, propositions)"),
         critical_writes: Some(true),
-        cascade: Some(Cascade { kind: "ipsec.connections.child", field: "connection" }),
+        // delConnectionAction supprime aussi locals, remotes et children : pre-images de tous, rejouées par un rollback
+        cascades: &[
+            Cascade { kind: "ipsec.connections.local", field: "connection" },
+            Cascade { kind: "ipsec.connections.remote", field: "connection" },
+            Cascade { kind: "ipsec.connections.child", field: "connection" },
+        ],
         notes: &[
             "delete supprime aussi les locals, remotes et children de la connexion",
             "sessions en lecture : api_get ipsec/sessions/search_phase1 et search_phase2 ; connect/disconnect par action",
@@ -336,17 +341,28 @@ pub const RULES: &[Rule] = &[
     // ---- WireGuard ----
     rule("wireguard/general/set", Critical, "active ou désactive WireGuard entier (tous les tunnels)"),
     // ---- IPsec ----
-    rule("ipsec/sessions/connect", Confirm, "établit un tunnel IPsec"),
+    rule("ipsec/sessions/connect", Confirm, "établit un tunnel IPsec")
+        .relaxing("établir un tunnel n'en coupe aucun : confirmation simple, sous le défaut critique du module"),
     rule("ipsec/sessions/disconnect", Critical, "coupe un tunnel IPsec (accès distant perdu possible)"),
     rule("ipsec/connections/toggle", Critical, "active ou désactive IPsec entier"),
     rule("ipsec/tunnel/toggle", Critical, "active ou désactive IPsec entier (anciens tunnels)"),
     rule("ipsec/legacy_subsystem/apply_config", Critical, "recharge IPsec : tous les tunnels sont renégociés"),
     // ---- OpenVPN ----
-    rule("openvpn/service/start_service", Confirm, "démarre une instance OpenVPN"),
+    rule("openvpn/service/start_service", Confirm, "démarre une instance OpenVPN")
+        .relaxing("démarrer une instance n'en coupe aucune : confirmation simple, sous le défaut critique du module"),
     // ---- client ACME ----
     rule("acmeclient/service/configtest", Free, "vérification de la configuration"),
-    rule("acmeclient/actions/sftp_test_connection", Free, "test de connexion SFTP (sans changement)"),
-    rule("acmeclient/actions/ssh_test_connection", Free, "test de connexion SSH (sans changement)"),
+    // connexion sortante vers l'hôte choisi dans le corps (sftp_host, remote_ssh_host…) avec l'identité SSH du pare-feu
+    rule(
+        "acmeclient/actions/sftp_test_connection",
+        Confirm,
+        "connexion SFTP sortante vers l'hôte du corps, avec l'identité SSH du pare-feu",
+    ),
+    rule(
+        "acmeclient/actions/ssh_test_connection",
+        Confirm,
+        "connexion SSH sortante vers l'hôte du corps, avec l'identité SSH du pare-feu",
+    ),
     rule(
         "acmeclient/actions/sftp_get_identity",
         Confirm,
@@ -479,7 +495,10 @@ mod tests {
         assert!(sk.secret_fields.iter().any(|f| f == "key"));
 
         let conn = KindId::of("ipsec.connections.connection").spec();
-        assert_eq!(conn.cascade.unwrap().kind, "ipsec.connections.child");
+        // delConnectionAction supprime locals, remotes et children : tous ont leur pre-image avant la suppression
+        let cascaded: Vec<&str> = conn.cascades.iter().map(|c| c.kind).collect();
+        assert_eq!(cascaded, ["ipsec.connections.local", "ipsec.connections.remote", "ipsec.connections.child"]);
+        assert!(conn.cascades.iter().all(|c| c.field == "connection"));
         assert!(conn.critical_writes);
         assert_eq!(conn.apply_label(), "ipsec/service/reconfigure");
         assert_eq!(KindId::of("ipsec.pre_shared_keys.item").spec().crud.as_ref().unwrap().body_key, "preSharedKey");
