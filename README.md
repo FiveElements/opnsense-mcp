@@ -198,7 +198,11 @@ pas les contourner par un autre chemin. Détail et périmètre dans [SECURITY.md
 | `OPNSENSE_SKIP_CONFIRMATION` | Désactive les confirmations (élicitation, MRTR, tâches) pour les clients sans support — décision de l'utilisateur, jamais de l'agent ; annoncée par un avertissement au démarrage, en tête des instructions du serveur et par `confirmation: "disabled"` dans chaque réponse d'opération | `false` |
 | `MCP_TRANSPORT` | `stdio` ou `http` | `stdio` |
 | `MCP_BIND` / `MCP_HTTP_TOKEN` | HTTP : boucle locale **obligatoire**, jeton aléatoire ≥ 32 caractères (≥ 10 caractères distincts) obligatoire ; `--http-token` en argument est déprécié | `127.0.0.1:8765` |
+| `MCP_HTTP_TOKEN_FILE` | HTTP : fichier contenant le jeton (prioritaire sur `MCP_HTTP_TOKEN`, hors de l'environnement du processus) ; sous Unix, refusé s'il est lisible par d'autres comptes | — |
+| `MCP_HTTP_UNIX_SOCKET` | HTTP : écoute sur ce socket Unix (chemin absolu, Unix seulement) au lieu de `MCP_BIND` ; socket en 0660 (propriétaire et groupe), jeton toujours exigé | — |
 | `MCP_ALLOWED_ORIGINS` | HTTP : origines navigateur autorisées (virgules, ex. `http://localhost:6274`) ; par défaut toute requête portant un en-tête `Origin` est refusée (403) | — |
+| `CREDENTIALS_DIRECTORY` | Posée par systemd (`LoadCredential=`) : à défaut de valeur explicite, les credentials `apikey` (clé API), `http-token` (jeton HTTP) et `ca.pem` (CA) y sont lus ; le contrôle de mode ne s'y applique pas (répertoire privé au service, ACL systemd) | — |
+| `NOTIFY_SOCKET` | Posée par systemd (`Type=notify`) : `READY=1` est envoyé une fois le port ou le socket ouvert | — |
 | `OPNSENSE_MCP_LOG` | Filtre de logs (stderr, syntaxe `EnvFilter`) ; les bibliothèques (rmcp, hyper, reqwest…) restent plafonnées à `info` quelle que soit la directive (leurs traces contiennent les arguments bruts) | `info` |
 
 Les booléens acceptent `1/0`, `true/false`, `yes/no`, `on/off`.
@@ -230,11 +234,95 @@ Plusieurs clients ou fenêtres : préférer **une** instance HTTP partagée à p
 
 Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKEN` (ex. `openssl rand -hex 32`), puis client sur `http://127.0.0.1:8765/mcp` avec l'en-tête `Authorization: Bearer <jeton>`. Les clients non navigateurs n'envoient pas d'en-tête `Origin` ; pour un client web (inspecteur MCP…), déclarer son origine dans `MCP_ALLOWED_ORIGINS`.
 
+## NixOS
+
+Le dépôt est un flake : paquet compilé depuis les sources (`rustPackages_1_100` de nixpkgs, `Cargo.lock` sans hash à
+maintenir, version lue dans `Cargo.toml`), module `services.opnsense-mcp`, overlay et shell de développement. Il faut un
+nixpkgs qui fournit `rustPackages_1_100` (nixos-unstable, nixos-26.11).
+
+```sh
+nix run github:FiveElements/opnsense-mcp -- --version   # essai
+nix develop                                             # cargo/clippy/rustfmt 1.100, rust-analyzer, cargo-deny, nixfmt
+nix flake check -L                                      # paquet + cargo test, clippy, rustfmt, nixfmt, test NixOS en VM
+nix fmt                                                 # mise en forme des fichiers Nix
+```
+
+Configuration d'hôte (exemple complet : [`examples/nixos/`](examples/nixos)) :
+
+```nix
+# flake.nix de l'hôte
+inputs.opnsense-mcp = {
+  url = "github:FiveElements/opnsense-mcp";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+# modules = [ opnsense-mcp.nixosModules.default ./opnsense-mcp.nix ];
+
+# opnsense-mcp.nix
+{ config, ... }:
+{
+  services.opnsense-mcp = {
+    enable = true;
+    url = "https://firewall.example.internal";
+    apiKeyFile = config.age.secrets.opnsense-api-key.path; # apikey.txt d'OPNsense
+    http.tokenFile = config.age.secrets.opnsense-mcp-token.path; # openssl rand -hex 32
+    certSha256 = "AB:CD:…:EF"; # ou caCertFile = ./opnsense-ca.pem;
+    # allowWrites = true;
+    # http.unixSocket.enable = true;   # /run/opnsense-mcp/mcp.sock au lieu de 127.0.0.1:8765
+  };
+}
+```
+
+Le service tourne en HTTP sous un compte éphémère (`DynamicUser`, ou `user = "…"` pour un compte fixe), avec
+`Type=notify`, un état (`/var/lib/private/opnsense-mcp`, sauvegardes `config.xml`) en 0700 et un durcissement systemd
+complet (`ProtectSystem=strict`, `PrivateUsers`, `SystemCallFilter`, `MemoryDenyWriteExecute`, aucun port TCP autre que
+le sien, `allowedAddresses` pour filtrer la sortie vers OPNsense). Le module n'ouvre jamais le pare-feu. `TimeoutStopSec`
+suit `shutdownSecs` : un arrêt attend la fin d'un apply ou d'un rollback.
+
+**Secrets** : `apiKeyFile`, `http.tokenFile` (et `caCertFile`) sont lus par systemd en root (`LoadCredential=`) et
+remis au seul compte du service dans `$CREDENTIALS_DIRECTORY` ; ils n'apparaissent ni dans l'environnement, ni dans la
+ligne de commande, ni dans le store Nix (le module refuse un chemin du store pour la clé et le jeton). Les fichiers
+d'origine peuvent rester `root:root` 0400 :
+
+- **agenix** : `age.secrets.opnsense-api-key.file = ./secrets/opnsense-api-key.age;` puis
+  `apiKeyFile = config.age.secrets.opnsense-api-key.path;` ; le jeton appartient au compte du client MCP (`owner`), qui
+  doit le présenter. agenix ne redémarre pas les services : `systemd.services.opnsense-mcp.restartTriggers`
+  ([`opnsense-mcp-agenix.nix`](examples/nixos/opnsense-mcp-agenix.nix)).
+- **sops-nix** : `sops.secrets."opnsense-mcp-token"` et un `sops.templates` qui reconstitue `key=…`/`secret=…`, avec
+  `restartUnits = [ "opnsense-mcp.service" ]` ([`opnsense-mcp-sops.nix`](examples/nixos/opnsense-mcp-sops.nix)).
+
+**Accès client** : le serveur ne s'expose jamais au-delà de l'hôte ; ne pas le contourner (pas de reverse proxy ni de
+`socat` sur le LAN).
+
+- Sur l'hôte même, sous un **autre compte** que le service : `http://127.0.0.1:8765/mcp` avec
+  `Authorization: Bearer <jeton>` ([`claude-code-http.mcp.json`](examples/mcp-client/claude-code-http.mcp.json), jeton
+  dans une variable définie hors du dépôt). Tout compte local peut joindre le port TCP, mais sans jeton il reçoit 401.
+- **Socket Unix** (`http.unixSocket.enable = true`) : `/run/opnsense-mcp/mcp.sock` en 0660, réservé au groupe
+  `opnsense-mcp-clients` (`http.unixSocket.group`, comptes clients via `users.users.<nom>.extraGroups`), en plus du
+  jeton ; aucun port TCP n'est ouvert.
+- Depuis une **autre machine** : tunnel SSH authentifié par clé vers le compte du client (jamais root ni le compte du
+  service), vers le port ou vers le socket :
+
+  ```sh
+  ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 client@hote-mcp            # transport TCP
+  ssh -N -L 127.0.0.1:8765:/run/opnsense-mcp/mcp.sock client@hote-mcp  # socket Unix (client membre du groupe)
+  ```
+
+  Le client utilise alors `http://127.0.0.1:8765/mcp` et le jeton. Compte dédié au tunnel : `Match User` avec
+  `PermitOpen` / `PermitListen none`, `AllowTcpForwarding local` (et `AllowStreamLocalForwarding local` pour le
+  socket), `ForceCommand` sans shell.
+- **stdio** (`pkgs.opnsense-mcp` via `overlays.default`, [`claude-code-stdio.mcp.json`](examples/mcp-client/claude-code-stdio.mcp.json)) :
+  simple, mais la clé API est lisible par le compte de l'agent ; réservé aux agents sans shell (voir le modèle de menace).
+
+Après `nixos-rebuild switch` : `systemctl status opnsense-mcp`, `ss -tlnp | grep 8765` (127.0.0.1 seulement),
+`curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8765/mcp` (401), `systemd-analyze security opnsense-mcp`.
+
 ## Architecture
 
 ```
 src/
   config.rs          CLI/env, SecretString (Debug masqué)
+  systemd.rs         credentials systemd ($CREDENTIALS_DIRECTORY) et notification READY=1, sans dépendance
+  listen.rs          écoute HTTP sur socket Unix (0660)
   opnsense/          port OpnsenseApi + HttpClient (reqwest/rustls), ApiPath validé, détection des échecs « HTTP 200 »
   domain/            pur et testé : catalogue et politique de lecture, registre des kinds (kinds.rs, généré + overrides.rs,
                      surcharges par domaine dans overrides/<domaine>.rs), classement des actions (actions.rs), masquage
@@ -274,6 +362,7 @@ cargo run --example gen_models -- /tmp/src-opnsense/core /tmp/src-opnsense/plugi
 | Workflow | Rôle |
 |---|---|
 | `ci.yml` | fmt, clippy, tests Linux/Windows/macOS, couverture (cargo-llvm-cov : ≥ 85 % des lignes au total, ≥ 80 % sur `src/app/changeset` ; 92,7 % et 83,6 % mesurés en 26.7.11), cargo-deny (avis RustSec, licences, sources, interdiction d'OpenSSL et native-tls) ; job agrégé `ci-success` (seul check requis sur `main`) |
+| `nix.yml` | `nix flake check -L` sur ubuntu-latest (paquet et `cargo test` dans la sandbox Nix, clippy, rustfmt, nixfmt, test NixOS du module en VM accélérée par KVM, que `cachix/install-nix-action` active) puis `nix run . -- --version`. **Pas encore requis** par la protection de `main` (seul `ci-success` l'est) : à ajouter aux checks requis une fois stable. `flake.lock` (nixpkgs) se met à jour par `nix flake update` |
 | `scheduled.yml` | Chaque lundi et à la demande : `cargo deny check advisories` (avis publiés sur des dépendances inchangées) et job `data` qui régénère `data/*.json` (`gen_catalog` sur le commit épinglé d'opnsense/docs, `gen_models` sur les sources au tag 26.7.11) et exige un `git diff` vide |
 | `release-please.yml` | Tient à jour une PR de release (version + `CHANGELOG.md`) à partir des [commits conventionnels](https://www.conventionalcommits.org) ; sa fusion crée le tag et la release GitHub puis appelle `release.yml`. Job `release-pr-ci` : lance la CI sur la PR de release (voir ci-dessous) |
 | `release.yml` | Binaires Windows/Linux/macOS (x86_64 + arm64), sommes SHA-256, attestation de provenance, attachés à la release |

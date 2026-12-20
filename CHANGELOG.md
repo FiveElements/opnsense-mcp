@@ -7,6 +7,22 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ### Fonctionnalités
 
+- **Paquet et module NixOS** : `flake.nix` (paquet compilé depuis les sources avec `rustPackages_1_100` et
+  `Cargo.lock`, overlay, `nix develop`, `nix fmt`) et module `services.opnsense-mcp` : transport HTTP en boucle locale
+  ou sur socket Unix, `DynamicUser`, secrets par `LoadCredential=` (compatibles agenix et sops-nix), `Type=notify`,
+  durcissement systemd, filtrage de sortie facultatif. `nix flake check` couvre le paquet et `cargo test`, clippy,
+  rustfmt, nixfmt et un test NixOS en VM du module. Exemples dans `examples/nixos` et `examples/mcp-client`.
+- **`MCP_HTTP_TOKEN_FILE`** (`--http-token-file`) : jeton HTTP lu dans un fichier réservé à son propriétaire (même
+  contrôle que `OPNSENSE_API_KEY_FILE`), prioritaire sur `MCP_HTTP_TOKEN` ; le jeton quitte l'environnement du processus.
+- **Socket Unix** (`MCP_HTTP_UNIX_SOCKET`, `--unix-socket`, Unix seulement) : le transport HTTP écoute sur un socket en
+  0660 au lieu du port TCP ; l'accès est réservé au propriétaire et au groupe du socket, le jeton reste exigé. Un socket
+  orphelin est remplacé, un socket encore servi refusé. Comportement TCP par défaut inchangé.
+- **Intégration systemd sans dépendance** : à défaut de valeur explicite, la clé API, le jeton et le CA sont lus dans
+  `$CREDENTIALS_DIRECTORY` (`apikey`, `http-token`, `ca.pem`), où le contrôle de mode ne s'applique pas (ACL de
+  systemd, mode affiché 0440) ; `READY=1` est envoyé sur `NOTIFY_SOCKET` une fois le port ou le socket ouvert.
+  `OPNSENSE_API_KEY`/`OPNSENSE_API_SECRET` ne sont plus exigés par l'analyse des arguments : leur absence est signalée au
+  démarrage si aucune autre source n'existe.
+
 - **Comptes et clés d'API en lecture** (#2) : `api_get`/`api_search` sur `auth/user`, `auth/group`, `auth/priv` et les
   listes de clés d'API ; graine OTP, URI OTP, clés SSH, hachages et secrets masqués ; clé d'API réduite à un préfixe de
   6 caractères (`key`, `id`, `uuid` retirés), réponse refusée si une clé entière subsiste ; recherche par phrase refusée
@@ -30,6 +46,8 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ### Intégration continue
 
+- **Job Nix** (`nix.yml`) : `nix flake check -L` sur ubuntu-latest, KVM activé par `cachix/install-nix-action` (épinglée
+  par SHA) pour le test NixOS ; pas encore un check requis.
 - **CI sur la PR de release sans secret** : la PR de release-please, ouverte avec `GITHUB_TOKEN`, ne déclenchait pas
   la CI (run `pull_request` en `action_required`) et le check requis `ci-success` n'était jamais rapporté. Le job
   `release-pr-ci` de `release-please.yml` lance désormais `ci.yml` par `workflow_dispatch` sur la branche de la PR
