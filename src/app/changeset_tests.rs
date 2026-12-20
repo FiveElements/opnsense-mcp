@@ -409,6 +409,7 @@ async fn deletion_and_drift_acceptance_never_bypass_the_human() {
 // ---------- constats d'audit : rollback ----------
 
 /// Création puis suppression du même objet, apply refusé : le rollback ne recrée pas l'objet (fantôme).
+/// Reproduction audit1.
 #[tokio::test]
 async fn create_then_delete_is_not_recreated_by_rollback() {
     let (svc, api, _) = svc(model());
@@ -423,7 +424,7 @@ async fn create_then_delete_is_not_recreated_by_rollback() {
 }
 
 /// Création à réponse perdue pendant qu'un tiers (GUI) ajoute un objet : l'objet du tiers n'est jamais adopté,
-/// donc jamais supprimé par le rollback.
+/// donc jamais supprimé par le rollback. Reproduction audit2 (apply simple, puis avec accept_drift).
 #[tokio::test]
 async fn foreign_object_created_meanwhile_is_never_adopted() {
     use crate::domain::kinds::CrudVerb;
@@ -435,11 +436,16 @@ async fn foreign_object_created_meanwhile_is_never_adopted() {
     api.fail(&add, Fault::Interrupted);
     let _ = svc.create(k, obj(json!({"hostname": "new"})), false, &yes()).await;
     api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
+    // apply simple (comme la reproduction) : refusé ou défait, l'objet du tiers reste
+    assert!(svc.apply(k, &yes()).await.is_err());
+    assert!(hostnames(&api).contains(&"gui-printer".to_owned()), "objet GUI supprimé (apply simple)");
+    api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
     let _ = svc.apply_with(k, ApplyOptions { accept_drift: true, ..Default::default() }, &yes(), &NoProgress).await;
     assert!(hostnames(&api).contains(&"gui-printer".to_owned()), "objet GUI supprimé par le rollback");
 }
 
 /// Mise à jour puis suppression du même objet : il est recréé avec ses valeurs d'avant la mise à jour.
+/// Reproduction audit3.
 #[tokio::test]
 async fn update_then_delete_is_restored_to_the_original_values() {
     let (svc, api, _) = svc(model());
@@ -500,7 +506,7 @@ async fn failed_relaunch_after_rollback_reports_service_maybe_stopped() {
 }
 
 /// Redémarrage du processus : le changeset est perdu ; la protection `.keep` orpheline est signalée à l'apply
-/// (récente) ou levée (plus de 7 jours).
+/// (récente) ou levée (plus de 7 jours). Reproduction audit4 (création sans confirmation, redémarrage, apply).
 #[tokio::test]
 async fn orphan_reference_backups_are_reported_then_released() {
     let api = Arc::new(model());

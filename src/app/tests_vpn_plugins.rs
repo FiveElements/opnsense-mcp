@@ -435,6 +435,8 @@ async fn command_fields_are_refused_before_confirmation() {
     for (kind, item) in [
         ("monit.settings.test", json!({"name": "t", "action": "exec", "path": "/bin/id"})),
         ("nrpe.command.command", json!({"name": "c", "nrpecommand": "/bin/sh"})),
+        ("monit.settings.service", json!({"name": "s", "type": "custom", "path": "/bin/sh -c id"})),
+        ("zabbixagent.settings.userparameter", json!({"key": "k", "command": "id"})),
         ("haproxy.settings.lua", json!({"name": "l", "content": "os.execute('id')"})),
     ] {
         let err = svc.create(KindId::of(kind), obj(item), false, &confirm).await.unwrap_err();
