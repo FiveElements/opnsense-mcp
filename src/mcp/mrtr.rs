@@ -232,7 +232,12 @@ impl Confirmer for MrtrConfirmer<'_> {
         {
             match self.ledger.redeem(state, &bound) {
                 Ok(()) => return decision(responses.get(INPUT_KEY)),
-                Err(refusal) => tracing::warn!(?refusal, "confirmation rejouée refusée : nouvelle question"),
+                // warn : un jeton falsifié, expiré, rejoué ou lié à une autre question est une tentative à signaler.
+                Err(refusal) => tracing::warn!(
+                    tool = self.tool,
+                    ?refusal,
+                    "requestState de confirmation refusé : nouvelle question"
+                ),
             }
         }
         let request = match confirmation_request(message) {

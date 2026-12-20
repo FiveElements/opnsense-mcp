@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    events, metadata,
+    events,
+    lifecycle::{InFlight, TaskOwners, session_of},
+    metadata,
     mrtr::{ConfirmationLedger, Gate, ToolRound, tool_result},
     prompts, resources, tasks,
 };
@@ -87,7 +89,7 @@ pub struct GetArgs {
 pub struct CreateArgs {
     /// Type d'objet modifiable (voir list_kinds)
     pub kind: KindId,
-    /// Champs de l'objet (sans l'enveloppe, ex. {"hostname": "tv", "hw_address": "..."}). Selects : clés séparées par des virgules. Conteneurs : nom pointé ("option_data.routers") ou objet.
+    /// Champs de l'objet (sans l'enveloppe, ex. {"hostname": "tv", "hw_address": "..."}). Selects : clés séparées par des virgules. Conteneurs : nom pointé ("option_data.routers") ou objet. Champ de clé (psk, privkey, key…) : "<generate>" pour une clé générée par OPNsense après confirmation de l'utilisateur, jamais renvoyée ni écrite dans la conversation.
     pub item: JsonObject,
     /// Montre ce qui serait créé sans rien écrire
     #[serde(default)]
@@ -102,7 +104,7 @@ pub struct UpdateArgs {
     /// uuid de l'objet à modifier ; omis pour un kind « settings » (réglages globaux, champs pointés)
     #[schemars(regex(pattern = UUID_PATTERN))]
     pub uuid: Option<String>,
-    /// Champs à modifier uniquement (patch partiel ; conteneurs et réglages : nom pointé ou objet)
+    /// Champs à modifier uniquement (patch partiel ; conteneurs et réglages : nom pointé ou objet). "<generate>" sur un champ de clé : nouvelle clé générée par OPNsense après confirmation, jamais renvoyée.
     pub item: JsonObject,
     /// Calcule le diff sans rien écrire
     #[serde(default)]
@@ -300,6 +302,10 @@ pub struct OpnsenseMcp {
     ledger: Arc<ConfirmationLedger>,
     /// Tâches SEP-2663 en cours, communes à toutes les sessions (HTTP sans session en 2026-07-28 compris).
     tasks: TaskManager,
+    /// Session HTTP créatrice de chaque tâche : seule elle peut la lire, y répondre ou l'annuler.
+    task_owners: TaskOwners,
+    /// Appels d'outils susceptibles d'écrire en cours : l'arrêt les attend (voir [`Self::drain`]).
+    inflight: Arc<InFlight>,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -345,12 +351,17 @@ impl OpnsenseMcp {
     pub fn new(svc: Arc<OpnsenseService>, skip_confirmation: bool) -> Self {
         let mut tool_router = Self::tool_router();
         metadata::decorate(&mut tool_router);
+        if skip_confirmation {
+            metadata::disclose_skipped_confirmations(&mut tool_router);
+        }
         Self {
             events: events::Events::new(svc.clone()),
             svc,
             skip_confirmation,
             ledger: Arc::new(ConfirmationLedger::new()),
             tasks: TaskManager::new(),
+            task_owners: TaskOwners::default(),
+            inflight: Arc::default(),
             tool_router,
             prompt_router: Self::prompt_router() + prompts::domain_routers(),
         }
@@ -361,16 +372,68 @@ impl OpnsenseMcp {
         Gate::new(&self.ledger, self.skip_confirmation, round)
     }
 
-    /// Exécute l'opération en tâche SEP-2663 si le client déclare l'extension (opérations longues).
+    /// Exécute l'opération en tâche SEP-2663 si le client déclare l'extension (opérations longues). La tâche est
+    /// rattachée à la session qui l'a créée.
+    ///
+    /// TTL et session : l'opération tourne dans sa propre tâche tokio (`tasks::detached`) et garde une entrée
+    /// [`InFlight`] jusqu'à sa fin. Quand la tâche MCP expire (TTL, `sweep_expired`), son rattachement à la session est
+    /// élagué avec elle (`TaskOwners::record`), mais l'opération continue et l'arrêt du processus l'attend encore
+    /// ([`Self::drain`]) : ni le TTL ni la fermeture de la session ne coupent un apply ou un rollback.
     fn as_task(&self, round: &ToolRound, label: &str, op: tasks::TaskOperation) -> Option<CallToolResponse> {
-        round.supports_tasks().then(|| {
-            let can_elicit = round.supports_elicitation();
-            tasks::spawn(&self.tasks, round.ctx.peer.clone(), self.skip_confirmation, can_elicit, label, op).into()
-        })
+        if !round.supports_tasks() {
+            return None;
+        }
+        let can_elicit = round.supports_elicitation();
+        let skip = self.skip_confirmation;
+        let inflight = self.inflight.clone();
+        let op: tasks::TaskOperation = Box::new(move |c| {
+            let busy = inflight.enter();
+            let fut = op(c);
+            Box::pin(async move {
+                let _busy = busy;
+                disclose_result(skip, fut.await)
+            })
+        });
+        let created = tasks::spawn(&self.tasks, round.ctx.peer.clone(), skip, can_elicit, label, op);
+        let tasks = self.tasks.clone();
+        self.task_owners.record(&created.task.task_id, session_of(&round.ctx), |id| tasks.get_task(id).is_ok());
+        Some(created.into())
+    }
+
+    /// Signale dans la réponse d'une opération que les confirmations sont désactivées (OPNSENSE_SKIP_CONFIRMATION) :
+    /// l'agent et l'humain ne doivent pas croire qu'une question a été posée.
+    fn disclose(&self, response: Result<CallToolResponse, McpError>) -> Result<CallToolResponse, McpError> {
+        match response {
+            Ok(CallToolResponse::Complete(r)) => {
+                Ok(CallToolResponse::Complete(disclose_result(self.skip_confirmation, r)))
+            }
+            other => other,
+        }
+    }
+
+    /// Attend la fin des appels d'outils en cours et des tâches (écritures, apply, rollback) avant l'arrêt du
+    /// processus, au plus `timeout`. Renvoie `false` si des opérations tournaient encore au terme du délai.
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let calls = self.inflight.count();
+        let tasks = self.tasks.running_task_count();
+        if calls + tasks > 0 {
+            tracing::info!(calls, tasks, "arrêt : attente des opérations en cours");
+        }
+        if !self.inflight.wait_idle(timeout).await {
+            return false;
+        }
+        while self.tasks.running_task_count() > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
     }
 
     #[tool(
-        description = "Types d'objets gérables (kind) : tous les contrôleurs CRUD d'OPNsense et des plugins (~200 : pare-feu, NAT, DNS, DHCP, VPN, routes, interfaces, HAProxy…). Sans argument : modules et alias ; filtrer par module et/ou texte pour les fiches (opérations, apply, niveau de confirmation).",
+        description = "Types d'objets gérables (kind) : tous les contrôleurs CRUD d'OPNsense et des plugins ({kinds} types : pare-feu, NAT, DNS, DHCP, VPN, routes, interfaces, HAProxy…). Sans argument : modules et alias ; filtrer par module et/ou texte pour les fiches (opérations, apply, niveau de confirmation).",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn list_kinds(&self, Parameters(a): Parameters<ListKindsArgs>) -> Result<CallToolResult, McpError> {
@@ -414,7 +477,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Crée un objet. Sauvegarde automatique de la configuration avant écriture. dry_run=true pour prévisualiser. Types critical_writes (interfaces, routes, NAT, sous-réseaux DHCP…) : confirmation de l'utilisateur humain. Les modifications ne sont actives qu'après apply.",
+        description = "Crée un objet ; dry_run=true pour prévisualiser. Sauvegarde automatique de la configuration avant écriture. Confirmation de l'utilisateur humain (élicitation, MRTR ou tâche selon le client ; l'agent ne peut pas la donner) pour les types critical_writes de list_kinds (interfaces, routes, NAT, sous-réseaux DHCP…) et pour toute clé \"<generate>\" (générée par OPNsense après l'accord, jamais renvoyée) ; la question montre les valeurs envoyées, secrets masqués. Les autres créations ne sont montrées à l'humain qu'à la confirmation de l'apply. Actif seulement après apply.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -427,13 +490,14 @@ impl OpnsenseMcp {
         round: ToolRound,
         Parameters(a): Parameters<CreateArgs>,
     ) -> Result<CallToolResponse, McpError> {
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.create(a.kind, a.item, a.dry_run, gate.confirmer()).await)
+        self.disclose(gate.respond(self.svc.create(a.kind, a.item, a.dry_run, gate.confirmer()).await))
     }
 
     #[tool(
-        description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff. dry_run=true pour seulement voir le diff. Kind « settings » : sans uuid, champs pointés de get, confirmation de l'utilisateur humain. Sauvegarde automatique avant écriture ; actif après apply.",
-        // Non idempotent : `<generate>` produit une nouvelle clé à chaque appel, et chaque appel entre dans le changeset.
+        description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff avant → après ; dry_run=true pour seulement le calculer. Kind « settings » : sans uuid, champs pointés de get. Confirmation de l'utilisateur humain pour les kinds settings, les types critical_writes et toute clé \"<generate>\" (nouvelle clé à chaque appel) ; la question montre le diff, secrets masqués. Sauvegarde automatique avant écriture ; actif après apply.",
+        // Non idempotent : "<generate>" produit une nouvelle clé à chaque appel (un nouvel essai automatique la ferait tourner deux fois).
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn update(
@@ -447,12 +511,13 @@ impl OpnsenseMcp {
         {
             return r.map(Into::into);
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.update(a.kind, &uuid, a.item, a.dry_run, gate.confirmer()).await)
+        self.disclose(gate.respond(self.svc.update(a.kind, &uuid, a.item, a.dry_run, gate.confirmer()).await))
     }
 
     #[tool(
-        description = "Supprime un objet après confirmation explicite de l'utilisateur humain (élicitation ; l'agent ne peut pas confirmer à sa place). Sauvegarde automatique avant suppression ; actif après apply.",
+        description = "Supprime un objet après confirmation explicite de l'utilisateur humain (élicitation, MRTR ou tâche selon le client ; l'agent ne peut pas confirmer à sa place). La question résume l'objet et compte les objets rattachés supprimés avec lui. Sauvegarde automatique avant suppression ; actif après apply (un apply refusé par OPNsense recrée l'objet, avec un nouvel uuid).",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn delete(
@@ -463,12 +528,15 @@ impl OpnsenseMcp {
         if let Err(r) = check_uuid(&a.uuid) {
             return r.map(Into::into);
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.delete_observed(a.kind, &a.uuid, gate.confirmer(), &self.observer(&round.ctx)).await)
+        self.disclose(
+            gate.respond(self.svc.delete_observed(a.kind, &a.uuid, gate.confirmer(), &self.observer(&round.ctx)).await),
+        )
     }
 
     #[tool(
-        description = "Active, désactive (enabled) ou bascule un objet. Désactiver ou basculer demande une confirmation utilisateur. Actif après apply.",
+        description = "Active (enabled=true), désactive (enabled=false) ou bascule (enabled omis) un objet. Confirmation de l'utilisateur humain pour désactiver ou basculer, et pour toute écriture d'un type critical_writes (activation comprise). Actif après apply.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn toggle(
@@ -479,12 +547,13 @@ impl OpnsenseMcp {
         if let Err(r) = check_uuid(&a.uuid) {
             return r.map(Into::into);
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, gate.confirmer()).await)
+        self.disclose(gate.respond(self.svc.toggle(a.kind, &a.uuid, a.enabled, gate.confirmer()).await))
     }
 
     #[tool(
-        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain (apply_needs_confirmation dans list_kinds), renforcée quand apply_risk=critical : pare-feu et NAT, interfaces, routes et passerelles, VPN. Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x). Refusé (refused_stale) si la configuration a changé hors de ce MCP depuis la première écriture non appliquée (accept_drift=true pour l'accepter). Si OPNsense refuse l'apply, les écritures en attente sont défaites (chaque objet revient à son état d'avant) puis le service est relancé : status not_loaded, service_maybe_stopped ou partial_rollback_failed, avec mutations, diff masqué et autres cibles en attente (pending_targets). Un apply qui recharge pf (pare-feu, alias, groupes, dnsmasq, portail captif, IPsec, interfaces, routes, Tor, WireGuard) charge aussi les règles et NAT en attente (loaded_targets) et passe par le contrôle anti-lockout. rollback_pending=true : défaire les écritures en attente au lieu d'appliquer.",
+        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain (apply_needs_confirmation dans list_kinds ; élicitation, MRTR ou tâche selon le client), renforcée quand apply_risk=critical : pare-feu et NAT, interfaces, routes et passerelles, VPN, et tout apply qui recharge pf ; la question cite ce qui sera chargé (écritures en attente, dérive, autres cibles) avec une empreinte de leur contenu. Pare-feu : sauvegarde, rechargement puis vérification que l'API répond sur une connexion neuve (pas de rollback automatique sur OPNsense 26.x). Refusé (refused_stale) si la configuration a changé hors de ce MCP depuis la première écriture non appliquée (accept_drift=true pour l'accepter). Si OPNsense refuse l'apply, les écritures en attente sont défaites (chaque objet revient à son état d'avant) puis le service est relancé : status not_loaded, service_maybe_stopped ou partial_rollback_failed, avec mutations, diff masqué et autres cibles en attente (pending_targets). Un apply qui recharge pf (pare-feu, alias, groupes, dnsmasq, portail captif, IPsec, interfaces, routes et passerelles, Tor, WireGuard) charge aussi les règles et NAT en attente (loaded_targets) et passe par le contrôle anti-lockout. rollback_pending=true : défaire les écritures en attente au lieu d'appliquer.",
         // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -499,8 +568,11 @@ impl OpnsenseMcp {
         if let Some(task) = self.as_task(&round, &format!("apply {}", a.kind), op) {
             return Ok(task);
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.apply_with(a.kind, opts, gate.confirmer(), &self.observer(&round.ctx)).await)
+        self.disclose(
+            gate.respond(self.svc.apply_with(a.kind, opts, gate.confirmer(), &self.observer(&round.ctx)).await),
+        )
     }
 
     #[tool(
@@ -512,7 +584,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Démarre, arrête ou redémarre un service. stop et restart demandent une confirmation de l'utilisateur humain.",
+        description = "Démarre, arrête ou redémarre un service. stop et restart demandent une confirmation de l'utilisateur humain (élicitation, MRTR ou tâche selon le client).",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn service_control(
@@ -529,8 +601,11 @@ impl OpnsenseMcp {
         if let Some(task) = self.as_task(&round, &format!("service_control {}", a.name), op) {
             return Ok(task);
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.service_control(&a.name, a.instance.as_deref(), a.action, gate.confirmer()).await)
+        self.disclose(
+            gate.respond(self.svc.service_control(&a.name, a.instance.as_deref(), a.action, gate.confirmer()).await),
+        )
     }
 
     #[tool(
@@ -550,7 +625,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Cherche dans le catalogue des ~2500 endpoints de l'API OPNsense 26.7 (core + plugins) par module et mots-clés ; chaque résultat indique l'outil qui sait l'appeler (usable_with : kind, api_get, api_search, action, refused).",
+        description = "Cherche dans le catalogue des {endpoints} endpoints de l'API OPNsense 26.7.11 (core + plugins) par module et mots-clés ; chaque résultat indique l'outil qui sait l'appeler (usable_with : kind, api_get, api_search, action, refused).",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn find_endpoints(&self, Parameters(a): Parameters<FindEndpointsArgs>) -> Result<CallToolResult, McpError> {
@@ -607,8 +682,9 @@ impl OpnsenseMcp {
                 return Ok(task);
             }
         }
+        let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        gate.respond(self.svc.action(&a.path, a.body, a.dry_run, gate.confirmer()).await)
+        self.disclose(gate.respond(self.svc.action(&a.path, a.body, a.dry_run, gate.confirmer()).await))
     }
 }
 
@@ -656,11 +732,70 @@ Flux type : search(kind) → get(kind, uuid) → create/update (dry_run d'abord)
 Lectures hors kinds : api_get (GET) et api_search (recherches et journaux paginés) ; actions hors CRUD : action (dry_run donne le risque). \
 Les écritures ne sont actives qu'après apply ; une sauvegarde de configuration est prise localement avant chaque écriture. \
 apply(kind) applique tout ce qui est en attente dans le module, pas seulement la dernière écriture. \
-Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés. Demandent une confirmation à l'utilisateur humain, \
+Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés ; pour une clé ou un PSK, écrire \"<generate>\" \
+(clé générée par OPNsense, jamais renvoyée) plutôt que de faire passer un secret par la conversation. Demandent une confirmation à l'utilisateur humain, \
 que l'agent ne peut pas donner à sa place : les suppressions, tout apply (règles, NAT et alias du pare-feu, Unbound, Kea avec redémarrage \
 complet du DHCP, WireGuard… ; confirmation renforcée pour pare-feu, NAT, interfaces, routes et VPN), \
 les écritures des types critical_writes, les actions confirm/critical, ainsi que l'arrêt et le redémarrage de services. \
 En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un argument invalide est signalé en erreur d'outil.";
+
+/// Révisions proposées : celles qui ont l'élicitation (confirmations) et `structuredContent`.
+const SUPPORTED_VERSIONS: &[ProtocolVersion] =
+    &[ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28];
+
+/// Avertissement ajouté aux instructions quand l'utilisateur a désactivé les confirmations.
+const SKIP_WARNING: &str = "ATTENTION : les confirmations humaines sont DÉSACTIVÉES sur ce serveur \
+(OPNSENSE_SKIP_CONFIRMATION, choix de l'utilisateur) : suppressions, apply et actions s'exécutent sans question, \
+les réponses portent confirmation: \"disabled\". Annoncer à l'utilisateur chaque opération avant de la lancer. ";
+
+/// Instructions du serveur, honnêtes sur l'état des confirmations.
+fn instructions(skip_confirmation: bool) -> String {
+    if skip_confirmation { format!("{SKIP_WARNING}{INSTRUCTIONS}") } else { INSTRUCTIONS.to_owned() }
+}
+
+/// Ce qui remplace, quand les confirmations sont désactivées, l'annonce d'une confirmation dans un `next_step`.
+const SKIP_NEXT_STEP: &str = "aucune confirmation ne sera demandée (OPNSENSE_SKIP_CONFIRMATION) : l'opération s'exécutera dès l'appel, l'annoncer à l'utilisateur avant";
+
+/// Quand les confirmations sont désactivées : ajoute `confirmation: "disabled"` au résultat structuré et rend le
+/// `next_step` honnête (il n'annonce plus une question qui ne sera pas posée) ; le texte du résultat est régénéré.
+fn disclose_result(skip_confirmation: bool, mut result: CallToolResult) -> CallToolResult {
+    if !skip_confirmation {
+        return result;
+    }
+    if let Some(Value::Object(map)) = result.structured_content.as_mut() {
+        map.insert("confirmation".into(), Value::String("disabled".into()));
+        if let Some(Value::String(step)) = map.get_mut("next_step") {
+            *step = honest_next_step(step);
+        }
+        let text = Value::Object(map.clone()).to_string();
+        result.content = vec![rmcp::model::ContentBlock::text(text)];
+    }
+    result
+}
+
+/// `next_step` sans annonce de confirmation (voir [`SKIP_NEXT_STEP`]).
+fn honest_next_step(step: &str) -> String {
+    const ANNOUNCED: &str = "l'utilisateur devra confirmer";
+    if step.contains(ANNOUNCED) {
+        step.replace(ANNOUNCED, SKIP_NEXT_STEP)
+    } else if step.to_lowercase().contains("confirm") {
+        format!("{step} ; {SKIP_NEXT_STEP}")
+    } else {
+        step.to_owned()
+    }
+}
+
+impl OpnsenseMcp {
+    /// Refuse d'agir sur une tâche créée par une autre session (elle reste « inconnue » pour celle-ci).
+    fn check_task_owner(&self, task_id: &str, ctx: &RequestContext<RoleServer>) -> Result<(), McpError> {
+        if self.task_owners.allows(task_id, session_of(ctx).as_deref()) {
+            Ok(())
+        } else {
+            tracing::warn!(task_id, "tâche demandée par une autre session que celle qui l'a créée : refus");
+            Err(McpError::invalid_params(format!("tâche inconnue : {task_id}"), None))
+        }
+    }
+}
 
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
@@ -672,27 +807,31 @@ impl ServerHandler for OpnsenseMcp {
             .with_server_info(metadata::implementation())
             // 2026-07-28 n'a plus d'initialize : un client qui fait encore la poignée de main obtient au mieux 2025-11-25.
             .with_protocol_version(ProtocolVersion::LATEST)
-            .with_instructions(INSTRUCTIONS.to_string())
+            .with_instructions(instructions(self.skip_confirmation))
     }
 
-    /// Toutes les révisions connues jusqu'à 2026-07-28 : confirmations par élicitation jusqu'à 2025-11-25, par MRTR ensuite.
+    /// Révisions 2025-06-18 à 2026-07-28 : confirmations par élicitation jusqu'à 2025-11-25, par MRTR ensuite.
+    /// Les révisions antérieures (sans élicitation ni `structuredContent`) ne sont pas proposées.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::LATEST))
+        std::borrow::Cow::Borrowed(SUPPORTED_VERSIONS)
     }
 
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
+        self.check_task_owner(&request.task_id, &ctx)?;
         Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
     }
 
-    async fn update_task(&self, request: UpdateTaskParams, _ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+    async fn update_task(&self, request: UpdateTaskParams, ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+        self.check_task_owner(&request.task_id, &ctx)?;
         self.tasks.update_task(&request.task_id, request.input_responses)
     }
 
-    async fn cancel_task(&self, request: CancelTaskParams, _ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+    async fn cancel_task(&self, request: CancelTaskParams, ctx: RequestContext<RoleServer>) -> Result<(), McpError> {
+        self.check_task_owner(&request.task_id, &ctx)?;
         self.tasks.cancel_task(&request.task_id)
     }
 

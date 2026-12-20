@@ -61,7 +61,7 @@ pub fn add_device(a: &AddDeviceArgs) -> String {
 3. Choisir l'IP {ip} — elle doit être dans le sous-réseau mais HORS du pool ; vérifier qu'aucune réservation ne l'utilise (search kea.reservation).\n\
 4. create(kind=\"kea.reservation\", item={{subnet, hw_address, ip_address, hostname: \"{host}\", description: \"{desc}\"}}, dry_run=true), montrer le résultat, puis dry_run=false.\n\
 5. {iot}\n\
-6. apply(kind=\"kea.reservation\"){apply_alias}.\n\
+6. apply(kind=\"kea.reservation\").\n\
 En cas d'échec, citer les validations renvoyées.",
         mac = a.mac,
         host = a.hostname,
@@ -69,11 +69,12 @@ En cas d'échec, citer les validations renvoyées.",
         desc = a.description.as_deref().unwrap_or(""),
         iot = match &a.iot_alias {
             Some(alias) => format!(
-                "Ajouter l'IP à l'alias {alias} : search(kind=\"firewall.alias\", phrase=\"{alias}\"), get, puis update du champ content (liste séparée par des retours ligne) avec dry_run=true d'abord."
+                "Ajouter l'IP à l'alias {alias} (type host ou network) une entrée à la fois, sans réécrire la liste : \
+action(path=\"firewall/alias_util/add/{alias}\", body={{address: \"<IP réservée>\"}}) (confirmée par l'utilisateur, effet immédiat sur pf, rien à appliquer). \
+Ne jamais faire update du champ content : une liste recopiée de travers perdrait des entrées. Pour retirer : firewall/alias_util/delete/{alias}."
             ),
             None => "Pas d'alias de pare-feu à modifier.".into(),
         },
-        apply_alias = if a.iot_alias.is_some() { " puis apply(kind=\"firewall.alias\")" } else { "" },
     )
 }
 
@@ -94,12 +95,12 @@ pub fn publish_service(a: &PublishServiceArgs) -> String {
 pub fn wireguard_peer(a: &WireguardPeerArgs) -> String {
     format!(
         "Objectif : ajouter le pair WireGuard {n} sur l'instance {s} (adresse {t}).\n\
-- La clé privée du pair est générée côté appareil (ou via le Peer generator de l'interface OPNsense) et n'est JAMAIS stockée ni affichée ici.\n\
-- Utiliser un PSK, keepalive 25.\n\
+- La clé privée du pair est générée côté appareil (ou via le Peer generator de l'interface OPNsense) et n'est JAMAIS stockée ni affichée ici ; seule sa clé publique est demandée à l'utilisateur.\n\
+- PSK : psk: \"<generate>\" (généré par OPNsense après confirmation de l'utilisateur, jamais renvoyé) ; ne jamais écrire de PSK dans la conversation. Keepalive 25.\n\
 1. search(kind=\"wireguard.server\", phrase=\"{s}\") pour obtenir l'uuid de l'instance.\n\
-2. create(kind=\"wireguard.client\", item={{name: \"{n}\", pubkey, psk, tunneladdress: \"{t}\", keepalive: \"25\", servers: \"<uuid instance>\" (chaîne, uuids séparés par des virgules)}}, dry_run=true), puis dry_run=false.\n\
+2. create(kind=\"wireguard.client\", item={{name: \"{n}\", pubkey, psk: \"<generate>\", tunneladdress: \"{t}\", keepalive: \"25\", servers: \"<uuid instance>\" (chaîne, uuids séparés par des virgules)}}, dry_run=true), puis dry_run=false (l'utilisateur confirme la génération).\n\
 3. apply(kind=\"wireguard.client\"), puis vérifier la resource opnsense://status/wireguard après la première connexion.\n\
-Le PSK n'est jamais relu : les secrets apparaissent comme <set>.",
+Le PSK n'est jamais relu (<set>) : l'utilisateur le récupère lui-même dans l'interface OPNsense (VPN > WireGuard > Peers) pour configurer l'appareil, hors de cette conversation.",
         n = a.name,
         s = a.server,
         t = a.tunnel_address,
@@ -110,11 +111,11 @@ pub fn rotate_psk(a: &RotatePskArgs) -> String {
     format!(
         "Objectif : faire tourner le PSK du pair {p}.\n\
 1. search(kind=\"wireguard.client\", phrase=\"{p}\") → uuid.\n\
-2. Générer un nouveau PSK hors de ce contexte (wg genpsk côté utilisateur) ; ne jamais l'écrire dans la conversation au-delà de l'appel.\n\
+2. Le nouveau PSK est généré par OPNsense : psk: \"<generate>\" (après confirmation de l'utilisateur, jamais renvoyé). Ne jamais demander ni écrire de PSK dans la conversation.\n\
 3. get(kind=\"wireguard.client\", uuid) : relever le champ servers (instances du pair, ex. \"u1,u2\").\n\
-4. update(kind=\"wireguard.client\", uuid, item={{psk: <nouveau>, servers: \"<valeur relevée>\"}}, dry_run=true) puis dry_run=false. \
+4. update(kind=\"wireguard.client\", uuid, item={{psk: \"<generate>\", servers: \"<valeur relevée>\"}}, dry_run=true) puis dry_run=false, une seule fois (chaque appel génère une nouvelle clé). \
 Sans servers, OPNsense détacherait le pair de toutes ses instances (le serveur MCP réinjecte la valeur courante, mais la passer explicitement reste plus sûr) ; servers est une chaîne séparée par des virgules, jamais un tableau.\n\
-5. apply(kind=\"wireguard.client\") (confirmation de l'utilisateur ; coupure possible des tunnels) et rappeler à l'utilisateur de mettre à jour l'appareil ; vérifier le handshake via opnsense://status/wireguard.",
+5. apply(kind=\"wireguard.client\") (confirmation de l'utilisateur ; coupure possible des tunnels), puis rappeler à l'utilisateur de copier lui-même le nouveau PSK depuis l'interface OPNsense (VPN > WireGuard > Peers) vers l'appareil ; vérifier le handshake via opnsense://status/wireguard.",
         p = a.peer,
     )
 }
@@ -127,17 +128,45 @@ mod tests {
     fn add_device_mentions_alias_only_when_given() {
         let mut a =
             AddDeviceArgs { mac: "aa:bb".into(), hostname: "tv".into(), ip: None, description: None, iot_alias: None };
-        assert!(!add_device(&a).contains("firewall.alias"));
+        assert!(!add_device(&a).contains("alias_util"));
         a.iot_alias = Some("IOT".into());
         let text = add_device(&a);
-        assert!(text.contains("IOT") && text.contains("firewall.alias"));
+        assert!(text.contains("IOT") && text.contains("alias_util"));
     }
 
     #[test]
     fn rotate_psk_keeps_peer_servers() {
         let text = rotate_psk(&RotatePskArgs { peer: "p".into() });
         assert!(text.contains("servers"), "{text}");
-        assert!(!text.contains("item={psk: <nouveau>}"), "un update {{psk}} seul détacherait le pair");
+        assert!(!text.contains("item={psk: \"<generate>\"}"), "un update {{psk}} seul détacherait le pair");
+    }
+
+    /// Les PSK sont générés par OPNsense (« <generate> ») : aucun secret ne transite par la conversation.
+    #[test]
+    fn psk_prompts_never_route_secrets_through_the_conversation() {
+        let rotate = rotate_psk(&RotatePskArgs { peer: "p".into() });
+        let peer =
+            wireguard_peer(&WireguardPeerArgs { name: "n".into(), server: "s".into(), tunnel_address: "t".into() });
+        for t in [&rotate, &peer] {
+            assert!(t.contains("psk: \"<generate>\""), "{t}");
+            assert!(!t.contains("wg genpsk") && !t.contains("<nouveau>"), "{t}");
+        }
+    }
+
+    /// L'alias est complété entrée par entrée (alias_util), jamais par réécriture de toute la liste.
+    #[test]
+    fn add_device_adds_one_alias_entry() {
+        let a = AddDeviceArgs {
+            mac: "aa:bb".into(),
+            hostname: "tv".into(),
+            ip: None,
+            description: None,
+            iot_alias: Some("IOT".into()),
+        };
+        let text = add_device(&a);
+        assert!(text.contains("firewall/alias_util/add/IOT"), "{text}");
+        assert!(!text.contains("update du champ content (liste"), "{text}");
+        assert!(!text.contains("apply(kind=\"firewall.alias\")"), "{text}");
     }
 
     #[test]

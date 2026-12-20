@@ -26,6 +26,7 @@ async fn setup() -> (MockServer, OpnsenseMcp, tempfile::TempDir) {
         api_key: SecretString::new("k"),
         api_secret: SecretString::new("s"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout: Duration::from_secs(5),
     })

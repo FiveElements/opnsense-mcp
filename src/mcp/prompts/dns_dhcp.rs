@@ -100,11 +100,12 @@ pub fn block_domain(a: &BlockDomainArgs) -> String {
     format!(
         "Objectif : bloquer {dom}{sub} avec la DNSBL d'Unbound.\n\
 1. search(kind=\"unbound.dnsbl\") : politiques existantes (description, source_nets).\n\
-2a. Une politique convient{nets_hint} : get(kind=\"unbound.dnsbl\", uuid), puis update(kind=\"unbound.dnsbl\", uuid, item={{{field}: \"<valeur actuelle>,{dom}\"}}, dry_run=true) \
-— liste séparée par des virgules : conserver les domaines existants. Puis dry_run=false.\n\
+2a. Une politique convient{nets_hint} : ajouter ce seul domaine, sans réécrire la liste : \
+action(path=\"unbound/settings/update_blocklist\", body={{uuid: \"<uuid de la politique>\", domain: \"{dom}\", type: \"{field}\"}}) \
+(confirmée par l'utilisateur ; OPNsense ajoute l'entrée à la liste existante et la retire des listes d'autorisation). \
+Ne jamais faire update du champ {field} : une liste recopiée de travers perdrait des domaines.\n\
 2b. Sinon : create(kind=\"unbound.dnsbl\", item={{description: \"Blocage manuel\", {field}: \"{dom}\"{nets_item}}}, dry_run=true), puis dry_run=false.\n\
 3. apply(kind=\"unbound.dnsbl\") : l'utilisateur confirme (unbound/service/dnsbl retélécharge les listes).\n\
-   Raccourci pour un domaine exact sur une politique existante : action(path=\"unbound/settings/update_blocklist\", body={{uuid, domain: \"{dom}\", type: \"blocklists\"}}) (confirmée, effet immédiat).\n\
 4. Vérifier : action(path=\"unbound/diagnostics/test_blocklist\", body={{domain: \"{dom}\"}}) (lecture, sans confirmation).",
         dom = a.domain,
         sub = if field == "wildcards" { " et ses sous-domaines" } else { "" },
@@ -171,6 +172,9 @@ mod tests {
         let block =
             block_domain(&BlockDomainArgs { domain: "ads.example".into(), subdomains: Some(true), source_nets: None });
         assert!(block.contains("wildcards") && block.contains("apply(kind=\"unbound.dnsbl\")"));
+        // Ajout entrée par entrée : jamais de réécriture de la liste entière.
+        assert!(block.contains("unbound/settings/update_blocklist") && block.contains("type: \"wildcards\""));
+        assert!(!block.contains("<valeur actuelle>"), "{block}");
         for t in [kea, dm, dns, block] {
             kinds_exist(&t);
         }

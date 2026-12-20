@@ -23,18 +23,21 @@ pub trait OpnsenseApi: Send + Sync {
     /// POST JSON (corps optionnel). Les réponses décrivant un échec sont converties en erreur.
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
 
-    /// GET de sonde après un rechargement du pare-feu, sur une **nouvelle** connexion TCP/TLS (sans réutiliser une
-    /// connexion gardée ouverte, que pf laisse vivre grâce à son état) : seule une connexion neuve prouve que les
-    /// nouvelles règles laissent passer l'administration. Par défaut : `get`.
-    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
-        self.get(path).await
-    }
     /// GET brut (ex. sauvegarde XML de la configuration).
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError>;
     /// Hôte et port joints par ce client (ceux de la WebGUI, qui sert l'API) : contrôle anti-lockout avant un
     /// rechargement du pare-feu. `None` si inconnu (le contrôle est alors sauté).
     fn endpoint(&self) -> Option<(String, u16)> {
         None
+    }
+    /// Sonde d'accessibilité de l'API après un rechargement du pare-feu, sur une **nouvelle** connexion TCP et TLS.
+    ///
+    /// Un rechargement pf ne purge pas les états : une connexion keep-alive déjà établie continue de passer alors
+    /// que toute nouvelle connexion est bloquée. Réutiliser le pool ferait conclure à tort « API joignable ». Le
+    /// client HTTP réel utilise un second client (même vérification TLS, épinglage `cert_sha256` compris) sans pool
+    /// ni keep-alive (`Connection: close`). Par défaut : `get`.
+    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.get(path).await
     }
 }
 
@@ -44,6 +47,8 @@ pub struct HttpClientOptions {
     pub api_key: SecretString,
     pub api_secret: SecretString,
     pub ca_cert: Option<PathBuf>,
+    /// Empreinte SHA-256 épinglée du certificat d'OPNsense (alternative à `insecure` pour un certificat auto-signé).
+    pub cert_sha256: Option<String>,
     pub insecure: bool,
     pub timeout: Duration,
 }
@@ -63,7 +68,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 pub struct HttpClient {
     http: reqwest::Client,
-    /// Client sans connexion persistante (sondes après rechargement du pare-feu).
+    /// Client sans pool de connexions (`Connection: close`) : sondes après rechargement du pare-feu.
     fresh: reqwest::Client,
     base: String,
     /// Hôte et port de `OPNSENSE_URL`.
@@ -88,34 +93,16 @@ impl HttpClient {
                     .into(),
             ));
         }
-        let builder = || -> Result<reqwest::ClientBuilder, ApiError> {
-            let mut builder = reqwest::Client::builder()
-                .timeout(opts.timeout)
-                .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
-                // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
-            if let Some(path) = &opts.ca_cert {
-                let pem = std::fs::read(path)
-                    .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
-                let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
-                if certs.is_empty() {
-                    return Err(ApiError::Transport(format!(
-                        "CA invalide: aucun certificat PEM dans {}",
-                        path.display()
-                    )));
-                }
-                // Seul le CA fourni est accepté : pas de repli sur les racines publiques ou du système.
-                builder = builder.tls_certs_only(certs);
-            } else if opts.insecure {
-                tracing::warn!("OPNSENSE_INSECURE : vérification TLS désactivée, préférer OPNSENSE_CA_CERT");
-                builder = builder.danger_accept_invalid_certs(true);
-            }
-            Ok(builder)
-        };
-        let http = builder()?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
-        let fresh = builder()?.pool_max_idle_per_host(0).build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        if opts.cert_sha256.is_some() && (opts.insecure || opts.ca_cert.is_some()) {
+            return Err(ApiError::Transport(
+                "OPNSENSE_CERT_SHA256 est incompatible avec OPNSENSE_INSECURE et OPNSENSE_CA_CERT : choisir un seul \
+                 mode de vérification"
+                    .into(),
+            ));
+        }
+        let pin = opts.cert_sha256.as_deref().map(super::pin::parse_fingerprint).transpose()?;
+        let http = Self::builder(&opts, pin, false)?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        let fresh = Self::builder(&opts, pin, true)?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
         let endpoint = reqwest::Url::parse(&opts.base_url).ok().and_then(|u| {
             let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_owned();
             Some((host, u.port_or_known_default()?))
@@ -128,6 +115,46 @@ impl HttpClient {
             key: opts.api_key,
             secret: opts.api_secret,
         })
+    }
+
+    /// Constructeur reqwest commun ; `fresh` : aucune connexion réutilisée (sondes).
+    fn builder(
+        opts: &HttpClientOptions,
+        pin: Option<[u8; 32]>,
+        fresh: bool,
+    ) -> Result<reqwest::ClientBuilder, ApiError> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(opts.timeout)
+            .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
+            // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
+        if fresh {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::CONNECTION, reqwest::header::HeaderValue::from_static("close"));
+            builder = builder.pool_max_idle_per_host(0).default_headers(headers);
+        }
+        if let Some(fingerprint) = pin {
+            builder = builder.tls_backend_preconfigured(super::pin::client_config(fingerprint));
+        } else if let Some(path) = &opts.ca_cert {
+            let pem = std::fs::read(path)
+                .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
+            if certs.is_empty() {
+                return Err(ApiError::Transport(format!("CA invalide: aucun certificat PEM dans {}", path.display())));
+            }
+            // Seul le CA fourni est accepté : pas de repli sur les racines publiques ou du système.
+            builder = builder.tls_certs_only(certs);
+        } else if opts.insecure {
+            if !fresh {
+                tracing::warn!(
+                    "OPNSENSE_INSECURE : vérification TLS désactivée, préférer OPNSENSE_CERT_SHA256 ou OPNSENSE_CA_CERT"
+                );
+            }
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        Ok(builder)
     }
 
     fn url(&self, path: &ApiPath) -> String {
@@ -275,14 +302,34 @@ fn validate_base_url(raw: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Extrait un message utile d'un corps d'erreur (`errorMessage` OPNsense) sans le renvoyer en entier.
+/// Longueur maximale (en caractères) d'un message d'erreur d'OPNsense renvoyé à l'agent.
+pub const MAX_ERROR_CHARS: usize = 240;
+
+/// Extrait le message d'un corps d'erreur (`errorMessage`/`message` OPNsense), tronqué à [`MAX_ERROR_CHARS`].
+/// Un corps non JSON (page HTML, trace PHP…) n'est jamais renvoyé : il peut citer des valeurs de configuration.
+/// Le masquage des secrets est appliqué ensuite par la couche MCP.
 fn error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body)
         && let Some(msg) = v.get("errorMessage").or_else(|| v.get("message")).and_then(Value::as_str)
     {
-        return msg.to_owned();
+        return truncate_chars(msg, MAX_ERROR_CHARS);
     }
-    body.chars().take(300).collect()
+    if body.trim().is_empty() {
+        return "corps vide".into();
+    }
+    tracing::debug!(bytes = body.len(), "corps d'erreur non JSON d'OPNsense non renvoyé");
+    format!("corps non JSON de {} octets, non renvoyé (voir le journal du pare-feu)", body.len())
+}
+
+/// Tronque à `max` caractères, avec une ellipse quand le texte est coupé.
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 #[async_trait]
@@ -294,12 +341,6 @@ impl OpnsenseApi for HttpClient {
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
         let url = self.url(path);
         self.json(|| self.http.get(&url), path, true, false).await
-    }
-
-    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
-        let url = self.url(path);
-        let build = || self.fresh.get(&url).header(reqwest::header::CONNECTION, "close");
-        self.json(build, path, false, false).await
     }
 
     async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
@@ -324,6 +365,12 @@ impl OpnsenseApi for HttpClient {
         let url = self.url(path);
         let resp = self.send(|| self.http.get(&url), path, true).await?;
         read_limited(resp, MAX_DOWNLOAD_BYTES).await
+    }
+
+    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        let url = self.url(path);
+        // Pas de nouvel essai : chaque sonde doit refléter l'état du filtre à cet instant.
+        self.json(|| self.fresh.get(&url), path, false, false).await
     }
 }
 
@@ -380,6 +427,7 @@ mod tests {
             api_key: SecretString::new("key"),
             api_secret: SecretString::new("secret"),
             ca_cert: None,
+            cert_sha256: None,
             insecure: false,
             timeout: Duration::from_secs(5),
         })
@@ -404,8 +452,18 @@ mod tests {
     #[test]
     fn error_message_prefers_opnsense_field() {
         assert_eq!(error_message(r#"{"errorMessage":"Endpoint not found"}"#), "Endpoint not found");
-        assert_eq!(error_message("plain"), "plain");
-        assert_eq!(error_message(&"x".repeat(1000)).len(), 300);
+    }
+
+    /// Messages renvoyés à l'agent : moins de 300 caractères, jamais un corps non JSON (trace PHP, page HTML).
+    #[test]
+    fn error_messages_are_short_and_never_raw_bodies() {
+        let long = format!(r#"{{"errorMessage":"{}"}}"#, "é".repeat(1000));
+        let msg = error_message(&long);
+        assert!(msg.chars().count() < 300 && msg.ends_with('…'), "{msg}");
+        let html = "<html>Fatal error: secret=hunter2 in /usr/local/opnsense/mvc/app/library</html>";
+        let msg = error_message(html);
+        assert!(!msg.contains("hunter2") && msg.contains("non JSON"), "{msg}");
+        assert!(error_message(&"x".repeat(1000)).chars().count() < 300);
     }
 
     #[test]
@@ -444,9 +502,25 @@ mod tests {
             api_key: SecretString::new("K"),
             api_secret: SecretString::new("S3cr3t"),
             ca_cert: None,
+            cert_sha256: None,
             insecure: false,
             timeout: Duration::from_secs(1),
         }
+    }
+
+    #[test]
+    fn pinning_excludes_other_tls_modes() {
+        let pin = Some("ab".repeat(32));
+        assert!(HttpClient::new(HttpClientOptions { cert_sha256: pin.clone(), ..opts() }).is_ok());
+        for o in [
+            HttpClientOptions { cert_sha256: pin.clone(), insecure: true, ..opts() },
+            HttpClientOptions { cert_sha256: pin, ca_cert: Some(PathBuf::from("ca.pem")), ..opts() },
+        ] {
+            let err = HttpClient::new(o).unwrap_err().to_string();
+            assert!(err.contains("OPNSENSE_CERT_SHA256"), "{err}");
+        }
+        let err = HttpClient::new(HttpClientOptions { cert_sha256: Some("zz".into()), ..opts() }).unwrap_err();
+        assert!(err.to_string().contains("empreinte"), "{err}");
     }
 
     #[test]

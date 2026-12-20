@@ -2,6 +2,7 @@
 mod confirm;
 mod events;
 pub mod http;
+mod lifecycle;
 mod metadata;
 mod mrtr;
 mod prompts;

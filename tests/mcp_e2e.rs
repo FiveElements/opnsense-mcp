@@ -68,6 +68,7 @@ async fn setup_with(allow_writes: bool, skip_confirmation: bool) -> (MockServer,
         api_key: SecretString::new("k"),
         api_secret: SecretString::new("s"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout: Duration::from_secs(5),
     })
@@ -124,10 +125,13 @@ async fn tools_are_few_and_correctly_annotated() {
         if matches!(t.name.as_ref(), "delete" | "apply" | "update" | "service_control" | "action") {
             assert_eq!(ann.destructive_hint, Some(true), "{}", t.name);
         }
-        // Chaque apply recharge le service : jamais idempotent.
-        if t.name == "apply" {
-            assert_eq!(ann.idempotent_hint, Some(false));
+        // Chaque apply recharge le service ; update avec "<generate>" crée une nouvelle clé : jamais idempotents.
+        if matches!(t.name.as_ref(), "apply" | "update") {
+            assert_eq!(ann.idempotent_hint, Some(false), "{}", t.name);
         }
+        // Pas de compte approximatif périmé (~200 kinds, ~2500 endpoints) : les nombres sont calculés.
+        let description = t.description.as_deref().unwrap_or_default();
+        assert!(!description.contains('~') && !description.contains("{kinds}"), "{}: {description}", t.name);
         if t.input_schema.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty()) {
             assert_eq!(
                 t.input_schema.get("additionalProperties"),
@@ -346,8 +350,41 @@ async fn skip_confirmation_is_a_user_setting() {
     let (opn, server, _dir) = setup_with(true, true).await;
     mount_delete_fixture(&opn, 1).await;
     let client = connect(server).await; // client sans élicitation
+    // Honnêteté : les instructions et la réponse disent que rien n'a été demandé à l'humain.
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap_or_default();
+    assert!(instructions.starts_with("ATTENTION") && instructions.contains("DÉSACTIVÉES"), "{instructions}");
+    // Descriptions honnêtes : les outils qui annoncent une confirmation disent qu'elle est désactivée.
+    let tools = client.list_all_tools().await.unwrap();
+    for name in ["delete", "apply", "service_control", "action"] {
+        let d = tools.iter().find(|t| t.name == name).and_then(|t| t.description.clone()).unwrap_or_default();
+        assert!(d.contains("OPNSENSE_SKIP_CONFIRMATION"), "{name} : {d}");
+    }
     let res = client.call_tool(delete_call()).await.unwrap();
     assert_ne!(res.is_error, Some(true), "{res:?}");
+    let structured = res.structured_content.clone().unwrap();
+    assert_eq!(structured["confirmation"], "disabled");
+    // le texte du résultat reflète aussi la désactivation
+    let text = res.content.first().and_then(|c| c.as_text()).map(|t| t.text.clone()).unwrap_or_default();
+    assert!(text.contains("\"confirmation\":\"disabled\""), "{text}");
+    // next_step d'un dry_run d'action : n'annonce pas une question qui ne sera pas posée
+    let dry = client
+        .call_tool(
+            CallToolRequestParams::new("action")
+                .with_arguments(json!({"path": "core/system/reboot", "dry_run": true}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let step = dry.structured_content.unwrap()["next_step"].as_str().unwrap_or_default().to_owned();
+    assert!(!step.contains("l'utilisateur devra confirmer") && step.contains("OPNSENSE_SKIP_CONFIRMATION"), "{step}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmations_are_not_reported_disabled_by_default() {
+    let (_opn, server, _dir) = setup(false).await;
+    let client = connect(server).await;
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap_or_default();
+    assert!(!instructions.contains("DÉSACTIVÉES"), "{instructions}");
     client.cancel().await.unwrap();
 }
 
@@ -367,12 +404,16 @@ async fn http_rejects_wrong_token_and_serves_initialize() {
         .await
         .unwrap();
     assert_eq!(wrong.status(), 401);
+    // Défi attendu par la spécification d'autorisation MCP.
+    let challenge = wrong.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    assert!(challenge.starts_with("Bearer"), "{challenge:?}");
     let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
     let ok = app
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {token}"))
+                // Schéma insensible à la casse (RFC 6750).
+                .header("authorization", format!("bearer {token}"))
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
                 .header("host", "127.0.0.1:8765")
@@ -599,6 +640,21 @@ async fn protocol_versions_from_2025_06_18_to_2026_07_28() {
         assert_eq!(client.peer_info().unwrap().protocol_version, expected, "{requested}");
         client.cancel().await.unwrap();
     }
+    // Révisions sans élicitation ni structuredContent : jamais retenues, le serveur propose 2025-11-25 (le client
+    // décide alors de continuer ou non).
+    for old in [ProtocolVersion::V_2024_11_05, ProtocolVersion::V_2025_03_26] {
+        let (_opn, server, _dir) = setup(false).await;
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(a).await {
+                let _ = running.waiting().await;
+            }
+        });
+        if let Ok(client) = Legacy(old.clone()).serve(b).await {
+            assert_ne!(client.peer_info().unwrap().protocol_version, old, "{old} ne doit pas être négociée");
+            client.cancel().await.unwrap();
+        }
+    }
     // Sans initialize (server/discover) : 2026-07-28, identité et extensions annoncées.
     let (_opn, server, _dir) = setup(false).await;
     let client = connect_2026(server, Human2026::new(true)).await;
@@ -807,8 +863,14 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
     let req = serde_json::to_value(&input_requests["confirm-0"]).unwrap();
     assert!(req["params"]["message"].as_str().unwrap().contains("pare-feu"), "{req}");
     assert_eq!(backup_count(dir.path()), 0, "rien avant l'accord");
-    // L'observateur échantillonne le statut toutes les 100 ms : laisser input_required visible avant de répondre.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // L'observateur échantillonne le statut toutes les 100 ms : attendre la notification input_required (et non une
+    // durée fixe, sensible à la charge des runners) avant de répondre.
+    for _ in 0..250 {
+        if notes.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     client
         .peer()
         .update_task(UpdateTaskParams::new(
@@ -1074,5 +1136,94 @@ async fn mrtr_action_requires_the_human_and_binds_the_body() {
     let ok = kill("10.0.0.5").with_input_responses(accept(true)).with_request_state(state);
     assert!(matches!(client.call_tool_once(ok).await.unwrap(), CallToolResponse::Complete(_)));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "sauvegarde après l'accord");
+    client.cancel().await.unwrap();
+}
+
+/// Écrivain de test : accumule les journaux formatés.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Un requestState falsifié ou rejoué est journalisé en warn (tentative à détecter), pas seulement en debug.
+#[tokio::test]
+async fn forged_or_replayed_mrtr_tokens_are_logged_as_warnings() {
+    let logs = Captured::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (opn, server, _dir) = setup(true).await;
+    mount_delete_fixture(&opn, 0).await;
+    let client = connect_2026(server, Human2026::new(true)).await;
+    let first = input_required(client.call_tool_once(delete_call()).await.unwrap());
+    let state = first.request_state.clone().unwrap();
+    let tampered = delete_call().with_input_responses(accept(true)).with_request_state(format!("{state}x"));
+    input_required(client.call_tool_once(tampered).await.unwrap());
+    client.cancel().await.unwrap();
+    let text = logs.text();
+    assert!(text.contains("WARN") && text.contains("requestState de confirmation refusé"), "{text}");
+    assert!(text.contains("delete"), "outil cité : {text}");
+}
+
+/// L'arrêt attend la fin d'une écriture en cours (ici une suppression dont OPNsense répond lentement).
+#[tokio::test]
+async fn shutdown_waits_for_in_flight_writes() {
+    let (opn, server, _dir) = setup_with(true, true).await;
+    Mock::given(path("/api/core/backup/download/this"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><opnsense></opnsense>"))
+        .mount(&opn)
+        .await;
+    Mock::given(path(format!("/api/kea/dhcpv4/get_reservation/{UUID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"reservation": {"hostname": "tv"}})))
+        .mount(&opn)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/kea/dhcpv4/del_reservation/{UUID}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"result": "deleted"}))
+                .set_delay(Duration::from_millis(600)),
+        )
+        .expect(1)
+        .mount(&opn)
+        .await;
+    let drain = server.clone();
+    let client = connect(server).await;
+    let call = tokio::spawn(async move {
+        let res = client.call_tool(delete_call()).await;
+        (client, res)
+    });
+    // Attendre que la suppression soit partie vers OPNsense.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let requests = opn.received_requests().await.unwrap_or_default();
+        if requests.iter().any(|r| r.url.path().contains("del_reservation")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "suppression jamais envoyée");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!drain.drain(Duration::from_millis(50)).await, "délai trop court : l'écriture tourne encore");
+    assert!(drain.drain(Duration::from_secs(10)).await, "l'écriture se termine dans le délai");
+    let (client, res) = call.await.unwrap();
+    assert_ne!(res.unwrap().is_error, Some(true));
     client.cancel().await.unwrap();
 }

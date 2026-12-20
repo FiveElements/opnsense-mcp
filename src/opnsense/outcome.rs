@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::ApiError;
+use super::{ApiError, client::MAX_ERROR_CHARS};
 
 /// Champs portant un message d'échec global, par ordre de préférence.
 const MESSAGE_FIELDS: &[&str] = &["status_msg", "message", "errorMessage", "errorTitle"];
@@ -29,6 +29,9 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
         {
             validations.entry("_message".into()).or_insert_with(|| msg.to_owned());
         }
+        // Chaque message est tronqué : OPNsense peut y recopier une valeur soumise (renvoyée à l'agent).
+        let validations =
+            validations.into_iter().map(|(k, v)| (k, super::client::truncate_chars(&v, MAX_ERROR_CHARS))).collect();
         return Err(ApiError::Rejected { result: result.or(status).unwrap_or_else(|| "failed".into()), validations });
     }
     Ok(())
@@ -78,6 +81,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn long_messages_are_truncated() {
+        let long = "v".repeat(2000);
+        let Err(ApiError::Rejected { validations, .. }) =
+            check(&json!({"result": "failed", "validations": {"a": long}, "message": long}))
+        else {
+            panic!("échec attendu")
+        };
+        assert!(validations.values().all(|m| m.chars().count() < 300), "{validations:?}");
+    }
 
     #[test]
     fn success_responses_pass() {

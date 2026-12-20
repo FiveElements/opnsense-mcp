@@ -1,0 +1,60 @@
+# Contrôles planifiés (hebdomadaires) et manuels, hors du chemin des PR :
+# - advisories : avis RustSec publiés depuis le dernier commit sur des dépendances inchangées ;
+# - data : data/*.json est bien reproductible par les générateurs à partir des sources épinglées.
+name: Contrôles planifiés
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Version d'OPNsense des données embarquées et commit de opnsense/docs (collecteur) qui les reproduit à l'octet.
+  OPNSENSE_TAG: "26.7.11"
+  DOCS_COMMIT: a3dfcddcbea12ae5c4340d1e71c3c82f01860da6
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
+  data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Sources OPNsense et documentation épinglées
+        run: |
+          git clone -q --depth 1 --branch "$OPNSENSE_TAG" https://github.com/opnsense/core "$RUNNER_TEMP/src/core"
+          git clone -q --depth 1 --branch "$OPNSENSE_TAG" https://github.com/opnsense/plugins "$RUNNER_TEMP/src/plugins"
+          git init -q "$RUNNER_TEMP/docs"
+          git -C "$RUNNER_TEMP/docs" fetch -q --depth 1 https://github.com/opnsense/docs "$DOCS_COMMIT"
+          git -C "$RUNNER_TEMP/docs" checkout -q FETCH_HEAD
+      - name: Collecteur d'endpoints (dépendances épinglées)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r examples/collect_api_endpoints.requirements.txt
+          cd "$RUNNER_TEMP/docs"
+          find source/development/api/core source/development/api/plugins -name '*.rst' ! -name firmware.rst -delete
+          "$RUNNER_TEMP/venv/bin/python" collect_api_endpoints.py "$RUNNER_TEMP/src/core/src" --repo core
+          "$RUNNER_TEMP/venv/bin/python" collect_api_endpoints.py "$RUNNER_TEMP/src/plugins" --repo plugins
+      - name: Régénération et comparaison
+        run: |
+          cargo run -q --locked --example gen_catalog -- "$RUNNER_TEMP/docs" > data/opnsense_endpoints.json
+          cargo run -q --locked --example gen_models -- "$RUNNER_TEMP/src/core" "$RUNNER_TEMP/src/plugins" "$OPNSENSE_TAG" > data/opnsense_models.json
+          git diff --stat --exit-code -- data/

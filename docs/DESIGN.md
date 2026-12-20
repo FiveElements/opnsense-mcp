@@ -6,10 +6,15 @@
 - **Sûr par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture,
   dry-run/diff, confirmation de l'humain (élicitation MCP) pour les actions destructives.
 - **Erreurs fidèles** : les `validations` OPNsense sont renvoyées champ par champ ; un HTTP 200 `{"result":"failed"}` est une erreur.
-- **Empreinte minimale** : binaire unique (~8 Mo), ~7 Mo de mémoire, aucun appel réseau au démarrage.
+- **Empreinte minimale** : binaire unique (environ 9,5 Mo ; 9,4 Mio mesurés en release Windows x86_64, LTO), ~7 Mo de mémoire, aucun appel réseau au démarrage.
+- **Modèle de menace** : l'agent est non fiable et n'a ni shell ni accès aux fichiers sur l'hôte du serveur ; sans cette
+  séparation, ni les confirmations ni le masquage ne tiennent (voir `SECURITY.md`). La signature MRTR prouve qu'une
+  question vient du serveur, pas qu'un humain y a répondu.
 
 ## Couches
-`mcp` (adaptateur rmcp) → `app` (cas d'usage, règles de sécurité) → `domain` (pur : catalogue, kinds, masquage, diff) et `opnsense` (client HTTP).
+`mcp` (adaptateur rmcp) → `app` (cas d'usage, règles de sécurité) → `domain` (sans E/S : catalogue, kinds, masquage, diff) et `opnsense` (client HTTP).
+Écarts connus : `domain` utilise les types valeur `opnsense::ApiPath` et `ApiError` (masquage des erreurs), `opnsense` utilise
+`config::SecretString`.
 `app` ne dépend que de traits (`OpnsenseApi`, `BackupStore`, `Confirmer`, `ProgressSink`), d'où des tests rapides avec doublures.
 `ProgressSink` (implémentation vide `NoProgress` par défaut) reçoit les étapes et événements notables d'`apply`/`delete` ;
 `mcp/events` le traduit en `notifications/progress` et `notifications/message`, sans que `app` dépende de rmcp.
@@ -82,9 +87,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   mutation : `succeeded` / `failed` / `not_attempted` / `indeterminate`, et son `rollback`.
 - **Objets écrasés** : à l'apply, un objet modifié par nous qui n'a plus ni nos valeurs ni celles d'avant est une dérive
   `own_write_overwritten` (l'apply chargerait la valeur d'un tiers).
-- **Processus arrêté** : les changesets sont en mémoire. À la première écriture ou au premier apply, les marqueurs `.keep`
-  sans changeset (`BackupStore::pinned`) sont signalés (avertissement et question d'apply) s'ils ont moins de 7 jours (un autre
-  processus vivant peut les utiliser), levés au-delà.
+- **Processus arrêté** : marqueurs `.keep` sans changeset signalés puis levés au-delà de 7 jours (voir « Durée de vie »).
 - **Tâches MCP** : l'opération d'une tâche tourne dans sa propre tâche tokio (`tasks::detached`) : l'expiration de la tâche
   MCP (TTL 10 min, `sweep_expired` de rmcp) n'interrompt jamais un apply ou un rollback entre deux écritures.
 - **Erreurs indéterminées** (`ApiError::is_indeterminate`) : après un POST d'écriture, délai dépassé ou corps interrompu
@@ -108,6 +111,12 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   message, donc à l'accord MRTR, elle change dès que le contenu change. La suppression porte l'empreinte de l'objet et de ses
   rattachés. Une requête annulée (`notifications/cancelled`, `tasks/cancel`) avant le premier effet ne fait rien, même avec
   un accord (`Confirmer::is_cancelled`, erreur `cancelled`). Le verrou d'écriture s'attend 60 s au plus (`busy`).
+- **Durée de vie** : les changesets vivent en mémoire du processus. Au redémarrage, pre-images et empreintes sont perdues ;
+  seuls restent les marqueurs `.keep`. Gestion unique (`backup::STALE_PIN_AGE`, 7 jours) : signalés au démarrage
+  (journal, `FsBackupStore::pins_at_startup`) puis à la première écriture ou au premier apply (avertissement et question
+  d'apply, `OpnsenseService::orphan_pins`) ; levés **seulement** au-delà de 7 jours, à ce moment-là (un marqueur plus récent
+  peut protéger la référence d'une autre instance vivante). Un marqueur dont la sauvegarde a disparu est retiré. L'arrêt
+  attend les opérations en cours (voir « Cycle de vie ») pour ne pas couper un apply ou un rollback.
 - **Erreurs typées** : champ `code` stable (`declined`, `busy`, `cancelled`, `lockout_refused`, `concurrent_modification`,
   `protected_service`, `api_error` avec `path` pour `action` et `service_control`…).
 - **Registre** : tout est piloté par les champs de `KindSpec` (`cascades`, `preserve_fields`, `toggle_mode`, `crud`,
@@ -141,7 +150,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   WireGuard, FRR, autres VPN) et pour tout `FirewallReload` ; `critical_writes` (create/update/toggle confirmés) pour
   `CRITICAL_WRITE_MODULES` (interfaces, routes, routing, trust) et par surcharge (Kea subnet et peer, WireGuard server, NAT, ACL
   Unbound, plages dnsmasq…). Delete est toujours confirmé ; désactiver ou basculer aussi.
-- **Comportements génériques du service** (aucun test sur l'identité d'un kind dans `app/service.rs`) : `system_rows` (lignes
+- **Comportements génériques du service** (objectif : aucun test sur l'identité d'un kind dans `app/service.rs` ; restent
+  `core.service`, le module `firewall` pour l'anti-lockout, les avertissements d'apply par module et les listes de services protégés) : `system_rows` (lignes
   générées en lecture seule, paramètre `scope`), `cascades` (compte des objets supprimés avec l'objet, cité dans la confirmation),
   `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide), `secret_fields` (masqués en plus des noms
   reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted` (un `toggle(enabled=…)` sur une bascule `Flip` lit
@@ -341,7 +351,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   (`NAME_ONLY_FALSE_POSITIVES`). À l'exécution, le `Redactor` masque par nom selon la valeur (voir Masquage).
 
 ## Protocole MCP (rmcp 3.16)
-- Annoncé : `2026-07-28` (`ProtocolVersion::LATEST`), toutes les révisions connues acceptées. `initialize` n'existe plus en 2026 :
+- Annoncé : `2026-07-28` (`ProtocolVersion::LATEST`) ; révisions acceptées : `2025-06-18`, `2025-11-25`, `2026-07-28`
+  (`SUPPORTED_VERSIONS`). `2024-11-05` et `2025-03-26` n'ont ni élicitation ni `structuredContent` : jamais négociées
+  (`initialize` répond `2025-11-25`). `initialize` n'existe plus en 2026 :
   rmcp redescend la poignée de main à `2025-11-25` (`LATEST_WITH_INITIALIZE`) ; un client 2026 démarre par `server/discover` et porte
   version et capacités dans le `_meta` de chaque requête. En Streamable HTTP, rmcp sert ces requêtes **sans session**
   (une instance de serveur clonée par requête) : tout état partagé (clé MRTR, accords consommés, tâches) vit derrière des `Arc`.
@@ -355,18 +367,51 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
     le service doit ouvrir le jeton (même outil, mêmes arguments, même objet résumé, même diff de champs), le nonce est consommé
     (registre en mémoire purgé à expiration) et seul `accept` + `confirm: true` vaut accord. Tout échec repose la question.
     Les arguments sont capturés par l'extracteur `ToolRound`, déclaré avant `Parameters` (qui les consomme) ;
-  - client sans élicitation : refus (`Unavailable`) ; `OPNSENSE_SKIP_CONFIRMATION` : `AlwaysApprove`.
-  Un agent ne peut pas forger l'accord : `inputResponses`/`requestState` sont des champs du protocole remplis par le client hôte
-  (pas des arguments d'outil), le jeton est signé et lié à l'opération. Limite connue : un seul accord par appel (aucune opération
+  - client sans élicitation : refus (`Unavailable`) ; `OPNSENSE_SKIP_CONFIRMATION` : `AlwaysApprove`, annoncé partout :
+    instructions du serveur, descriptions des outils qui parlent de confirmation (`metadata::disclose_skipped_confirmations`),
+    résultats (`confirmation: "disabled"`, `next_step` qui n'annonce plus de question, texte régénéré).
+  Un agent ne peut pas forger l'accord par ses appels d'outil : `inputResponses`/`requestState` sont des champs du protocole
+  remplis par le client hôte (pas des arguments d'outil), le jeton est signé et lié à l'opération. Cela suppose que l'agent ne
+  contrôle pas le client hôte ni l'hôte du serveur (modèle de menace, `SECURITY.md`) : la signature prouve que la question
+  vient du serveur, pas qu'un humain y a répondu. Limite connue : un seul accord par appel (aucune opération
   n'en demande deux).
 - **Tasks** (SEP-2663) : `apply`, `action` (hors `dry_run`) et `service_control` deviennent des tâches (`TaskManager` de rmcp, TTL 10 min, sondage 500 ms) quand
   le client déclare `io.modelcontextprotocol/tasks`. Confirmation dans la tâche (`TaskContext::request_input` → `input_required`,
   réponse par `tasks/update`, délai 120 s) ; `tasks/cancel` n'est honoré qu'avant l'accord (statut `cancelled`), jamais au milieu
   d'un rechargement. `notifications/tasks` : envoyées au mieux par un observateur de l'état ; rmcp 3.16 ne sait pas les router par
   `subscriptions/listen` (pas de filtre par tâche), donc elles n'arrivent que sur une session (stdio) — sinon `tasks/get`.
+- **Tâches et sessions** : `tasks/get`, `tasks/update` (réponse à la confirmation) et `tasks/cancel` sont refusés (« tâche
+  inconnue ») depuis une autre session HTTP que celle qui a créé la tâche (`Mcp-Session-Id`, `mcp::lifecycle::TaskOwners`) ;
+  une tâche créée hors session (stdio, HTTP 2026-07-28 sans session) reste accessible au seul principal, le porteur du jeton.
+- **`OPNSENSE_SKIP_CONFIRMATION`** : avertissement au démarrage, instructions préfixées d'un avertissement, champ
+  `confirmation: "disabled"` ajouté au résultat structuré de chaque opération (appel direct ou tâche).
 - **Métadonnées** : `title` de chaque outil, `serverInfo` (titre, description, site, icône SVG en `data:`). Pas d'`outputSchema` :
   les erreurs d'outil sont aussi en `structuredContent` (validations champ par champ) et plusieurs outils renvoient un JSON
   OPNsense libre ; un schéma de sortie ferait rejeter ces réponses par les clients qui le valident.
+
+## Cycle de vie, transport et journaux
+- **Arrêt propre** (`main.rs`, `mcp::lifecycle`) : rmcp exécute chaque requête dans une tâche détachée et ne l'attend pas
+  quand le transport se ferme ; la fin de `main` détruirait alors le runtime au milieu d'un apply ou d'un rollback. Chaque
+  outil susceptible d'écrire (`create`, `update`, `delete`, `toggle`, `apply`, `service_control`, `action`) tient un
+  garde `InFlight` ; à la fin de stdin, sur Ctrl-C ou SIGTERM (stdio et HTTP), `OpnsenseMcp::drain` attend que ces appels
+  et les tâches SEP-2663 non terminées (`TaskManager::running_task_count`) reviennent à zéro, au plus `OPNSENSE_SHUTDOWN_SECS`.
+  Le registre et le catalogue embarqués sont chargés au démarrage. Limite : rmcp interrompt toujours une tâche au bout de son
+  TTL (10 min).
+- **HTTP** : boucle locale limitée à `127.0.0.1` et `::1` (la validation `Host` de rmcp n'accepte que `localhost`, `127.0.0.1`
+  et `::1`) ; schéma `Bearer` insensible à la casse ; 401 avec `WWW-Authenticate: Bearer realm="opnsense-mcp"`.
+- **Journaux** : `config::log_filter` combine le filtre `OPNSENSE_MCP_LOG` et un plafond `info` pour toute cible hors
+  `opnsense_mcp` (rmcp journalise les arguments bruts en trace) ; second filtre combiné par « et » : aucune directive plus
+  spécifique ne le lève. Un `requestState` MRTR refusé (falsifié, expiré, rejoué, autre question) est journalisé en `warn`
+  avec l'outil ; une tâche demandée par une autre session aussi.
+- **Client OPNsense** : erreurs réduites à `errorMessage`/`message` et aux validations, tronquées à 240 caractères (masquées
+  ensuite par `scrub`) ; corps non JSON jamais renvoyé. `OpnsenseApi::probe` (sonde après rechargement pf) passe par un
+  client sans pool et `Connection: close`. `OPNSENSE_CERT_SHA256` : vérificateur rustls (`opnsense::pin`) qui compare
+  l'empreinte SHA-256 du certificat feuille et vérifie la signature de la poignée de main, sans chaîne ni nom.
+- **Sauvegardes** : sous Windows, ACL du répertoire réduite à l'utilisateur courant sans héritage (`whoami` + `icacls` : le
+  crate interdit `unsafe`) ; rotation au mieux (un fichier verrouillé ne fait plus échouer l'écriture) ; marqueurs `.keep`
+  orphelins levés au démarrage.
+- **Identifiants** : `OPNSENSE_API_KEY_FILE` (fichier `apikey.txt` d'OPNsense, refusé sous Unix s'il est lisible par
+  d'autres comptes) garde la clé hors de la configuration du client.
 
 ## Notifications et abonnements (`mcp/events`)
 - **Progression** : uniquement si la requête porte un `progressToken` ; valeurs strictement croissantes, `total` connu

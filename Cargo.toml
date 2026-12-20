@@ -17,6 +17,8 @@ axum = "0.8.9"
 getrandom = "0.4.4"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+# Même version que celle de reqwest : vérificateur d'épinglage du certificat (OPNSENSE_CERT_SHA256).
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 rmcp = { version = "3.16.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server", "elicitation", "request-state"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }

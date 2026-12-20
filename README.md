@@ -3,17 +3,18 @@
 [![CI](https://github.com/FiveElements/opnsense-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FiveElements/opnsense-mcp/actions/workflows/ci.yml)
 [![Release](https://github.com/FiveElements/opnsense-mcp/actions/workflows/release.yml/badge.svg)](https://github.com/FiveElements/opnsense-mcp/actions/workflows/release.yml)
 [![Latest release](https://img.shields.io/github/v/release/FiveElements/opnsense-mcp?sort=semver)](https://github.com/FiveElements/opnsense-mcp/releases/latest)
-[![Dependabot](https://img.shields.io/badge/dependabot-auto--merge-025E8C?logo=dependabot)](https://github.com/FiveElements/opnsense-mcp/blob/main/.github/dependabot.yml)
+[![Dependabot](https://img.shields.io/badge/dependabot-cooldown%207%20j-025E8C?logo=dependabot)](https://github.com/FiveElements/opnsense-mcp/blob/main/.github/dependabot.yml)
 [![Rust](https://img.shields.io/badge/rust-1.100-orange?logo=rust)](rust-toolchain.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16) pour administrer **OPNsense** en sécurité depuis un agent (Claude Code…).
 
-- **Un seul binaire** (~8 Mo), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
+- **Un seul binaire** (environ 9,5 Mo : 9,4 Mio en release Windows x86_64), aucune dépendance d'exécution ; **~7 Mo** de working set par instance.
 - **16 outils génériques** paramétrés par `kind` plutôt qu'un outil par module × méthode : **220 types** (208 générés depuis le code d'OPNsense 26.7.11, cœur et plugins, plus kinds manuels et réglages globaux), plus des lectures et des actions génériques classées par risque.
 - **Sécurité par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture, dry-run/diff, confirmation humaine (élicitation, ou MRTR en 2026-07-28) des actions destructives, rechargement du pare-feu confirmé et précédé d'une sauvegarde.
 - **Écritures transactionnelles** : contrôle de dérive (empreinte SHA-256 des collections touchées) avant chaque apply, rollback objet par objet (état d'avant notre première écriture, sans écraser un changement d'un tiers) puis relance du service si l'apply échoue, réponses perdues vérifiées par relecture (jamais de nouvel essai d'un POST), sauvegarde de référence protégée de la rotation, diff de configuration masqué : voir [Sûreté des écritures](#sûreté-des-écritures).
-- **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 : voir [Protocole MCP](#protocole-mcp).
+- **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 (les révisions antérieures, sans élicitation, ne sont pas proposées) : voir [Protocole MCP](#protocole-mcp).
+- **Modèle de menace** : l'agent ne doit avoir ni shell ni accès aux fichiers sur l'hôte du serveur, la clé API reste hors de `.mcp.json` et les sauvegardes sont en clair : voir [Modèle de menace](#modèle-de-menace) et [SECURITY.md](SECURITY.md).
 
 ## Outils
 
@@ -23,7 +24,7 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 | `search` | `search_*` paginé, lignes avec `uuid` | lecture |
 | `get` | Objet par uuid (selects aplatis, `raw` possible) ; sans uuid pour un kind « settings » (réglages globaux en champs pointés) | lecture |
 | `create` | Création (`dry_run`) ; **confirmation utilisateur** (valeurs masquées montrées, champs d'exécution montrés en entier) pour les types `critical_writes`, les modules critiques (pare-feu, NAT, interfaces, routes, VPN) et ceux dont l'apply recharge pf ; conteneurs en nom pointé (`destination.port`, `option_data.routers`) ; `"<generate>"` : clé générée par OPNsense après confirmation, jamais renvoyée | écriture |
-| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** (`champ : «avant» → «après»`) ; `"<generate>"` comme `create` | destructif, non idempotent |
+| `update` | Patch partiel + **diff** (`dry_run`) ; kind « settings » : sans uuid, **confirmation utilisateur** (`champ : «avant» → «après»`) ; `"<generate>"` comme `create` (nouvelle clé à chaque appel) | destructif, non idempotent |
 | `delete` | Suppression après **confirmation utilisateur** (objets rattachés lus avant la question et revérifiés après l'accord) | destructif, idempotent |
 | `toggle` | Activer / désactiver (confirmation pour une désactivation, une bascule ou un module critique) ; pour une **bascule seule** (HAProxy, client ACME, FRR… : OPNsense ignore l'état demandé), l'état courant est lu d'abord : rien n'est envoyé s'il est déjà celui demandé, refus s'il est illisible, jamais d'inversion à l'aveugle | écriture |
 | `apply` | `reconfigure` du service (applique **tout** ce qui est en attente dans le module) ; **confirmation utilisateur** pour tout type qui a quelque chose à appliquer, **renforcée** (`apply_risk: critical`) pour pare-feu et NAT, interfaces, routes et passerelles, VPN ; tout apply qui recharge pf (pare-feu, NAT, alias, groupes, dnsmasq, portail captif, IPsec, affectations d'interfaces, routes, Tor, WireGuard) : contrôle **anti-lockout** → confirmation listant les écritures chargées (règles et NAT en attente compris, `loaded_targets`) → sauvegarde → apply → sondes de l'API sur une connexion neuve. Refus `refused_stale` si la configuration a changé hors MCP (`accept_drift`), rollback des écritures si OPNsense refuse ; `rollback_pending=true` : défaire les écritures en attente au lieu d'appliquer | destructif, non idempotent |
@@ -39,7 +40,7 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 
 Les arguments des outils refusent les champs inconnus et déclarent leurs bornes (`page` ≥ 1, `rows` 1–500, `limit` 1–500, `uuid` au format 8-4-4-4-12 pour les écritures) ; un argument invalide revient en erreur d'outil (`isError`) que l'agent peut corriger.
 
-**Prompts** : `add-device`, `publish-service`, `wireguard-peer`, `rotate-psk`, `open-port` (redirection de port + règle associée, dry-run puis apply), `block-host` (hôte ajouté à un alias de blocage), `reserve-ip`, `dns-override`, `block-domain`.
+**Prompts** : `add-device` (alias complété entrée par entrée par `firewall/alias_util/add`), `publish-service`, `wireguard-peer` et `rotate-psk` (PSK `"<generate>"` : aucun secret dans la conversation, l'utilisateur récupère la clé dans l'interface d'OPNsense), `open-port` (redirection de port + règle associée, dry-run puis apply), `block-host` (hôte ajouté à un alias de blocage), `reserve-ip`, `dns-override`, `block-domain` (domaine ajouté par `unbound/settings/update_blocklist`, sans réécrire la liste). Aucun prompt ne réécrit une liste entière.
 
 ## Domaines
 
@@ -122,10 +123,12 @@ Un plugin non installé répond HTTP 404 : l'erreur l'indique avec son paquet (`
 | `2025-06-18`, `2025-11-25` | `initialize` | élicitation (requête serveur → client, 45 s) | appel bloquant |
 | `2026-07-28` | `server/discover` puis `_meta` par requête (stdio, ou Streamable HTTP **sans session**) | **MRTR** : `InputRequiredResult` (élicitation « confirm » + `requestState`), puis nouvel appel avec `inputResponses` | extension **Tasks** si le client la déclare |
 
-- Le serveur annonce `2026-07-28` ; un client qui fait encore `initialize` obtient au plus `2025-11-25` (la révision 2026 n'a plus de poignée de main).
+- Le serveur annonce `2026-07-28` ; un client qui fait encore `initialize` obtient au plus `2025-11-25` (la révision 2026 n'a plus de poignée de main). `2024-11-05` et `2025-03-26` (sans élicitation ni `structuredContent`) ne sont jamais retenues : le serveur propose `2025-11-25`, au client de continuer ou non.
 - **MRTR** (`delete`, `toggle`, `create`/`update` des types critiques, `apply`, `action` confirm/critical, `service_control` stop/restart) : le premier appel ne modifie rien et renvoie la question ; le `requestState` est signé (HMAC-SHA256, clé aléatoire tirée au démarrage), lié à l'outil, aux arguments exacts et au message montré à l'humain, valable 2 minutes et à usage unique. Un jeton absent, falsifié, expiré, rejoué ou émis pour une autre opération ne vaut jamais accord : la question est reposée. Le verrou d'écriture n'est plus tenu pendant que l'humain réfléchit : l'opération est entièrement rejouée (et l'état relu) au second tour.
-- **Tasks** (SEP-2663, `io.modelcontextprotocol/tasks`) : si le client déclare l'extension, `apply` (rechargement, sauvegarde, sonde du pare-feu), `action` (hors `dry_run`) et `service_control` répondent `CreateTaskResult` ; suivi par `tasks/get` (`notifications/tasks` au mieux sur une session), confirmation **dans** la tâche (`input_required` → `tasks/update`), `tasks/cancel` avant l'accord = rien n'est appliqué.
-- Outils avec `title` lisible ; `serverInfo` avec titre, description, site et icône SVG embarquée.
+- **Tasks** (SEP-2663, `io.modelcontextprotocol/tasks`) : si le client déclare l'extension, `apply` (rechargement, sauvegarde, sonde du pare-feu), `action` (hors `dry_run`) et `service_control` répondent `CreateTaskResult` ; suivi par `tasks/get` (`notifications/tasks` au mieux sur une session), confirmation **dans** la tâche (`input_required` → `tasks/update`), `tasks/cancel` avant l'accord = rien n'est appliqué. En HTTP avec session, une tâche n'est visible, confirmable et annulable que depuis la session (`Mcp-Session-Id`) qui l'a créée.
+- Outils avec `title` lisible ; `serverInfo` avec titre, description, site et icône SVG embarquée. Les descriptions citent le nombre exact de types et d'endpoints embarqués.
+- **Arrêt propre** : à la fin de stdin, sur Ctrl-C ou SIGTERM (stdio comme HTTP), le serveur attend que les appels d'écriture en cours et les tâches (écritures, apply, rollback) se terminent, au plus `OPNSENSE_SHUTDOWN_SECS` (300 s), avant de quitter ; un dépassement est journalisé en `error`.
+- **Transport HTTP** : écoute sur `127.0.0.1` ou `::1` uniquement (les seuls hôtes que la validation de l'en-tête `Host` de rmcp accepte avec `localhost`) ; schéma `Bearer` insensible à la casse ; un 401 porte `WWW-Authenticate: Bearer`.
 
 ### Notifications et abonnements
 
@@ -150,28 +153,48 @@ Les écritures non appliquées d'une même cible d'apply (ex. `kea/service/recon
 - **Valeurs écrites** : caractères de contrôle (retour ligne hors champs multi-lignes), invisibles et bidirectionnels refusés ; ils sont aussi retirés du texte montré à l'humain dans les confirmations.
 - Réponse d'`apply` : `mutations`, `fingerprints`, `loaded_targets` (autres cibles chargées par un rechargement de pf), `pending_targets` (autres cibles toujours en attente), `foreign_revisions`, `config_diff` (diff `config.xml` référence → actuelle, masqué ligne par ligne).
 
+## Modèle de menace
+
+Les garanties du serveur (listes de refus, masquage, confirmations humaines, anti-lockout) supposent que l'agent ne puisse
+pas les contourner par un autre chemin. Détail et périmètre dans [SECURITY.md](SECURITY.md) :
+
+- **Pas de shell ni d'accès aux fichiers pour l'agent sur l'hôte du serveur MCP.** Un agent qui exécute des commandes sous
+  le même compte peut lire la clé API et appeler OPNsense directement, relancer le serveur sans confirmations, lire les
+  sauvegardes ou le jeton HTTP et répondre lui-même aux confirmations. Sinon : compte système distinct, conteneur ou autre
+  hôte (transport HTTP).
+- **Clé API hors de `.mcp.json`** : `OPNSENSE_API_KEY_FILE` (fichier protégé) ou variables d'environnement définies hors du
+  projet ; utilisateur API OPNsense dédié, aux privilèges réduits.
+- **Sauvegardes en clair** : `config.xml` complet (clés privées, PSK) à chaque écriture, dans un répertoire réservé au
+  propriétaire ; seul le nom de fichier est renvoyé à l'agent.
+- **`OPNSENSE_SKIP_CONFIRMATION`** retire toute confirmation humaine : choix de l'utilisateur, annoncé partout.
+
 ## Configuration
 
 | Variable | Rôle | Défaut |
 |---|---|---|
 | `OPNSENSE_URL` | URL d'OPNsense | requis |
-| `OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET` | Identifiants API (jamais journalisés ; `--api-secret` en argument est déprécié) | requis |
+| `OPNSENSE_API_KEY` / `OPNSENSE_API_SECRET` | Identifiants API (jamais journalisés ; `--api-secret` en argument est déprécié) | requis, sauf avec `OPNSENSE_API_KEY_FILE` |
+| `OPNSENSE_API_KEY_FILE` | Fichier `apikey.txt` téléchargé depuis OPNsense (`key=…`, `secret=…`), prioritaire sur les deux variables ; sous Unix, refusé s'il est lisible par d'autres comptes (`chmod 600`) | — |
 | `OPNSENSE_CA_CERT` | CA PEM (un ou plusieurs certificats) : **seul** ce CA est accepté, sans repli sur les racines publiques | — |
-| `OPNSENSE_INSECURE` | Désactive la vérification TLS (déconseillé, avertissement au démarrage ; refusé avec `OPNSENSE_CA_CERT`) | `false` |
-| `OPNSENSE_TIMEOUT_SECS` | Délai maximal d'une requête (connexion : 5 s au plus) | `30` |
+| `OPNSENSE_CERT_SHA256` | Empreinte SHA-256 du certificat d'OPNsense (sortie de `openssl x509 -noout -fingerprint -sha256`, « : » tolérés) : **seul** ce certificat est accepté (chaîne et nom non vérifiés, signature de la poignée de main vérifiée). Recommandé pour le certificat auto-signé par défaut, à la place d'`OPNSENSE_INSECURE` ; à mettre à jour quand le certificat est renouvelé | — |
+| `OPNSENSE_INSECURE` | Désactive la vérification TLS (déconseillé : un MITM sur le réseau obtient les identifiants ; avertissement au démarrage ; refusé avec `OPNSENSE_CA_CERT` ou `OPNSENSE_CERT_SHA256`) | `false` |
+| `OPNSENSE_TIMEOUT_SECS` | Délai maximal d'une requête, de 1 à 300 s (connexion : 5 s au plus) | `30` |
+| `OPNSENSE_SHUTDOWN_SECS` | Attente maximale des opérations en cours à l'arrêt, de 1 à 3600 s | `300` |
 | `OPNSENSE_POLL_SECS` | Intervalle des sondes des resources abonnées (au moins 10 s ; aucune sonde sans abonné) | `30` |
 | `OPNSENSE_ALLOW_WRITES` | Autorise les écritures | `false` |
 | `OPNSENSE_BACKUP_DIR` / `OPNSENSE_BACKUP_KEEP` | Sauvegardes `config.xml` avant écriture | `%LOCALAPPDATA%/opnsense-mcp/backups`, 30 |
 | `OPNSENSE_REDACT_PUBKEYS` | Masque aussi les clés publiques | `false` |
-| `OPNSENSE_SKIP_CONFIRMATION` | Désactive les confirmations (élicitation, MRTR, tâches) pour les clients sans support — décision de l'utilisateur | `false` |
+| `OPNSENSE_SKIP_CONFIRMATION` | Désactive les confirmations (élicitation, MRTR, tâches) pour les clients sans support — décision de l'utilisateur, jamais de l'agent ; annoncée par un avertissement au démarrage, en tête des instructions du serveur et par `confirmation: "disabled"` dans chaque réponse d'opération | `false` |
 | `MCP_TRANSPORT` | `stdio` ou `http` | `stdio` |
 | `MCP_BIND` / `MCP_HTTP_TOKEN` | HTTP : boucle locale **obligatoire**, jeton aléatoire ≥ 32 caractères (≥ 10 caractères distincts) obligatoire ; `--http-token` en argument est déprécié | `127.0.0.1:8765` |
 | `MCP_ALLOWED_ORIGINS` | HTTP : origines navigateur autorisées (virgules, ex. `http://localhost:6274`) ; par défaut toute requête portant un en-tête `Origin` est refusée (403) | — |
-| `OPNSENSE_MCP_LOG` | Filtre de logs (stderr) | `info` |
+| `OPNSENSE_MCP_LOG` | Filtre de logs (stderr, syntaxe `EnvFilter`) ; les bibliothèques (rmcp, hyper, reqwest…) restent plafonnées à `info` quelle que soit la directive (leurs traces contiennent les arguments bruts) | `info` |
 
 Les booléens acceptent `1/0`, `true/false`, `yes/no`, `on/off`.
 
-Client HTTP vers OPNsense : `https` obligatoire (sauf boucle locale), URL sans identifiants (`user:pass@` refusé), aucune redirection suivie (les identifiants Basic ne quittent jamais l'hôte configuré), réponses JSON plafonnées à 4 Mio, un seul nouvel essai pour un GET en échec de connexion (jamais pour un POST). Les erreurs distinguent l'échec de connexion (rien n'est parti) de l'échange interrompu (issue inconnue pour une écriture).
+Client HTTP vers OPNsense : `https` obligatoire (sauf boucle locale), URL sans identifiants (`user:pass@` refusé), aucune redirection suivie (les identifiants Basic ne quittent jamais l'hôte configuré), réponses JSON plafonnées à 4 Mio, un seul nouvel essai pour un GET en échec de connexion (jamais pour un POST). Les erreurs distinguent l'échec de connexion (rien n'est parti) de l'échange interrompu (issue inconnue pour une écriture). Les messages d'erreur d'OPNsense renvoyés à l'agent sont réduits à `errorMessage`/`message` et aux validations, tronqués à 240 caractères et masqués ; un corps non JSON (trace PHP, page HTML) n'est jamais renvoyé. La sonde de l'API après un rechargement du pare-feu ouvre une **nouvelle connexion** (pas de keep-alive : un état pf établi survivrait au rechargement).
+
+Sauvegardes : répertoire réservé au propriétaire (0700/0600 sous Unix ; sous Windows, ACL réduite à l'utilisateur courant, sans héritage, posée avec `icacls`). Au démarrage, un marqueur `.keep` (sauvegarde de référence d'écritures non appliquées) de plus de 7 jours ou sans sauvegarde est levé et signalé, les plus récents sont signalés ; un échec de rotation n'empêche plus l'écriture (avertissement).
 
 Exemple Claude Code (`.mcp.json`) :
 
@@ -182,14 +205,17 @@ Exemple Claude Code (`.mcp.json`) :
       "command": "C:/tools/opnsense-mcp.exe",
       "env": {
         "OPNSENSE_URL": "https://192.168.1.1",
-        "OPNSENSE_API_KEY": "...",
-        "OPNSENSE_API_SECRET": "...",
-        "OPNSENSE_CA_CERT": "C:/tools/opnsense-ca.pem"
+        "OPNSENSE_API_KEY_FILE": "C:/Users/moi/.config/opnsense-mcp/apikey.txt",
+        "OPNSENSE_CERT_SHA256": "AB:CD:…:EF"
       }
     }
   }
 }
 ```
+
+La clé API n'est **jamais** écrite dans `.mcp.json` (souvent versionné, et lisible par l'agent) : fichier `apikey.txt` d'OPNsense réservé au propriétaire, ou variables d'environnement définies hors du projet et reprises par `"OPNSENSE_API_KEY": "${OPNSENSE_API_KEY}"` (expansion de Claude Code).
+
+Plusieurs clients ou fenêtres : préférer **une** instance HTTP partagée à plusieurs processus stdio, qui ne voient pas les écritures non appliquées des autres (changesets en mémoire).
 
 Instance partagée en HTTP : `opnsense-mcp --transport http` avec `MCP_HTTP_TOKEN` (ex. `openssl rand -hex 32`), puis client sur `http://127.0.0.1:8765/mcp` avec l'en-tête `Authorization: Bearer <jeton>`. Les clients non navigateurs n'envoient pas d'en-tête `Origin` ; pour un client web (inspecteur MCP…), déclarer son origine dans `MCP_ALLOWED_ORIGINS`.
 
@@ -225,7 +251,9 @@ cargo build --release
 # régénérer le catalogue et le registre (sources au tag visé ; détail dans examples/gen_catalog.rs)
 git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/core    /tmp/src-opnsense/core
 git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/plugins /tmp/src-opnsense/plugins
-git clone --depth 1 https://github.com/opnsense/docs /tmp/opnsense-docs   # puis collect_api_endpoints.py sur les deux sources
+git init /tmp/opnsense-docs && git -C /tmp/opnsense-docs fetch --depth 1 https://github.com/opnsense/docs a3dfcddcbea12ae5c4340d1e71c3c82f01860da6 \
+  && git -C /tmp/opnsense-docs checkout FETCH_HEAD   # commit épinglé ; collect_api_endpoints.py sur les deux sources (examples/gen_catalog.rs),
+                                                     # dépendances : pip install -r examples/collect_api_endpoints.requirements.txt
 cargo run --example gen_catalog -- /tmp/opnsense-docs > data/opnsense_endpoints.json
 cargo run --example gen_models -- /tmp/src-opnsense/core /tmp/src-opnsense/plugins 26.7.11 > data/opnsense_models.json
 ```
@@ -234,10 +262,13 @@ cargo run --example gen_models -- /tmp/src-opnsense/core /tmp/src-opnsense/plugi
 
 | Workflow | Rôle |
 |---|---|
-| `ci.yml` | fmt, clippy, tests Linux/Windows/macOS, couverture (cargo-llvm-cov, ≥ 60 %), cargo-deny ; job agrégé `ci-success` (seul check requis sur `main`) |
-| `release-please.yml` | Tient à jour une PR de release (version + `CHANGELOG.md`) à partir des [commits conventionnels](https://www.conventionalcommits.org) ; sa fusion crée le tag et la release GitHub puis appelle `release.yml` |
+| `ci.yml` | fmt, clippy, tests Linux/Windows/macOS, couverture (cargo-llvm-cov : ≥ 85 % des lignes au total, ≥ 80 % sur `src/app/changeset` ; 92,7 % et 83,6 % mesurés en 26.7.11), cargo-deny (avis RustSec, licences, sources, interdiction d'OpenSSL et native-tls) ; job agrégé `ci-success` (seul check requis sur `main`) |
+| `scheduled.yml` | Chaque lundi et à la demande : `cargo deny check advisories` (avis publiés sur des dépendances inchangées) et job `data` qui régénère `data/*.json` (`gen_catalog` sur le commit épinglé d'opnsense/docs, `gen_models` sur les sources au tag 26.7.11) et exige un `git diff` vide |
+| `release-please.yml` | Tient à jour une PR de release (version + `CHANGELOG.md`) à partir des [commits conventionnels](https://www.conventionalcommits.org) ; sa fusion crée le tag et la release GitHub puis appelle `release.yml`. Utilise le secret `RELEASE_PLEASE_TOKEN` s'il existe (voir ci-dessous) |
 | `release.yml` | Binaires Windows/Linux/macOS (x86_64 + arm64), sommes SHA-256, attestation de provenance, attachés à la release |
-| `dependabot.yml` + `dependabot-automerge.yml` | Mises à jour hebdomadaires groupées (crates et actions épinglées par SHA) ; **auto-merge** des correctifs/mineures dès que `ci-success` est vert, majeures en revue manuelle |
+| `dependabot.yml` + `dependabot-automerge.yml` | Mises à jour hebdomadaires groupées (crates et actions épinglées par SHA) avec un **délai de 7 jours** après publication (`cooldown`) ; **auto-merge** des seuls correctifs (semver patch) de crates dès que `ci-success` est vert ; mineures, majeures et **toutes les actions GitHub** en revue humaine (elles tournent avec `contents: write` et `id-token: write` en release) |
+
+**PR de release et CI requise** : une PR ouverte ou mise à jour avec `GITHUB_TOKEN` ne déclenche aucun workflow, donc `ci-success` ne tournerait jamais sur la PR de release-please. Créer une **GitHub App** dédiée (droits `contents` et `pull-requests` en écriture sur ce seul dépôt) ou un **PAT à grain fin** limité au dépôt, et l'enregistrer dans le secret `RELEASE_PLEASE_TOKEN` (avec une App, générer le jeton dans le workflow par `actions/create-github-app-token`, épinglée par SHA). Sans ce secret, lancer `ci.yml` à la main (`workflow_dispatch`) sur la branche de la PR. Même limite pour une fusion Dependabot faite par `GITHUB_TOKEN` : elle ne relance pas `release-please.yml` sur `main` (le push suivant le fera).
 
 Toolchain : Rust **1.100** (`rust-toolchain.toml`), aussi version minimale (`rust-version`).
 

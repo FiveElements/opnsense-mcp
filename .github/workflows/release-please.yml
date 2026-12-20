@@ -24,6 +24,11 @@ jobs:
       - id: rp
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
+          # Une PR ouverte avec GITHUB_TOKEN ne déclenche aucun workflow : « ci-success » (check requis) ne tournerait
+          # jamais sur la PR de release. Fournir RELEASE_PLEASE_TOKEN (jeton d'une GitHub App dédiée, ou PAT à grain
+          # fin limité à ce dépôt : contents et pull-requests en écriture) ; à défaut, repli sur GITHUB_TOKEN et
+          # relance manuelle de la CI sur la PR (voir README, CI/CD).
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 

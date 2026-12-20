@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    # Délai de 7 jours après la publication d'une version avant de la proposer : laisse le temps à l'écosystème de
+    # repérer et retirer (yank) une version compromise avant qu'elle n'entre dans un binaire qui détient la clé API.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       rust-minor-patch:
@@ -13,11 +17,14 @@ updates:
       prefix: "fix(deps)"
 
   # Les actions sont épinglées par SHA : Dependabot met à jour le SHA et le commentaire de version.
+  # Jamais fusionnées automatiquement : elles tournent avec contents: write et id-token: write en release.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     groups:
       actions-minor-patch:
         update-types: [minor, patch]

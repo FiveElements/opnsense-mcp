@@ -27,6 +27,12 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# TLS rustls seul : aucune pile OpenSSL ou native-tls ne doit entrer par une dépendance.
+deny = [
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+]
 
 [sources]
 unknown-registry = "deny"

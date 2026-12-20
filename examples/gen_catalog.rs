@@ -1,13 +1,16 @@
 //! Régénère `data/opnsense_endpoints.json` depuis les fichiers `.rst` de https://github.com/opnsense/docs.
 //!
 //! La documentation publiée suit la branche de développement : pour coller à une version précise (26.7.11),
-//! on régénère d'abord les `.rst` avec le collecteur de opnsense/docs sur les sources au bon tag :
+//! on régénère d'abord les `.rst` avec le collecteur de opnsense/docs sur les sources au bon tag. Le commit de
+//! opnsense/docs et les dépendances Python sont épinglés : avec eux, la sortie est identique à l'octet près à
+//! `data/opnsense_endpoints.json` (vérifié chaque semaine par le job `data` de `.github/workflows/scheduled.yml`).
 //!
 //! ```sh
-//! git clone --depth 1 https://github.com/opnsense/docs /tmp/opnsense-docs
+//! git init /tmp/opnsense-docs && cd /tmp/opnsense-docs
+//! git fetch --depth 1 https://github.com/opnsense/docs a3dfcddcbea12ae5c4340d1e71c3c82f01860da6 && git checkout FETCH_HEAD
 //! git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/core    /tmp/src-opnsense/core
 //! git clone --depth 1 --branch 26.7.11 https://github.com/opnsense/plugins /tmp/src-opnsense/plugins
-//! cd /tmp/opnsense-docs   # pip install jinja2 pydantic ply ; sous Windows, normaliser les « \\ » de lib/utils.py
+//! # pip install -r examples/collect_api_endpoints.requirements.txt ; sous Windows, normaliser les « \\ » de lib/utils.py
 //! find source/development/api/core source/development/api/plugins -name '*.rst' ! -name firmware.rst -delete
 //! python collect_api_endpoints.py /tmp/src-opnsense/core/src --repo core
 //! python collect_api_endpoints.py /tmp/src-opnsense/plugins --repo plugins

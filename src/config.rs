@@ -47,18 +47,28 @@ pub struct Config {
     /// URL de base d'OPNsense, ex. https://192.168.1.1 (https obligatoire hors boucle locale).
     #[arg(long, env = "OPNSENSE_URL")]
     pub url: String,
-    /// Clé API (nom d'utilisateur HTTP Basic). Préférer la variable d'environnement.
-    #[arg(long, env = "OPNSENSE_API_KEY", hide_env_values = true)]
-    pub api_key: SecretString,
+    /// Clé API (nom d'utilisateur HTTP Basic). Préférer la variable d'environnement ou --api-key-file.
+    #[arg(long, env = "OPNSENSE_API_KEY", hide_env_values = true, required_unless_present = "api_key_file")]
+    pub api_key: Option<SecretString>,
     /// Secret API (mot de passe HTTP Basic). Déprécié en argument (visible dans la liste des processus) :
-    /// utiliser OPNSENSE_API_SECRET.
-    #[arg(long, env = "OPNSENSE_API_SECRET", hide_env_values = true)]
-    pub api_secret: SecretString,
+    /// utiliser OPNSENSE_API_SECRET ou --api-key-file.
+    #[arg(long, env = "OPNSENSE_API_SECRET", hide_env_values = true, required_unless_present = "api_key_file")]
+    pub api_secret: Option<SecretString>,
+    /// Fichier de clé API tel que téléchargé depuis OPNsense (lignes `key=…` et `secret=…`), lisible par son seul
+    /// propriétaire : garde la clé hors de la configuration du client MCP (`.mcp.json`). Prioritaire sur la clé et
+    /// le secret en variables.
+    #[arg(long, env = "OPNSENSE_API_KEY_FILE")]
+    pub api_key_file: Option<PathBuf>,
     /// Certificat d'autorité (PEM) pour valider le certificat d'OPNsense : seul ce CA est alors accepté
     /// (pas de repli sur les racines publiques). Incompatible avec --insecure.
     #[arg(long, env = "OPNSENSE_CA_CERT")]
     pub ca_cert: Option<PathBuf>,
-    /// Désactive la vérification TLS (déconseillé ; préférer --ca-cert, incompatible avec lui). Accepte 1/0, true/false, yes/no, on/off.
+    /// Empreinte SHA-256 du certificat d'OPNsense (64 chiffres hexadécimaux, « : » et espaces tolérés, ex. sortie de
+    /// `openssl x509 -noout -fingerprint -sha256`) : seul ce certificat est accepté, sans contrôle de la chaîne ni du
+    /// nom. Alternative à --insecure pour un certificat auto-signé ; incompatible avec --insecure et --ca-cert.
+    #[arg(long, env = "OPNSENSE_CERT_SHA256")]
+    pub cert_sha256: Option<String>,
+    /// Désactive la vérification TLS (déconseillé ; préférer --ca-cert ou --cert-sha256, incompatible avec eux). Accepte 1/0, true/false, yes/no, on/off.
     #[arg(long, env = "OPNSENSE_INSECURE", value_parser = BoolishValueParser::new(), action = ArgAction::Set,
           num_args = 0..=1, default_value_t = false, default_missing_value = "true")]
     pub insecure: bool,
@@ -82,9 +92,13 @@ pub struct Config {
     #[arg(long, env = "OPNSENSE_SKIP_CONFIRMATION", value_parser = BoolishValueParser::new(), action = ArgAction::Set,
           num_args = 0..=1, default_value_t = false, default_missing_value = "true")]
     pub skip_confirmation: bool,
-    /// Délai maximal des requêtes HTTP, en secondes.
-    #[arg(long, env = "OPNSENSE_TIMEOUT_SECS", default_value_t = 30)]
+    /// Délai maximal des requêtes HTTP, en secondes (1 à 300).
+    #[arg(long, env = "OPNSENSE_TIMEOUT_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
     pub timeout_secs: u64,
+    /// Délai maximal, en secondes, pendant lequel l'arrêt (fin de stdin, Ctrl-C, SIGTERM) attend les opérations en
+    /// cours (écritures, apply, rollback, tâches) avant de quitter (1 à 3600).
+    #[arg(long, env = "OPNSENSE_SHUTDOWN_SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub shutdown_secs: u64,
     /// Intervalle (secondes, au moins 10) des sondes qui alimentent les abonnements aux resources
     /// (resources/subscribe, subscriptions/listen). Aucune sonde sans abonné.
     #[arg(long, env = "OPNSENSE_POLL_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(MIN_POLL_SECS..))]
@@ -108,6 +122,24 @@ pub struct Config {
 /// Intervalle minimal des sondes d'abonnement (charge sur OPNsense).
 pub const MIN_POLL_SECS: u64 = 10;
 
+/// Préfixe des cibles de journal de ce crate : seules elles peuvent descendre sous `info`.
+const OWN_TARGET: &str = "opnsense_mcp";
+
+/// Filtre des journaux (stderr) : `spec` (`OPNSENSE_MCP_LOG`, syntaxe `EnvFilter`, `info` par défaut), avec un
+/// **plafond à `info` pour toutes les bibliothèques** (rmcp, hyper, reqwest…), qui journalisent en debug/trace
+/// les arguments bruts des requêtes ou les en-têtes. Le plafond est un second filtre combiné par « et » : aucune
+/// directive, même plus spécifique (`rmcp::service=trace`), ne peut le lever.
+pub fn log_filter<S>(spec: Option<&str>) -> impl tracing_subscriber::layer::Filter<S> + use<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::{EnvFilter, filter::FilterExt};
+    let env = spec.and_then(|s| EnvFilter::try_new(s).ok()).unwrap_or_else(|| EnvFilter::new("info"));
+    env.and(tracing_subscriber::filter::filter_fn(|meta| {
+        meta.target().starts_with(OWN_TARGET) || *meta.level() <= tracing::Level::INFO
+    }))
+}
+
 /// Secrets qu'il ne faut pas passer en argument de ligne de commande.
 const CLI_SECRETS: [(&str, &str); 2] = [("api_secret", "OPNSENSE_API_SECRET"), ("http_token", "MCP_HTTP_TOKEN")];
 
@@ -119,9 +151,46 @@ impl Config {
         (cfg, cli_secret_warnings(&matches))
     }
 
+    /// Clé et secret API : variables (ou arguments), sinon fichier `OPNSENSE_API_KEY_FILE`. Les messages d'erreur
+    /// ne citent jamais le contenu du fichier.
+    pub fn credentials(&self) -> Result<(SecretString, SecretString), String> {
+        match (&self.api_key_file, &self.api_key, &self.api_secret) {
+            (Some(path), _, _) => read_key_file(path),
+            (None, Some(k), Some(s)) => Ok((k.clone(), s.clone())),
+            _ => Err("OPNSENSE_API_KEY et OPNSENSE_API_SECRET (ou OPNSENSE_API_KEY_FILE) sont requis".into()),
+        }
+    }
+
     /// Répertoire de sauvegarde effectif : toujours absolu, jamais relatif au répertoire courant du client.
     pub fn backup_dir(&self) -> Result<PathBuf, String> {
         resolve_backup_dir(self.backup_dir.as_deref(), |k| std::env::var_os(k))
+    }
+}
+
+/// Lit un fichier de clé API OPNsense (`key=…`, `secret=…`). Sous Unix, refuse un fichier lisible par d'autres
+/// comptes que son propriétaire.
+fn read_key_file(path: &std::path::Path) -> Result<(SecretString, SecretString), String> {
+    let shown = path.display();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            std::fs::metadata(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!("{shown} est lisible par d'autres comptes (mode {:o}) : chmod 600", mode & 0o777));
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))?;
+    let field = |name: &str| {
+        text.lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    match (field("key"), field("secret")) {
+        (Some(k), Some(s)) => Ok((SecretString::new(k), SecretString::new(s))),
+        _ => Err(format!("{shown} : lignes key=… et secret=… attendues (fichier téléchargé depuis OPNsense)")),
     }
 }
 
@@ -211,6 +280,90 @@ mod tests {
         with_token.extend(["--http-token", "tok"]);
         let m = Config::command().try_get_matches_from(with_token).unwrap();
         assert_eq!(cli_secret_warnings(&m).len(), 2);
+    }
+
+    #[test]
+    fn api_key_file_keeps_credentials_out_of_the_client_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apikey.txt");
+        std::fs::write(&path, "key=KEY123\nsecret=SECRET456\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let file = path.to_str().unwrap();
+        let cfg = Config::try_parse_from(["opnsense-mcp", "--url", "https://fw", "--api-key-file", file]).unwrap();
+        let (k, s) = cfg.credentials().unwrap();
+        assert_eq!((k.expose(), s.expose()), ("KEY123", "SECRET456"));
+        assert!(!format!("{cfg:?}").contains("SECRET456"));
+        // Prioritaire sur la clé et le secret donnés autrement.
+        let mut both = BASE.to_vec();
+        both.extend(["--api-key-file", file]);
+        assert_eq!(Config::try_parse_from(both).unwrap().credentials().unwrap().1.expose(), "SECRET456");
+        std::fs::write(&path, "secret=SECRET456\n").unwrap();
+        let err = cfg.credentials().unwrap_err();
+        assert!(err.contains("key=") && !err.contains("SECRET456"), "{err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, "key=a\nsecret=b\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(cfg.credentials().unwrap_err().contains("chmod 600"));
+        }
+    }
+
+    #[test]
+    fn timeouts_are_bounded() {
+        let cfg = Config::try_parse_from(BASE).unwrap();
+        assert_eq!((cfg.timeout_secs, cfg.shutdown_secs), (30, 300));
+        for bad in [["--timeout-secs", "0"], ["--timeout-secs", "301"], ["--shutdown-secs", "0"]] {
+            let mut args = BASE.to_vec();
+            args.extend(bad);
+            assert!(Config::try_parse_from(args).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Écrivain de test : accumule les journaux formatés.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_logs(spec: &str, emit: impl FnOnce()) -> String {
+        use tracing_subscriber::{Layer, layer::SubscriberExt};
+        let out = Captured::default();
+        let writer = out.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_filter(log_filter(Some(spec)));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), emit);
+        let bytes = out.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    /// Une directive plus spécifique (`rmcp::service=trace`) ne lève pas le plafond des bibliothèques.
+    #[test]
+    fn library_debug_logs_stay_capped() {
+        let logs = captured_logs("info,rmcp::service=trace,hyper=trace,opnsense_mcp=debug", || {
+            tracing::trace!(target: "rmcp::service", "ARGS-BRUTS");
+            tracing::debug!(target: "hyper::proto", "EN-TETES");
+            tracing::info!(target: "rmcp::service", "rmcp-info");
+            tracing::debug!(target: "opnsense_mcp::app", "notre-debug");
+        });
+        assert!(!logs.contains("ARGS-BRUTS") && !logs.contains("EN-TETES"), "{logs}");
+        assert!(logs.contains("rmcp-info") && logs.contains("notre-debug"), "{logs}");
+        let default = captured_logs("nimporte=quoi=", || tracing::info!(target: "opnsense_mcp", "par-defaut"));
+        assert!(default.contains("par-defaut"), "spec invalide : repli sur info ({default})");
     }
 
     #[test]

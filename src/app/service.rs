@@ -288,7 +288,7 @@ const MAX_SHOWN_BODY: usize = 1500;
 const MAX_LISTED_MUTATIONS: usize = 15;
 
 /// Âge au-delà duquel une protection `.keep` sans changeset (processus arrêté) est levée.
-const ORPHAN_PIN_SECS: u64 = 7 * 24 * 3600;
+const ORPHAN_PIN_SECS: u64 = crate::backup::STALE_PIN_AGE.as_secs();
 
 /// Attente maximale du verrou d'écriture (une autre écriture attend peut-être une confirmation humaine).
 #[cfg(not(test))]
