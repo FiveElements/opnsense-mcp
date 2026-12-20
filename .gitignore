@@ -1,4 +1,7 @@
 /target
+# liens de nix build
+/result
+/result-*
 /backups
 *.xml
 .env
