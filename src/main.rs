@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("{w}");
     }
     // Registre et catalogue embarqués chargés tout de suite : une donnée invalide arrête le démarrage, jamais une
-    // opération en cours (panic = "abort").
+    // opération en cours.
     tracing::debug!(kinds = Registry::embedded().len(), endpoints = Catalog::embedded().len(), "données embarquées");
     // Garde-fous avant toute construction (et sans appel réseau : démarrage immédiat).
     let http_token = match cfg.transport {

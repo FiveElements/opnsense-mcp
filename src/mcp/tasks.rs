@@ -193,4 +193,22 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(done.load(Ordering::SeqCst), "l'opération a été coupée par l'abandon de la tâche");
     }
+
+    /// Un panic dans l'opération est rendu en erreur d'outil, sans arrêter le serveur.
+    #[tokio::test]
+    async fn a_panicking_operation_ends_as_an_interrupted_tool_error() {
+        let result = detached(Box::pin(async { panic!("panne simulée") })).await;
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result).unwrap_or_default();
+        assert!(text.contains("opération interrompue"), "{text}");
+    }
+
+    /// Le profil release garde l'unwind : avec panic = "abort", le cas précédent tuerait le processus.
+    #[test]
+    fn release_profile_does_not_abort_on_panic() {
+        let manifest = include_str!("../../Cargo.toml");
+        let release = manifest.split("[profile.release]").nth(1).unwrap_or_default();
+        let release = release.split("\n[").next().unwrap_or_default();
+        assert!(!release.lines().any(|l| l.trim_start().starts_with("panic")), "{release}");
+    }
 }

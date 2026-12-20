@@ -1,6 +1,6 @@
 # Chaîne de release : chaque push sur main met à jour une PR « chore(main): release x.y.z »
-# (version + CHANGELOG à partir des commits conventionnels). Sa fusion crée le tag et la release,
-# puis appelle release.yml pour construire et attacher les binaires.
+# (version + CHANGELOG à partir des commits conventionnels). Sa fusion crée le tag et la release en brouillon
+# (draft + force-tag-creation), puis appelle release.yml qui construit, attache les binaires et publie la release.
 name: Release Please
 
 on:

@@ -47,7 +47,9 @@ wiremock = "0.6.5"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Pas de panic = "abort" : en unwind, un panic dans une opération lancée en tâche MCP (apply, sonde, rollback) ou dans
+# un handler est capturé par tokio (`tasks::detached` le rend en « opération interrompue ») au lieu de tuer le
+# processus, ses autres sessions et le suivi des écritures non appliquées (changesets en mémoire).
 strip = true
 opt-level = 3
 

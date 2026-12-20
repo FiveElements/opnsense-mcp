@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::{ApiError, ApiPath, OpnsenseApi, outcome};
-use crate::domain::kinds::{CrudVerb, KindId, KindSpec};
+use crate::domain::kinds::{CrudVerb, KindId, KindSpec, ToggleMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
@@ -192,6 +192,8 @@ struct Collection {
     search: String,
     /// (verbe, commande) : `get`, `add`, `set`, `del`, `toggle`.
     commands: Vec<(&'static str, String)>,
+    /// Sens du paramètre de `toggle_*` (`Inverted` : 1 = désactivé, état porté par le champ `disabled`).
+    toggle_mode: Option<ToggleMode>,
     rows: BTreeMap<String, Map<String, Value>>,
 }
 
@@ -269,6 +271,7 @@ impl ModelApi {
             body_key: crud.body_key.clone(),
             search: spec.search_command.clone().unwrap_or_default(),
             commands,
+            toggle_mode: crud.toggle.as_ref().map(|t| t.mode),
             rows: BTreeMap::new(),
         });
         self
@@ -519,13 +522,15 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
             }
             Some("toggle") => match c.rows.get_mut(&uuid) {
                 Some(row) => {
-                    let now = row.get("enabled").and_then(Value::as_str) == Some("1");
-                    let target = match args.get(1).map(String::as_str) {
-                        Some("1") => true,
-                        Some("0") => false,
-                        _ => !now,
+                    // Toggle inversé (firewall/d_nat) : paramètre et champ « disabled », 1 = désactivé.
+                    let inverted = c.toggle_mode == Some(ToggleMode::Inverted);
+                    let field = if inverted { "disabled" } else { "enabled" };
+                    let now = (row.get(field).and_then(Value::as_str) == Some("1")) != inverted;
+                    let target = match (c.toggle_mode, args.get(1).map(String::as_str)) {
+                        (Some(ToggleMode::Flip), _) | (_, None) => !now,
+                        (_, Some(bit)) => (bit == "1") != inverted,
                     };
-                    row.insert("enabled".into(), json!(if target { "1" } else { "0" }));
+                    row.insert(field.into(), json!(if target != inverted { "1" } else { "0" }));
                     revision = true;
                     json!({"result": if target { "Enabled" } else { "Disabled" }, "changed": true})
                 }
