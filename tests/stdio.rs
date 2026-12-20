@@ -63,8 +63,9 @@ async fn serves_mcp_over_stdio() {
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_opnsense-mcp"));
     cmd.env_clear();
-    // Windows : sans SystemRoot, l'initialisation de Winsock échoue.
-    for keep in ["SystemRoot", "SYSTEMROOT"] {
+    // Windows : sans SystemRoot, l'initialisation de Winsock échoue. Racines TLS : la sandbox Nix n'a pas /etc/ssl,
+    // seulement SSL_CERT_FILE (cacert) ; sans elles le client HTTP ne se construit pas, même vers http://127.0.0.1.
+    for keep in ["SystemRoot", "SYSTEMROOT", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"] {
         if let Some(v) = std::env::var_os(keep) {
             cmd.env(keep, v);
         }
