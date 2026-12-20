@@ -562,7 +562,8 @@ mod tests {
             ("ipsec/sessions/connect/con1", ActionRisk::Confirm),
             ("ipsec/sessions/disconnect/con1", ActionRisk::Critical),
             ("openvpn/service/stop_service/1", ActionRisk::Critical),
-            ("acmeclient/certificates/sign/u", ActionRisk::Confirm),
+            // validation HTTP/TLS-ALPN : ancre pf puis `filter reload` (RELOADS_FILTER_ACTIONS)
+            ("acmeclient/certificates/sign/u", ActionRisk::Critical),
             ("acmeclient/certificates/revoke/u", ActionRisk::Critical),
             ("acmeclient/service/configtest", ActionRisk::None),
             ("haproxy/service/configtest", ActionRisk::None),

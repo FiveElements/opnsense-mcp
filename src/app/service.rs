@@ -250,6 +250,33 @@ fn query_pairs(body: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// Recherche lue en GET qui ignore la pagination (`searchRecordsetBase` lit `current`/`rowCount` dans le POST
+/// seulement, jeu complet en GET) : plus de lignes que `rowCount` dans la réponse. La page demandée est découpée ici et
+/// signalée (`paging`) ; `api_search` (POST) pagine côté serveur. Réponse inchangée sinon.
+fn page_locally(mut resp: Value, query: &[(String, String)]) -> Value {
+    let param = |k: &str| query.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.parse::<u64>().ok());
+    let (Some(current), Some(count)) = (param("current"), param("rowCount")) else { return resp };
+    let total = read_total(&resp);
+    let Some(o) = resp.as_object_mut() else { return resp };
+    let Some(Value::Array(rows)) = o.get_mut("rows") else { return resp };
+    let n = rows.len() as u64;
+    if n <= count {
+        return resp;
+    }
+    let skip = usize::try_from(current.saturating_sub(1).saturating_mul(count)).unwrap_or(usize::MAX);
+    *rows = rows.iter().skip(skip).take(usize::try_from(count).unwrap_or(usize::MAX)).cloned().collect();
+    o.insert("total".into(), json!(total.unwrap_or(n).max(n)));
+    o.insert("current".into(), json!(current));
+    o.insert("rowCount".into(), json!(count));
+    o.insert(
+        "paging".into(),
+        json!(
+            "pagination ignorée par OPNsense en GET (searchRecordsetBase) : page découpée localement ; api_search pagine côté serveur"
+        ),
+    );
+    resp
+}
+
 /// Filtres d'`api_search` : noms simples, valeurs scalaires ou listes de scalaires, sans écraser la pagination.
 fn check_filters(filters: &Map<String, Value>) -> Result<(), ServiceError> {
     if filters.len() > MAX_FILTERS {
@@ -277,9 +304,6 @@ fn check_filters(filters: &Map<String, Value>) -> Result<(), ServiceError> {
 const MAX_ROWS: u64 = 500;
 /// Âge maximal d'une révision de départ signalée si elle vient d'un autre compte que le MCP.
 const RECENT_REVISION_SECS: f64 = 24.0 * 3600.0;
-/// Lignes demandées par requête de recherche : OPNsense 26.7 sert un corps chunked corrompu au-delà
-/// d'environ 64 Ko (constaté sur filter/search_rule avec rowCount=500), donc on pagine côté serveur par 50.
-const FETCH_CHUNK: u64 = 50;
 /// Colonnes de recherche sans intérêt pour un agent (tri, compteurs), retirées hors `full`.
 const NOISE_PREFIXES: &[&str] = &["sort_", "in_block_", "in_pass_", "out_block_", "out_pass_"];
 /// `eval_*`, `current_items`, `last_updated` : statistiques et état d'exécution des alias (volatils, voir
@@ -567,8 +591,9 @@ impl OpnsenseService {
         Ok(SearchPage { kind: spec.id.as_str(), rows, total, page, rows_per_page, hidden_rows: hidden, truncated })
     }
 
-    /// Lignes `[offset, offset + count)` d'une recherche, chargées par pages serveur de `FETCH_CHUNK`.
-    /// Renvoie aussi le total annoncé par OPNsense.
+    /// Lignes `[offset, offset + count)` d'une recherche, chargées par pages serveur de `count` lignes (50 au plus),
+    /// réduites à 10 puis à 1 sur une page de plus de ~64 Ko (OPNsense 26.7 la sert corrompue :
+    /// [`fingerprint::fetch_range`]). Renvoie aussi le total annoncé par OPNsense.
     async fn fetch_rows(
         &self,
         path: &ApiPath,
@@ -581,7 +606,8 @@ impl OpnsenseService {
     }
 
     /// Comme [`Self::fetch_rows`] ; `get` : pagination en paramètres de requête d'un GET (recherche marquée GET
-    /// seulement par le catalogue, quand OPNsense refuse le POST).
+    /// seulement par le catalogue, quand OPNsense refuse le POST). Un endpoint qui ignore la pagination en GET
+    /// (`searchRecordsetBase` ne lit que le POST) renvoie tout le jeu : il est découpé localement.
     async fn fetch_rows_via(
         &self,
         path: &ApiPath,
@@ -591,41 +617,27 @@ impl OpnsenseService {
         count: u64,
         get: bool,
     ) -> Result<(Vec<Value>, u64), ServiceError> {
-        let mut rows = Vec::new();
-        let mut total = None;
-        let first = offset / FETCH_CHUNK;
-        let last = (offset + count.max(1) - 1) / FETCH_CHUNK;
-        let mut fetched = first * FETCH_CHUNK;
-        for server_page in first..=last {
-            let mut body = json!({
-                "current": server_page + 1,
-                "rowCount": FETCH_CHUNK,
-                "searchPhrase": phrase,
-                "sort": {},
-            });
-            if let Some(o) = body.as_object_mut() {
-                for (k, v) in filters {
-                    o.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-            let resp = if get {
-                self.api.get_query(path, &query_pairs(&body)).await?
-            } else {
-                self.api.post_read(path, Some(&body)).await?
-            };
-            let chunk: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-            let n = chunk.len() as u64;
-            fetched += n;
-            total = total.or_else(|| read_total(&resp));
-            rows.extend(chunk);
-            if n < FETCH_CHUNK || total.is_some_and(|t| fetched >= t) {
-                break;
-            }
+        let mut base = Map::from_iter([("searchPhrase".to_owned(), json!(phrase)), ("sort".to_owned(), json!({}))]);
+        for (k, v) in filters {
+            base.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        let skip = usize::try_from(offset % FETCH_CHUNK).unwrap_or(usize::MAX);
-        let take = usize::try_from(count).unwrap_or(usize::MAX);
-        let total = total.unwrap_or(fetched);
-        Ok((rows.into_iter().skip(skip).take(take).collect(), total))
+        let send = |body: Value| async move {
+            if get {
+                self.api.get_query(path, &query_pairs(&body)).await
+            } else {
+                self.api.post_read(path, Some(&body)).await
+            }
+        };
+        let fetched = fingerprint::fetch_range(send, &base, offset, count).await.map_err(|e| match e {
+            fingerprint::RangeError::Api(e) => ServiceError::Api(e),
+            fingerprint::RangeError::RowTooLarge { position, received } => ServiceError::Unexpected(format!(
+                "{path} : {}",
+                fingerprint::RangeError::row_too_large(position, received)
+            )),
+        })?;
+        let total = fetched.totals.iter().flatten().next().copied();
+        let total = total.unwrap_or(offset.saturating_add(fetched.rows.len() as u64));
+        Ok((fetched.rows, total))
     }
 
     /// Objet par uuid, champs « select » aplatis (sauf `raw`) et secrets masqués.
@@ -669,6 +681,7 @@ impl OpnsenseService {
             return self.firmware_info(&query).await;
         }
         let resp = self.api.get_query(&path, &query).await?;
+        let resp = page_locally(resp, &query);
         if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
             return Ok(self.redactor.redact_config_diff(&resp));
         }
@@ -801,6 +814,8 @@ impl OpnsenseService {
         // virusprot, bogons, __*) refusées pour alias_util, champs d'exécution de commandes refusés dans le corps.
         actions::check_body(&path, body.as_ref()).map_err(ServiceError::InvalidInput)?;
         let ActionPolicy { mut risk, reason, method } = policy;
+        // Action qui recharge aussi pf (Tor, FTP proxy, signature ACME…) : critique (classify), contrôlée comme un apply.
+        let reloads_filter = actions::reloads_filter(&path);
         // alias_util add/delete/flush : effet immédiat sur une table pf ; alias cité par les règles du trafic
         // d'administration : critique (voir plus bas).
         let alias_util = matches!(
@@ -842,6 +857,9 @@ impl OpnsenseService {
         }
         let _guard = self.lock_writes().await?;
         let mut lockout_note = String::new();
+        if reloads_filter {
+            lockout_note = self.filter_reload_guard(&path).await?;
+        }
         if let Some(a) = &alias {
             let (note, admin) = self.alias_lockout(a).await;
             if admin {
@@ -897,12 +915,30 @@ impl OpnsenseService {
         }
         let backup = if risk >= ActionRisk::Confirm { Some(self.backup().await?) } else { None };
         let at = |e: ApiError| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) };
-        let resp = match method {
-            "GET" => self.api.get(&path).await.map_err(at)?,
+        let sent = match method {
+            "GET" => self.api.get(&path).await.map_err(at),
             _ => {
                 let body = body.map(Value::Object);
-                self.api.post(&path, body.as_ref()).await.map_err(at)?
+                self.api.post(&path, body.as_ref()).await.map_err(at)
             }
+        };
+        // pf a pu être rechargé même si l'appel a échoué : sonde de l'API dans tous les cas.
+        let unreachable = if reloads_filter {
+            let mut steps = Steps::new(&NoProgress, PROBE_ATTEMPTS);
+            self.probe_api(&mut steps).await.err()
+        } else {
+            None
+        };
+        let restore = |e: &str| {
+            format!(
+                "API injoignable après {path}, qui recharge pf ({e}) : restaurer si besoin la sauvegarde {} via la console ou la GUI",
+                backup.as_ref().map_or("(aucune)", |b| b.file.as_str())
+            )
+        };
+        let resp = match (sent, &unreachable) {
+            (Err(e), Some(u)) => return Err(ServiceError::Unexpected(format!("{e} ; {}", restore(u)))),
+            (Err(e), None) => return Err(e),
+            (Ok(r), _) => r,
         };
         // Export de certificat : contrôle de sortie (jamais de clé privée), certificat public renvoyé tel quel.
         let response = if overrides::system::is_certificate_export(&path) {
@@ -912,14 +948,38 @@ impl OpnsenseService {
             self.redactor.redact(&resp)
         };
         let response = if is_firmware(&path) { cap_response(response, MAX_RESPONSE_BYTES) } else { response };
-        Ok(ActionOutcome {
-            risk,
-            reason,
-            backup,
-            response,
-            next_step: "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
-            ..base
-        })
+        let next_step = match &unreachable {
+            Some(u) => format!("ATTENTION : {}", restore(u)),
+            None if reloads_filter => "action exécutée ; filtre pf rechargé, API toujours joignable".into(),
+            None => "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
+        };
+        Ok(ActionOutcome { risk, reason, backup, response, next_step, ..base })
+    }
+
+    /// Avant une action qui recharge pf : refus tant que des écritures en attente seraient chargées par ce rechargement
+    /// (cible du pare-feu, ou cible dont l'apply recharge pf : alias, groupes, affectations…), car l'action les
+    /// chargerait sans contrôle de dérive, sans analyse de leurs règles ni rollback ; puis contrôle anti-lockout de la
+    /// configuration courante (avertissement ajouté à la confirmation, refus si l'accès serait certainement coupé).
+    async fn filter_reload_guard(&self, path: &ApiPath) -> Result<String, ServiceError> {
+        let loaded: Vec<String> = self.changesets(|m| {
+            let mut t: Vec<String> = m
+                .iter()
+                .filter(|(t, c)| {
+                    !c.mutations.is_empty()
+                        && (t.as_str() == FILTER_TARGET || c.mutations.iter().any(|mu| mu.spec.reloads_filter()))
+                })
+                .map(|(t, c)| format!("{t} ({} écriture(s))", c.mutations.len()))
+                .collect();
+            t.sort();
+            t
+        });
+        if !loaded.is_empty() {
+            return Err(ServiceError::LockoutRefused(format!(
+                "{path} recharge le filtre pf : il chargerait sans contrôle (ni dérive, ni anti-lockout, ni rollback) les écritures non appliquées de {}. Rien n'a été exécuté : les appliquer d'abord avec apply (contrôle anti-lockout et sonde), ou les défaire (apply avec rollback_pending=true), puis relancer l'action.",
+                loaded.join(", ")
+            )));
+        }
+        self.lockout_guard(&format!("action {path}"), &ApplyReport::default()).await
     }
 
     pub async fn system_status(&self) -> Result<Value, ServiceError> {
@@ -1119,7 +1179,9 @@ impl OpnsenseService {
         let action = op.action.as_str();
         match self.api.post(&op.path, op.body.as_ref()).await {
             Ok(resp) => {
-                if op.action == WriteAction::Delete && resp.get("result").and_then(Value::as_str) == Some("not found") {
+                if op.action == WriteAction::Delete
+                    && matches!(resp.get("result").and_then(Value::as_str), Some("not found" | "not_found"))
+                {
                     return Executed::Failed(ServiceError::NotFound {
                         kind: spec.id.as_str(),
                         uuid: op.uuid.clone().unwrap_or_default(),
@@ -1299,7 +1361,7 @@ impl OpnsenseService {
     async fn is_listed_system_rule(&self, spec: &KindSpec, uuid: &str) -> bool {
         let Some(path) = spec.search_path() else { return false };
         // uuid recherché comme phrase : une page suffit, sans dépasser la limite de taille des réponses.
-        let Ok((rows, _)) = self.fetch_rows(&path, uuid, &Map::new(), 0, FETCH_CHUNK).await else {
+        let Ok((rows, _)) = self.fetch_rows(&path, uuid, &Map::new(), 0, fingerprint::PAGE_SIZES[0]).await else {
             return false;
         };
         rows.iter().any(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid) && is_system_rule(r))
@@ -2333,7 +2395,8 @@ impl OpnsenseService {
         let mut steps = Steps::new(progress, 3 + if probe { PROBE_ATTEMPTS } else { 0 });
         let reference = self.reference(spec);
         // Avant toute question : refus si pf couperait certainement l'accès à l'API, avertissement s'il le peut.
-        let lockout = if filter { self.lockout_guard(spec, &report).await? } else { String::new() };
+        let lockout =
+            if filter { self.lockout_guard(&format!("apply de {}", spec.id), &report).await? } else { String::new() };
         if spec.apply_needs_confirmation {
             let message = self.apply_message(spec, loaded, &report, &lockout);
             self.require_confirmation(confirmer, &message).await?;

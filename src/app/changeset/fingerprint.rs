@@ -1,25 +1,134 @@
 //! Empreinte canonique d'une collection gouvernée : contrôle de dérive entre la première écriture non
 //! appliquée d'une cible et son `apply`.
 //!
-//! Une collection est lue **en entier**, par pages de 50 lignes (au-delà d'environ 64 Ko, OPNsense 26.7 sert
-//! un corps chunked corrompu) ; une lecture incomplète (lignes ≠ `total`, ou `total` absent) est refusée :
+//! Une collection est lue **en entier**, par pages de 50 lignes, réduites à 10 puis à 1 sur une page de plus d'environ
+//! 64 Ko (OPNsense 26.7 la sert corrompue, voir [`fetch_range`]) ; une lecture incomplète (lignes ≠ `total`, ou `total` absent) est refusée :
 //! une liste partielle ressemblerait à une suppression ou masquerait une modification.
 //! Chaque ligne est mise en forme canonique (clés triées à toute profondeur, champs volatils retirés au
 //! premier niveau seulement) puis hachée en SHA-256.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
     app::ServiceError,
     domain::kinds::{CrudVerb, KindSpec},
-    opnsense::{ApiPath, OpnsenseApi},
+    opnsense::{ApiError, ApiPath, OpnsenseApi},
 };
 
-/// Lignes demandées par requête de recherche (bug chunked d'OPNsense au-delà d'environ 64 Ko).
-pub const FETCH_CHUNK: u64 = 50;
+/// Tailles de page serveur (`rowCount`), de la plus grande à la plus petite : OPNsense 26.7 sert corrompue
+/// ([`ApiError::Oversized`]) toute réponse de plus d'environ 64 Ko ; une telle page est relue par pages plus petites
+/// (50, puis 10, puis 1) : un alias de plusieurs milliers d'entrées ne rend plus toute sa collection illisible.
+pub const PAGE_SIZES: [u64; 3] = [50, 10, 1];
+
+/// Taille de page suivante après une réponse trop volumineuse.
+fn smaller(size: u64) -> u64 {
+    PAGE_SIZES.iter().copied().find(|s| *s < size).unwrap_or(1)
+}
+
+/// Lignes lues par [`fetch_range`].
+#[derive(Debug, Default)]
+pub(crate) struct Fetched {
+    pub rows: Vec<Value>,
+    /// `total` annoncé par chaque page lue (`None` : absent de la réponse).
+    pub totals: Vec<Option<u64>>,
+    /// Une page sans `rows` (lecture arrêtée).
+    pub missing_rows: bool,
+}
+
+/// Échec de [`fetch_range`].
+#[derive(Debug)]
+pub(crate) enum RangeError {
+    Api(ApiError),
+    /// Une ligne lue seule (`rowCount` = 1) dépasse encore ~64 Ko : `position` (à partir de 0) dans la recherche.
+    RowTooLarge {
+        position: u64,
+        received: usize,
+    },
+}
+
+impl RangeError {
+    /// Texte de l'échec d'une ligne trop volumineuse.
+    pub fn row_too_large(position: u64, received: usize) -> String {
+        format!(
+            "ligne n° {} de plus de 64 Ko même lue seule (rowCount=1, {received} octets reçus) : OPNsense la sert corrompue, objet illisible par l'API (le réduire depuis la GUI)",
+            position + 1
+        )
+    }
+}
+
+/// Lignes `[offset, offset + count)` d'une recherche paginée (`current`/`rowCount` ajoutés à `base`, envoyé par
+/// `send`). Pages de `count` lignes (50 au plus) : un `rows` demandé petit reste petit côté serveur. Une page
+/// servie corrompue (> ~64 Ko) est relue à la même position par pages plus petites ([`PAGE_SIZES`]), puis la taille
+/// demandée est reprise une fois ce bloc passé ; une ligne trop grosse même seule : [`RangeError::RowTooLarge`].
+///
+/// Un serveur qui ignore la pagination (`searchRecordsetBase` lu en GET : plus de lignes que `rowCount`) renvoie le
+/// jeu complet à chaque page : il est découpé ici, sans relire les pages suivantes (pas de doublons).
+pub(crate) async fn fetch_range<F, Fut>(
+    send: F,
+    base: &Map<String, Value>,
+    offset: u64,
+    count: u64,
+) -> Result<Fetched, RangeError>
+where
+    F: Fn(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, ApiError>>,
+{
+    let end = offset.saturating_add(count);
+    let initial = count.clamp(1, PAGE_SIZES[0]);
+    let mut size = initial;
+    let mut pos = offset;
+    let mut out = Fetched::default();
+    let index = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    while pos < end {
+        let page = pos / size;
+        let start = page * size;
+        let mut body = base.clone();
+        body.insert("current".into(), json!(page + 1));
+        body.insert("rowCount".into(), json!(size));
+        let resp = match send(Value::Object(body)).await {
+            Ok(r) => r,
+            Err(ApiError::Oversized { received, .. }) if size == 1 => {
+                return Err(RangeError::RowTooLarge { position: pos, received });
+            }
+            Err(ApiError::Oversized { .. }) => {
+                size = smaller(size);
+                continue;
+            }
+            Err(e) => return Err(RangeError::Api(e)),
+        };
+        let total = read_total(&resp);
+        let Some(chunk) = resp.get("rows").and_then(Value::as_array) else {
+            out.totals.push(total);
+            out.missing_rows = true;
+            break;
+        };
+        let n = chunk.len() as u64;
+        if n > size {
+            // pagination ignorée : jeu complet depuis la première ligne
+            out.rows = chunk.iter().skip(index(offset)).take(index(count)).cloned().collect();
+            out.totals = vec![Some(total.unwrap_or(n).max(n))];
+            return Ok(out);
+        }
+        out.totals.push(total);
+        out.rows.extend(chunk.iter().skip(index(pos - start)).take(index(end - pos)).cloned());
+        let next = start + n;
+        if n < size || next <= pos || total.is_some_and(|t| next >= t) {
+            break;
+        }
+        pos = next;
+        // bloc trop volumineux passé : retour à la taille demandée, par étapes alignées
+        if size < initial {
+            let up = if size == 1 && initial > PAGE_SIZES[1] { PAGE_SIZES[1] } else { initial };
+            if pos.is_multiple_of(up) {
+                size = up;
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Champ recalculé par OPNsense indépendamment de la configuration (compteurs pf, tailles de tables,
 /// libellés d'affichage, colonnes de tri) : exclu de l'empreinte.
@@ -36,7 +145,8 @@ pub fn read_total(resp: &Value) -> Option<u64> {
     t.as_u64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
-/// Toutes les lignes d'une collection, par pages de [`FETCH_CHUNK`] ; refuse une lecture incomplète.
+/// Toutes les lignes d'une collection, par pages de 50 (réduites sur une page trop volumineuse, voir
+/// [`fetch_range`]) ; refuse une lecture incomplète.
 pub async fn fetch_collection(api: &dyn OpnsenseApi, spec: &'static KindSpec) -> Result<Vec<Value>, ServiceError> {
     if spec.singleton {
         return fetch_settings(api, spec).await;
@@ -70,29 +180,29 @@ pub(crate) async fn fetch_all(
     path: &ApiPath,
 ) -> Result<Vec<Value>, ServiceError> {
     let incomplete = |detail: String| ServiceError::IncompleteListing { kind, detail };
-    let mut rows: Vec<Value> = Vec::new();
-    let mut total: Option<u64> = None;
-    let mut page = 1u64;
-    loop {
-        let body = json!({"current": page, "rowCount": FETCH_CHUNK, "searchPhrase": "", "sort": {}});
-        let resp = api.post_read(path, Some(&body)).await?;
-        let page_total = read_total(&resp).ok_or_else(|| incomplete("total absent de la réponse".into()))?;
-        if *total.get_or_insert(page_total) != page_total {
-            return Err(incomplete("total modifié pendant la lecture".into()));
+    let base = Map::from_iter([("searchPhrase".to_owned(), json!("")), ("sort".to_owned(), json!({}))]);
+    let send = |body: Value| async move { api.post_read(path, Some(&body)).await };
+    let fetched = match fetch_range(send, &base, 0, u64::MAX).await {
+        Ok(f) => f,
+        Err(RangeError::Api(e)) => return Err(e.into()),
+        Err(RangeError::RowTooLarge { position, received }) => {
+            return Err(incomplete(RangeError::row_too_large(position, received)));
         }
-        let chunk = resp.get("rows").and_then(Value::as_array).ok_or_else(|| incomplete("rows absent".into()))?;
-        rows.extend(chunk.iter().cloned());
-        let read = rows.len() as u64;
-        if read >= page_total || (chunk.len() as u64) < FETCH_CHUNK {
-            break;
-        }
-        page += 1;
+    };
+    if fetched.missing_rows {
+        return Err(incomplete("rows absent".into()));
     }
-    let total = total.unwrap_or_default();
-    if rows.len() as u64 != total {
-        return Err(incomplete(format!("{} lignes lues sur {total} annoncées", rows.len())));
+    if fetched.totals.iter().any(Option::is_none) {
+        return Err(incomplete("total absent de la réponse".into()));
     }
-    Ok(rows)
+    let total = fetched.totals.first().copied().flatten().unwrap_or_default();
+    if fetched.totals.iter().any(|t| *t != Some(total)) {
+        return Err(incomplete("total modifié pendant la lecture".into()));
+    }
+    if fetched.rows.len() as u64 != total {
+        return Err(incomplete(format!("{} lignes lues sur {total} annoncées", fetched.rows.len())));
+    }
+    Ok(fetched.rows)
 }
 
 /// Forme canonique d'une ligne : clés triées partout, champs volatils retirés au premier niveau seulement
@@ -316,5 +426,90 @@ mod tests {
         assert!(drift("k", &baseline, &now, &exp).is_empty());
         let two = snap(json!([{"uuid": "x"}, {"uuid": "y"}]));
         assert_eq!(drift("k", &baseline, &two, &exp).len(), 1);
+    }
+
+    /// Recherche simulée : `n` lignes ; une page de plus d'une ligne qui contient `big` dépasse 64 Ko, la ligne
+    /// `huge` la dépasse même seule ; `ignore_paging` : jeu complet à chaque page (`searchRecordsetBase` en GET).
+    struct Pager {
+        n: u64,
+        big: Option<u64>,
+        huge: Option<u64>,
+        ignore_paging: bool,
+        calls: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl Pager {
+        fn new(n: u64) -> Self {
+            Pager { n, big: None, huge: None, ignore_paging: false, calls: Default::default() }
+        }
+        fn answer(&self, body: &Value) -> Result<Value, ApiError> {
+            let (current, size) = (body["current"].as_u64().unwrap(), body["rowCount"].as_u64().unwrap());
+            self.calls.lock().unwrap().push((current, size));
+            let row = |i: u64| json!({"uuid": format!("u{i}")});
+            if self.ignore_paging {
+                return Ok(json!({"rows": (0..self.n).map(row).collect::<Vec<_>>(), "total": self.n}));
+            }
+            let start = (current - 1) * size;
+            let page: Vec<u64> = (start..(start + size).min(self.n)).collect();
+            let oversized = page.iter().any(|i| Some(*i) == self.huge)
+                || (page.len() > 1 && page.iter().any(|i| Some(*i) == self.big));
+            if oversized {
+                return Err(ApiError::Oversized { received: 65_536, detail: "error decoding response body".into() });
+            }
+            Ok(json!({"rows": page.into_iter().map(row).collect::<Vec<_>>(), "total": self.n}))
+        }
+        async fn range(&self, offset: u64, count: u64) -> Result<Fetched, RangeError> {
+            fetch_range(|b: Value| async move { self.answer(&b) }, &Map::new(), offset, count).await
+        }
+    }
+
+    fn ids(rows: &[Value]) -> Vec<u64> {
+        rows.iter().map(|r| r["uuid"].as_str().unwrap()[1..].parse().unwrap()).collect()
+    }
+
+    /// H1 : une page de plus de 64 Ko est relue par pages de 10 puis de 1, puis la lecture reprend par 50.
+    #[tokio::test]
+    async fn oversized_pages_are_reread_with_smaller_pages() {
+        let pager = Pager { big: Some(57), ..Pager::new(120) };
+        let got = pager.range(0, u64::MAX).await.unwrap();
+        assert_eq!(ids(&got.rows), (0..120).collect::<Vec<_>>());
+        assert!(got.totals.iter().all(|t| *t == Some(120)));
+        let calls = pager.calls.lock().unwrap().clone();
+        let mut expected = vec![(1, 50), (2, 50), (6, 10)];
+        expected.extend((51..=60).map(|c| (c, 1)));
+        expected.extend([(7, 10), (8, 10), (9, 10), (10, 10), (3, 50)]);
+        assert_eq!(calls, expected);
+    }
+
+    /// Le nombre de lignes demandé est la taille de page envoyée au serveur.
+    #[tokio::test]
+    async fn requested_rows_set_the_server_page_size() {
+        let pager = Pager::new(120);
+        let got = pager.range(20, 10).await.unwrap();
+        assert_eq!(ids(&got.rows), (20..30).collect::<Vec<_>>());
+        assert_eq!(pager.calls.lock().unwrap().clone(), [(3, 10)]);
+        // position non alignée : page englobante puis découpage local
+        let pager = Pager::new(120);
+        assert_eq!(ids(&pager.range(5, 10).await.unwrap().rows), (5..15).collect::<Vec<_>>());
+        assert_eq!(pager.calls.lock().unwrap().clone(), [(1, 10), (2, 10)]);
+    }
+
+    /// Une ligne trop grosse même seule : erreur dédiée (position), pas de boucle.
+    #[tokio::test]
+    async fn a_single_oversized_row_is_reported() {
+        let pager = Pager { huge: Some(3), ..Pager::new(20) };
+        let err = pager.range(0, u64::MAX).await.unwrap_err();
+        assert!(matches!(err, RangeError::RowTooLarge { position: 3, .. }), "{err:?}");
+        assert!(RangeError::row_too_large(3, 65_536).contains("ligne n° 4"));
+    }
+
+    /// Pagination ignorée par le serveur : jeu complet découpé localement, sans doublons ni pages suivantes.
+    #[tokio::test]
+    async fn ignored_paging_is_sliced_locally() {
+        let pager = Pager { ignore_paging: true, ..Pager::new(120) };
+        let got = pager.range(50, 10).await.unwrap();
+        assert_eq!(ids(&got.rows), (50..60).collect::<Vec<_>>());
+        assert_eq!(got.totals, [Some(120)]);
+        assert_eq!(pager.calls.lock().unwrap().len(), 1);
     }
 }

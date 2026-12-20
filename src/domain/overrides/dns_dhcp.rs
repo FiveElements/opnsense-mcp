@@ -212,7 +212,7 @@ pub const RULES: &[Rule] = &[
     rule(
         "kea/*/set",
         ActionRisk::Confirm,
-        "réglages généraux Kea (interfaces servies, HA, durées de bail) : actif après apply(kind=\"kea.subnet\")",
+        "réglages généraux Kea (interfaces servies, HA, durées de bail ; sous-réseaux, réservations, pairs HA : refusés, passer par leur kind) : actif après apply(kind=\"kea.subnet\")",
     ),
     rule(
         "dnsmasq/settings/upload_hosts",
@@ -223,7 +223,7 @@ pub const RULES: &[Rule] = &[
     rule(
         "dnsmasq/settings/set",
         ActionRisk::Confirm,
-        "réglages généraux dnsmasq (interfaces, port 53 partagé avec Unbound) : actif après apply",
+        "réglages généraux dnsmasq (interfaces, port 53 partagé avec Unbound ; hôtes, plages, options : refusés, passer par leur kind) : actif après apply",
     ),
     rule(
         "unbound/settings/upload_host_overrides",
@@ -235,7 +235,11 @@ pub const RULES: &[Rule] = &[
         ActionRisk::Forbidden,
         "export CSV (pas du JSON) : lire par search",
     ),
-    rule("unbound/settings/set", ActionRisk::Confirm, "réglages généraux Unbound (actifs après reconfigure_general)"),
+    rule(
+        "unbound/settings/set",
+        ActionRisk::Confirm,
+        "réglages généraux Unbound (overrides, ACL, DoT, DNSBL : refusés, passer par leur kind ; actifs après reconfigure_general)",
+    ),
 ];
 
 #[cfg(test)]

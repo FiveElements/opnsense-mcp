@@ -132,6 +132,23 @@ pub const RELOADS_FILTER_APPLY: &[&str] = &[
     "routing/group_settings/reconfigure",
 ];
 
+/// Actions (outil `action`, hors apply des kinds) qui rechargent aussi le filtre pf, vérifiées dans le source
+/// d'OPNsense 26.7.11 : Tor `start`/`restart` (`configdRun('filter reload')`), FTP proxy `reload` (`callBackend('reload')`
+/// → `filter reload`), signature ACME (validations HTTP et TLS-ALPN : `pfctl -f` d'une ancre puis `filter reload` au
+/// nettoyage), CrowdSec `reconfigure` (`reconfigure.sh` → `configctl filter reload`), WireGuard `start`/`restart`
+/// (`wg-service-control.php` : rechargement si une instance est recréée). Les écritures pare-feu en attente y seraient
+/// chargées sans contrôle : action critique, refusée tant qu'elles existent, contrôle anti-lockout et sonde de l'API.
+pub const RELOADS_FILTER_ACTIONS: &[&str] = &[
+    "tor/service/start",
+    "tor/service/restart",
+    "ftpproxy/service/reload",
+    "acmeclient/certificates/sign",
+    "acmeclient/service/signallcerts",
+    "crowdsec/service/reconfigure",
+    "wireguard/service/start",
+    "wireguard/service/restart",
+];
+
 /// Kinds générés retirés du registre.
 pub const DENIED_KINDS: &[&str] = &[
     // jetons d'API Telegraf : le type ne porte qu'un secret

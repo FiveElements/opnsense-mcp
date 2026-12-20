@@ -11,9 +11,9 @@
 //! certitude ou si la configuration a changé hors du MCP (dérive, révision d'un autre compte).
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::{KindSpec, MAX_ROWS, OpnsenseService, sanitize};
+use super::{MAX_ROWS, OpnsenseService, sanitize};
 use crate::{
     app::{
         ServiceError,
@@ -100,6 +100,20 @@ const MAX_LISTED: usize = 5;
 /// Longueur maximale d'une règle citée.
 const MAX_LINE: usize = 200;
 
+/// États pf lus au plus pour les connexions d'administration.
+const MAX_ADMIN_STATES: u64 = 500;
+
+/// Filtre `searchPhrase` de `diagnostics/firewall/query_states` sur l'adresse **et** le port de l'API
+/// (`states.py::split_filter_clauses` : `ip:port`, `[v6]:port`). Une adresse seule retient tous les états où elle
+/// apparaît (DNS, NTP, DHCP vers le pare-feu…), dans un ordre quelconque : la connexion d'administration pouvait
+/// manquer dans les lignes lues.
+fn state_filter(ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(a) => format!("{a}:{port}"),
+        std::net::IpAddr::V6(a) => format!("[{a}]:{port}"),
+    }
+}
+
 /// Délai de résolution du nom d'hôte de l'API.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -132,11 +146,12 @@ impl OpnsenseService {
         (total <= rows.len() as u64).then_some(rows)
     }
 
-    /// États pf vers l'adresse de l'API (connexions d'administration en cours).
-    async fn admin_states(&self, ip: std::net::IpAddr) -> Option<Vec<Value>> {
-        let body = json!({ "current": 1, "rowCount": 200, "searchPhrase": ip.to_string() });
-        let v = self.api.post_read(&ApiPath::new("diagnostics", "firewall", "query_states"), Some(&body)).await.ok()?;
-        v.get("rows").and_then(Value::as_array).cloned()
+    /// États pf vers l'adresse et le port de l'API (connexions d'administration en cours), par pages de 50 (réduites
+    /// sur une réponse de plus de ~64 Ko), [`MAX_ADMIN_STATES`] au plus.
+    async fn admin_states(&self, ip: std::net::IpAddr, port: u16) -> Option<Vec<Value>> {
+        let path = ApiPath::new("diagnostics", "firewall", "query_states");
+        let (rows, _) = self.fetch_rows(&path, &state_filter(ip, port), &Map::new(), 0, MAX_ADMIN_STATES).await.ok()?;
+        Some(rows)
     }
 
     /// Lit tout ce que l'analyse anti-lockout utilise. `None` : l'URL de l'API est inconnue (pas de contrôle).
@@ -165,7 +180,7 @@ impl OpnsenseService {
             self.lockout_rows("firewall.group.item"),
             async {
                 match ip {
-                    Some(ip) => self.admin_states(ip).await,
+                    Some(ip) => self.admin_states(ip, port).await,
                     None => None,
                 }
             },
@@ -228,15 +243,12 @@ impl OpnsenseService {
         Some(LockoutView { target, filter, d_nat, one_to_one, gaps })
     }
 
-    /// Avertissement à ajouter à la confirmation d'un apply qui recharge pf (vide si rien n'est suspect).
+    /// Avertissement à ajouter à la confirmation d'un apply (ou d'une action) qui recharge pf (vide si rien n'est
+    /// suspect) ; `what` : opération nommée dans un refus (« apply de firewall.filter.rule »).
     /// `Err(LockoutRefused)` si les écritures en attente couperaient **certainement** l'accès à l'API (ou si l'état de
     /// départ est inconnu) : rien n'est demandé ni appliqué. Un blocage déjà présent avant elles, hors du chemin du
     /// MCP, n'est qu'un avertissement.
-    pub(super) async fn lockout_guard(
-        &self,
-        spec: &'static KindSpec,
-        report: &ApplyReport,
-    ) -> Result<String, ServiceError> {
+    pub(super) async fn lockout_guard(&self, what: &str, report: &ApplyReport) -> Result<String, ServiceError> {
         let Some(view) = self.lockout_view().await else { return Ok(String::new()) };
         let target = &view.target;
         // Configuration changée hors du MCP depuis sa première écriture : état de départ inconnu.
@@ -263,8 +275,7 @@ impl OpnsenseService {
                 ""
             };
             return Err(ServiceError::LockoutRefused(format!(
-                "apply de {} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}){origin} : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
-                spec.id,
+                "{what} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}){origin} : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
                 listed(&refused)
             )));
         }
@@ -334,6 +345,13 @@ mod tests {
 
     fn uuids(rows: &[Value]) -> Vec<&str> {
         rows.iter().filter_map(|r| r.get("uuid").and_then(Value::as_str)).collect()
+    }
+
+    /// M2 : le filtre des états porte sur l'adresse et le port de l'API (forme lue par states.py).
+    #[test]
+    fn admin_states_filter_on_address_and_port() {
+        assert_eq!(state_filter("192.0.2.1".parse().unwrap(), 443), "192.0.2.1:443");
+        assert_eq!(state_filter("2001:db8::1".parse().unwrap(), 8443), "[2001:db8::1]:8443");
     }
 
     #[test]
