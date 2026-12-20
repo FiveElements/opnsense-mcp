@@ -80,7 +80,8 @@ impl FakeApi {
     }
     /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
     pub fn from_source(mut self, source: &str) -> Self {
-        self.source = source.parse().ok();
+        // Une coquille ferait passer le test par le chemin « source inconnue » sans le dire.
+        self.source = Some(source.parse().expect("adresse source de test invalide"));
         self
     }
     pub fn on(self, path: &str, response: Value) -> Self {
@@ -254,7 +255,8 @@ impl ModelApi {
     }
     /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
     pub fn from_source(mut self, source: &str) -> Self {
-        self.source = source.parse().ok();
+        // Une coquille ferait passer le test par le chemin « source inconnue » sans le dire.
+        self.source = Some(source.parse().expect("adresse source de test invalide"));
         self
     }
 

@@ -3,6 +3,28 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## Unreleased
+
+### Corrections
+
+- **Sécurité : socket Unix sans fenêtre d'accès.** Le socket était créé avec le mode du umask puis passé en 0660 :
+  entre les deux, un autre compte local pouvait s'y connecter. Il est désormais créé dans un répertoire privé (0700)
+  voisin, mis en 0660, puis renommé de façon atomique. Un chemin trop long pour `sun_path` (répertoire parent de plus
+  de 91 octets sous Linux, 87 sous macOS) est refusé avec un message explicite.
+- **Sécurité : plus de tâche MCP hors session en HTTP.** Une tâche créée en HTTP sans session (2026-07-28) était
+  consultable, confirmable et annulable par tout porteur du jeton. Ces requêtes s'exécutent maintenant hors tâche
+  (confirmation MRTR dans la requête) ; une tâche stdio n'est plus accessible depuis une session HTTP.
+- **Sécurité : HTTP en clair limité aux IP de boucle locale littérales.** `http://localhost` était accepté alors que
+  la résolution du nom dépend du système (fichier hosts, résolveur) ; seuls `127.0.0.0/8` et `[::1]` le sont.
+- **Sécurité : fichiers secrets sous Windows.** L'ACL n'étant pas vérifiable sans code `unsafe` ni dépendance Win32,
+  chaque lecture de la clé API ou du jeton avertit et propose la commande `icacls` qui réserve le fichier au compte
+  du service (documenté dans le README).
+- **NixOS : `extraEnvironment` ne contourne plus les options du module.** Une assertion refuse les variables posées
+  par le module ou secrètes (`OPNSENSE_SKIP_CONFIRMATION`, `OPNSENSE_INSECURE`, `MCP_BIND`, `OPNSENSE_API_SECRET`,
+  `MCP_HTTP_TOKEN`…), qui passaient outre les gardes et leurs avertissements ou mettaient un secret dans le store.
+- **Tests : `from_source` des faux refuse une adresse invalide** au lieu de basculer silencieusement sur le chemin
+  « source inconnue ».
+
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 
 ### Corrections
