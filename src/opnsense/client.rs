@@ -77,15 +77,20 @@ pub const CHUNKED_BUG_BYTES: usize = 60 * 1024;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// Durée maximale de garde d'une connexion inactive dans le pool. Inférieure au keep-alive du serveur (lighttpd de la
 /// WebGUI : 5 s par défaut) : réutiliser une connexion qu'OPNsense vient de fermer donnait `error sending request`
-/// (environ 2 écritures sur 15), d'issue inconnue pour un POST d'écriture.
+/// (environ 2 écritures sur 15), d'issue inconnue pour un POST d'écriture. Ne sert plus qu'aux lectures : les écritures
+/// partent toujours sur une connexion neuve (voir `HttpClient::send`).
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Client HTTP réel (reqwest + rustls, authentification Basic).
 #[derive(Clone)]
 pub struct HttpClient {
+    /// Client à pool de connexions (keep-alive) : lectures (GET, recherches).
     http: reqwest::Client,
-    /// Client sans pool de connexions (`Connection: close`) : sondes après rechargement du pare-feu.
+    /// Client sans pool de connexions (`Connection: close`) : POST d'écriture (apply et reconfigure compris), sondes
+    /// après rechargement du pare-feu, nouvel essai d'une lecture.
     fresh: reqwest::Client,
+    /// Délai maximal d'une requête (`OPNSENSE_TIMEOUT_SECS`), cité quand il est dépassé.
+    timeout: Duration,
     base: String,
     /// Hôte et port de `OPNSENSE_URL`.
     endpoint: Option<(String, u16)>,
@@ -134,6 +139,7 @@ impl HttpClient {
         Ok(Self {
             http,
             fresh,
+            timeout: opts.timeout,
             base: format!("{}/api", opts.base_url.trim_end_matches('/')),
             endpoint,
             proxied: proxy_configured(|k| std::env::var_os(k)),
@@ -193,7 +199,9 @@ impl HttpClient {
     /// Envoie la requête construite par `build` avec le client donné. Une lecture (`retry` : GET, recherche) dont
     /// l'envoi échoue (connexion impossible, ou connexion keep-alive fermée par OPNsense pendant l'échange) est
     /// retentée une fois, sur une connexion neuve (client sans pool) : une lecture est sans effet de bord. Jamais
-    /// une écriture (`retry` faux) : elle a pu être enregistrée, son issue est vérifiée par relecture.
+    /// une écriture (`retry` faux) : elle a pu être enregistrée, son issue est vérifiée par relecture. Une écriture
+    /// part toujours sur une connexion neuve (`Connection: close`) : une connexion keep-alive réutilisée au moment où
+    /// lighttpd la ferme ferait échouer son envoi (`error sending request`, issue inconnue), sans nouvel essai possible.
     async fn send(
         &self,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
@@ -203,7 +211,8 @@ impl HttpClient {
         tracing::debug!(%path, "appel API OPNsense");
         let attempt =
             |client: &reqwest::Client| build(client).basic_auth(self.key.expose(), Some(self.secret.expose())).send();
-        let resp = match attempt(&self.http).await {
+        let first = if retry { &self.http } else { &self.fresh };
+        let resp = match attempt(first).await {
             Err(e) if retry && retryable_read(&e) => {
                 tracing::debug!(%path, "échec d'envoi d'une lecture, nouvel essai sur une connexion neuve");
                 tokio::time::sleep(RETRY_DELAY).await;
@@ -211,7 +220,7 @@ impl HttpClient {
             }
             other => other,
         }
-        .map_err(classify)?;
+        .map_err(|e| classify(e, self.timeout))?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ApiError::Unauthorized(status.as_u16()));
@@ -223,7 +232,7 @@ impl HttpClient {
             });
         }
         if !status.is_success() {
-            let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
+            let body = read_limited(resp, 64 * 1024, self.timeout).await.unwrap_or_default();
             return Err(ApiError::Http {
                 status: status.as_u16(),
                 message: error_message(&String::from_utf8_lossy(&body)),
@@ -242,7 +251,7 @@ impl HttpClient {
         check: bool,
     ) -> Result<Value, ApiError> {
         let resp = self.send(build, path, retry).await?;
-        let bytes = read_limited(resp, MAX_JSON_BYTES).await?;
+        let bytes = read_limited(resp, MAX_JSON_BYTES, self.timeout).await?;
         let value: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
             Value::Null
         } else {
@@ -261,11 +270,40 @@ fn retryable_read(e: &reqwest::Error) -> bool {
     e.is_connect() || (e.is_request() && !e.is_timeout())
 }
 
+/// Texte d'une erreur reqwest pour l'agent : sans l'URL, suivi de ses causes (`error sending request` seul ne dit
+/// ni si la connexion a été fermée ni si le délai est dépassé) et, pour un délai dépassé, du délai configuré.
+fn describe(e: reqwest::Error, timeout: Duration) -> String {
+    let timed_out = e.is_timeout();
+    let mut causes: Vec<String> = Vec::new();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        let text = s.to_string();
+        if !text.is_empty() && !causes.contains(&text) {
+            causes.push(text);
+        }
+        source = s.source();
+    }
+    let mut text = e.without_url().to_string();
+    for cause in causes {
+        text.push_str(" : ");
+        text.push_str(&cause);
+    }
+    let mut text = truncate_chars(&text, MAX_ERROR_CHARS);
+    if timed_out {
+        text.push_str(&format!(
+            " (délai de {} s dépassé, OPNSENSE_TIMEOUT_SECS : à relever, 300 s au plus, si OPNsense est lent à répondre, \
+             par exemple pour un reconfigure long)",
+            timeout.as_secs()
+        ));
+    }
+    text
+}
+
 /// Classe une erreur reqwest : connexion impossible (rien n'est parti), requête mal construite,
 /// ou échange interrompu après envoi (issue inconnue pour une écriture).
-fn classify(e: reqwest::Error) -> ApiError {
+fn classify(e: reqwest::Error, timeout: Duration) -> ApiError {
     let (connect, builder) = (e.is_connect(), e.is_builder());
-    let text = e.without_url().to_string();
+    let text = describe(e, timeout);
     if connect {
         ApiError::Connect(text)
     } else if builder {
@@ -291,7 +329,7 @@ fn body_error(received: usize, timeout: bool, decode: bool, detail: String) -> A
 }
 
 /// Lit le corps en refusant de dépasser `limit` octets (protège la mémoire et le contexte de l'agent).
-async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ApiError> {
+async fn read_limited(mut resp: reqwest::Response, limit: usize, timeout: Duration) -> Result<Vec<u8>, ApiError> {
     let too_big = || ApiError::Decode(format!("réponse trop volumineuse (plus de {} Kio)", limit / 1024));
     if resp.content_length().is_some_and(|n| n > limit as u64) {
         return Err(too_big());
@@ -302,8 +340,8 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(e) => {
-                let (timeout, decode) = (e.is_timeout(), e.is_decode());
-                return Err(body_error(buf.len(), timeout, decode, e.without_url().to_string()));
+                let (timed_out, decode) = (e.is_timeout(), e.is_decode());
+                return Err(body_error(buf.len(), timed_out, decode, describe(e, timeout)));
             }
         };
         if buf.len() + chunk.len() > limit {
@@ -415,7 +453,8 @@ impl OpnsenseApi for HttpClient {
     }
 
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
-        // OPNsense attend un corps JSON (éventuellement vide) sur les POST. Jamais retenté (écriture possible).
+        // OPNsense attend un corps JSON (éventuellement vide) sur les POST. Jamais retenté (écriture possible), toujours
+        // sur une connexion neuve (voir `send`).
         let empty = Value::Object(Default::default());
         let body = body.unwrap_or(&empty);
         let url = self.url(path);
@@ -433,7 +472,7 @@ impl OpnsenseApi for HttpClient {
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         let url = self.url(path);
         let resp = self.send(|c| c.get(&url), path, true).await?;
-        read_limited(resp, MAX_DOWNLOAD_BYTES).await
+        read_limited(resp, MAX_DOWNLOAD_BYTES, self.timeout).await
     }
 
     async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
@@ -640,7 +679,7 @@ mod tests {
     }
 
     /// Non-régression du keep-alive : une connexion inactive au-delà de la garde du pool n'est pas réutilisée, et
-    /// l'écriture suivante (jamais retentée) part sur une connexion neuve.
+    /// l'écriture suivante (jamais retentée) part sur une connexion neuve, fermée après la réponse.
     #[tokio::test]
     async fn stale_pooled_connection_is_not_reused_for_a_write() {
         let (url, count, served) = closes_idle_connections(Duration::from_millis(400));
@@ -652,28 +691,92 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(700)).await;
         client.post(&ApiPath::new("firewall", "alias", "add_item"), None).await.unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "écriture sur une connexion neuve");
-        assert_eq!(*served.lock().unwrap(), vec![(0, false), (0, false), (1, false)]);
+        assert_eq!(*served.lock().unwrap(), vec![(0, false), (0, false), (1, true)]);
     }
 
-    /// Témoin du test précédent (il n'est pas vacant) : sans garde courte, la connexion périmée est réutilisée.
-    /// L'écriture revient `indeterminate` sans nouvel essai ; la lecture est retentée une fois sur le client `fresh`
-    /// (`Connection: close`), seul à ouvrir une connexion neuve.
+    /// Même sans garde courte du pool (connexion keep-alive périmée encore dans le pool, la course réelle quand
+    /// lighttpd ferme une connexion juste avant sa réutilisation) : l'écriture part sur une connexion neuve
+    /// (`Connection: close`) et aboutit, au lieu de revenir `indeterminate` (`error sending request`, session de
+    /// tests v0.3.2 : apply de kea/service/reconfigure). La lecture, elle, est retentée une fois sur le client `fresh`.
     #[tokio::test]
-    async fn stale_pooled_connection_breaks_writes_and_reads_retry_on_the_fresh_client() {
+    async fn writes_never_use_a_pooled_connection_and_reads_retry_on_the_fresh_client() {
         let (url, count, served) = closes_idle_connections(Duration::from_millis(400));
         let client = client_with_idle(url, Duration::from_secs(60));
         let path = ApiPath::new("core", "system", "status");
         client.get(&path).await.unwrap();
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let err = client.post(&ApiPath::new("firewall", "alias", "add_item"), None).await.unwrap_err();
-        assert!(err.is_indeterminate(), "{err:?}");
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "écriture jamais retentée");
+        let apply = ApiPath::new("kea", "service", "reconfigure");
+        assert_eq!(client.post(&apply, None).await.unwrap(), serde_json::json!({}));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "écriture sur une connexion neuve");
+        assert_eq!(served.lock().unwrap().last(), Some(&(1, true)));
+        // une connexion vivante dans le pool n'est pas utilisée non plus par une écriture
+        client.post(&apply, None).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3, "une connexion neuve par écriture");
 
+        // la connexion de la première lecture est périmée : nouvel essai sur une connexion neuve
+        client.get(&path).await.unwrap();
+        assert_eq!(served.lock().unwrap().last(), Some(&(3, true)));
         client.get(&path).await.unwrap();
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(client.get(&path).await.unwrap(), serde_json::json!({}));
         let served = served.lock().unwrap().clone();
         assert_eq!(served.last(), Some(&(count.load(std::sync::atomic::Ordering::SeqCst) - 1, true)), "{served:?}");
+    }
+
+    /// Serveur qui répond après `delay` (reconfigure long d'OPNsense) ; ferme la connexion après la réponse.
+    fn slow_server(delay: Duration) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let (mut length, mut line) = (0usize, String::new());
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    std::thread::sleep(delay);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Un POST plus long que la garde du pool aboutit : la garde ne s'applique qu'aux connexions inactives.
+    #[tokio::test]
+    async fn slow_write_outlives_the_pool_idle_timeout() {
+        let client = client_with_idle(slow_server(Duration::from_millis(600)), Duration::from_millis(100));
+        let out = client.post(&ApiPath::new("kea", "service", "reconfigure"), None).await.unwrap();
+        assert_eq!(out, serde_json::json!({"status": "ok"}));
+    }
+
+    /// Délai dépassé : issue inconnue, et le message le dit (délai configuré, variable à relever) au lieu du seul
+    /// `error sending request` de reqwest.
+    #[tokio::test]
+    async fn timeout_is_spelled_out_in_the_error() {
+        let base_url = slow_server(Duration::from_millis(2500));
+        let client =
+            HttpClient::new(HttpClientOptions { base_url, timeout: Duration::from_secs(1), ..opts() }).unwrap();
+        let err = client.post(&ApiPath::new("unbound", "service", "reconfigure"), None).await.unwrap_err();
+        assert!(err.is_indeterminate(), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("délai de 1 s dépassé") && text.contains("OPNSENSE_TIMEOUT_SECS"), "{text}");
+        assert!(!text.contains("127.0.0.1"), "sans l'URL : {text}");
     }
 
     /// Écriture dont l'envoi échoue : jamais retentée, issue inconnue (vérifiée par relecture plus haut).

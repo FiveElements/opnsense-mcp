@@ -1237,3 +1237,51 @@ async fn generated_config_returned_by_an_action_is_redacted() {
     );
     assert!(human.asked()[0].contains("mots de passe et clés y sont masqués"), "{:?}", human.asked());
 }
+
+/// `firewall/alias/reconfigure` = `filter reload skip_alias` + rechargement des tables (source OPNsense 26.7.11) : un
+/// apply des alias charge aussi les règles et NAT en attente ; le compte rendu le dit (loaded_targets), ferme leur
+/// changeset, et le détail précise que le filtre entier a été rechargé (pas d'apply(firewall.rule) à faire ensuite).
+#[tokio::test]
+async fn alias_apply_loads_and_reports_pending_rules_and_nat() {
+    let rule = KindId::of("firewall.rule").spec();
+    let model = ModelApi::new()
+        .at("192.168.1.1", 443)
+        .collection(rule)
+        .collection(KindId::of("firewall.alias").spec())
+        .collection(KindId::of("firewall.group.item").spec())
+        .collection(KindId::of("firewall.d_nat").spec())
+        .collection(KindId::of("firewall.one_to_one").spec())
+        .on(
+            "interfaces/overview/interfaces_info",
+            json!({"rows": [{"identifier": "lan", "addr4": "192.168.1.1/24"}], "total": 1}),
+        )
+        .on("firewall/alias/reconfigure", json!({"status": "ok"}))
+        .on("core/system/status", json!({"status": "ok"}));
+    let model = Arc::new(model);
+    let svc = OpnsenseService::new(
+        model.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let pass = json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+        "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "description": "autorise lan"});
+    svc.create(KindId::of("firewall.rule"), obj(pass), false, &yes()).await.unwrap();
+    let alias = json!({"enabled": "1", "name": "WEB", "type": "port", "content": "8080", "description": "ports web"});
+    svc.create(KindId::of("firewall.alias"), obj(alias), false, &yes()).await.unwrap();
+    let human = yes();
+    let out = svc.apply(KindId::of("firewall.alias"), &human).await.unwrap();
+    assert_eq!(out.status, "applied");
+    let asked = &human.asked()[0];
+    assert!(asked.contains("[firewall/filter/apply] créer firewall.filter.rule"), "{asked}");
+    assert_eq!(out.report.loaded_targets.len(), 1, "{:?}", out.report);
+    assert_eq!(out.report.loaded_targets[0].target, "firewall/filter/apply");
+    assert!(out.report.pending_targets.is_empty(), "{:?}", out.report.pending_targets);
+    let err = svc.rollback_pending(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("aucune écriture non appliquée"), "{err}");
+    assert!(model.posts().iter().all(|p| p != "firewall/filter/apply"), "un seul rechargement");
+    assert!(
+        out.detail.contains("filtre pf entier rechargé") && out.detail.contains("aucun apply(firewall.rule)"),
+        "{}",
+        out.detail
+    );
+}
