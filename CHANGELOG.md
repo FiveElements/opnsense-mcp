@@ -5,6 +5,29 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ## Unreleased
 
+### Fonctionnalités
+
+- **Lot d'écritures confirmé une fois** (outil `batch`) : 1 à 50 `create`, `update`, `delete` ou `toggle` d'une même
+  cible d'apply (ou pare-feu + alias/groupes), une seule question qui liste chaque opération (avant → après, valeurs
+  en entier, secrets masqués) et l'empreinte du contenu exact ; mêmes contrôles que les outils unitaires ; objets
+  relus avant écriture ; si une opération échoue, les écritures du lot sont défaites (`batch_failed`), celles d'avant
+  le lot restent en attente. En MRTR, un objet modifié entre les deux tours invalide l'accord.
+- **Skills MCP** (SEP-2640, `io.modelcontextprotocol/skills`) : `firewall-change`, `port-forward`, `dns-dhcp-host` et
+  `wireguard-peer`, une page chacun, chargés à la demande (`skills/list`, `skills/get`, `skill://<nom>/SKILL.md`) ;
+  repli en resources et en prompts du même nom pour les clients sans l'extension ; une ligne dans les instructions.
+
+### Corrections
+
+- **Confirmations** : le formulaire n'a plus de champ ; *Accepter* vaut accord, *Refuser* ou *Annuler* refus
+  (élicitation, MRTR et tâches). Le booléen requis `confirm` s'affichait en champ texte « not set » dans Claude Code
+  et un Accepter sans le remplir valait refus, d'où une question reposée en boucle.
+
+### Changements
+
+- Prompts recoupant les skills retirés : `open-port` (→ `port-forward`), `publish-service` et `dns-override`
+  (→ `dns-dhcp-host`) ; `wireguard-peer` sert désormais le skill (argument `request` facultatif au lieu de `name`,
+  `server` et `tunnel_address` obligatoires).
+
 ### Intégration continue
 
 - **CI sur la PR de release sans secret** : la PR de release-please, ouverte avec `GITHUB_TOKEN`, ne déclenchait pas

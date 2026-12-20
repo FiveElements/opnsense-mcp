@@ -20,10 +20,12 @@ use super::{
     lifecycle::{InFlight, TaskOwners, session_of},
     metadata,
     mrtr::{ConfirmationLedger, Gate, ToolRound, tool_result},
-    prompts, resources, tasks,
+    prompts, resources, skills, tasks,
 };
 use crate::{
-    app::{ApplyOptions, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError},
+    app::{
+        ApplyOptions, BatchOp, MAX_BATCH_OPS, OpnsenseService, RuleScope, SearchOptions, ServiceAction, ServiceError,
+    },
     domain::{
         actions,
         catalog::{Catalog, Endpoint},
@@ -146,6 +148,17 @@ pub struct KindArgs {
     /// revient à son état d'avant ; rien n'est chargé). Confirmation de l'utilisateur humain.
     #[serde(default)]
     pub rollback_pending: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchArgs {
+    /// Écritures exécutées dans l'ordre (1 à 50) : {op: create|update|delete|toggle, kind, uuid (update, delete, toggle), item (create, update), enabled (toggle)}. Une seule cible d'apply (ou le pare-feu et un module dont l'apply le recharge, ex. alias + règles) ; ni kind « settings » ni "<generate>"
+    #[schemars(length(min = 1, max = 50))]
+    pub ops: Vec<BatchOp>,
+    /// Montre chaque opération (diff) sans rien écrire ni rien demander
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -363,7 +376,7 @@ impl OpnsenseMcp {
             task_owners: TaskOwners::default(),
             inflight: Arc::default(),
             tool_router,
-            prompt_router: Self::prompt_router() + prompts::domain_routers(),
+            prompt_router: Self::prompt_router() + prompts::domain_routers() + Self::skills_prompt_router(),
         }
     }
 
@@ -514,6 +527,31 @@ impl OpnsenseMcp {
         let _busy = self.inflight.enter();
         let gate = self.gate(&round);
         self.disclose(gate.respond(self.svc.update(a.kind, &uuid, a.item, a.dry_run, gate.confirmer()).await))
+    }
+
+    #[tool(
+        description = "Lot de 1 à 50 écritures (create, update, delete, toggle) d'une même cible d'apply, confirmé UNE seule fois par l'utilisateur humain quand une opération l'exige (élicitation, MRTR ou tâche selon le client ; l'agent ne peut pas confirmer à sa place) : la question liste chaque opération (valeurs avant → après en entier, secrets masqués) et l'empreinte du contenu exact. Mêmes contrôles que les outils unitaires ; chaque objet est relu avant son écriture ; sauvegarde avant la première écriture ; si une opération échoue, les écritures du lot déjà faites sont défaites (batch_failed, mutations et rollback rapportés). dry_run=true : prévisualisation. Actif après un seul apply (confirmé à part).",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn batch(
+        &self,
+        round: ToolRound,
+        Parameters(a): Parameters<BatchArgs>,
+    ) -> Result<CallToolResponse, McpError> {
+        if a.ops.is_empty() || a.ops.len() > MAX_BATCH_OPS {
+            return invalid(format!("ops compte de 1 à {MAX_BATCH_OPS} opérations (reçu {})", a.ops.len()))
+                .map(Into::into);
+        }
+        for op in &a.ops {
+            if let Some(uuid) = &op.uuid
+                && let Err(r) = check_uuid(uuid)
+            {
+                return r.map(Into::into);
+            }
+        }
+        let _busy = self.inflight.enter();
+        let gate = self.gate(&round);
+        self.disclose(gate.respond(self.svc.batch(a.ops, a.dry_run, gate.confirmer()).await))
     }
 
     #[tool(
@@ -699,24 +737,6 @@ impl OpnsenseMcp {
         Ok(vec![PromptMessage::new_text(Role::User, prompts::add_device(&a))])
     }
 
-    /// Publier un service interne : surcharge DNS Unbound vers une IP réservée
-    #[prompt(name = "publish-service")]
-    async fn publish_service(
-        &self,
-        Parameters(a): Parameters<prompts::PublishServiceArgs>,
-    ) -> Result<Vec<PromptMessage>, McpError> {
-        Ok(vec![PromptMessage::new_text(Role::User, prompts::publish_service(&a))])
-    }
-
-    /// Ajouter un pair WireGuard avec PSK et keepalive 25, sans stocker de clé privée
-    #[prompt(name = "wireguard-peer")]
-    async fn wireguard_peer(
-        &self,
-        Parameters(a): Parameters<prompts::WireguardPeerArgs>,
-    ) -> Result<Vec<PromptMessage>, McpError> {
-        Ok(vec![PromptMessage::new_text(Role::User, prompts::wireguard_peer(&a))])
-    }
-
     /// Faire tourner le PSK d'un pair WireGuard
     #[prompt(name = "rotate-psk")]
     async fn rotate_psk(
@@ -737,7 +757,9 @@ Les secrets sont masqués (<set>/<empty>) et ne peuvent pas être révélés ; p
 que l'agent ne peut pas donner à sa place : les suppressions, tout apply (règles, NAT et alias du pare-feu, Unbound, Kea avec redémarrage \
 complet du DHCP, WireGuard… ; confirmation renforcée pour pare-feu, NAT, interfaces, routes et VPN), \
 les écritures des types critical_writes, les actions confirm/critical, ainsi que l'arrêt et le redémarrage de services. \
-En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un argument invalide est signalé en erreur d'outil.";
+Plusieurs écritures d'une même cible : batch (une seule confirmation, rollback du lot en cas d'échec). \
+En cas d'échec, les validations OPNsense sont renvoyées champ par champ ; un argument invalide est signalé en erreur d'outil. \
+Guides à la demande (skills, resources skill://<nom>/SKILL.md ou prompts du même nom) : firewall-change, port-forward, dns-dhcp-host, wireguard-peer.";
 
 /// Révisions proposées : celles qui ont l'élicitation (confirmations) et `structuredContent`.
 const SUPPORTED_VERSIONS: &[ProtocolVersion] =
@@ -801,8 +823,13 @@ impl OpnsenseMcp {
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for OpnsenseMcp {
     fn get_info(&self) -> ServerConfig {
-        let capabilities =
-            ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().enable_tasks().build();
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .enable_tasks()
+            .enable_skills()
+            .build();
         ServerConfig::new(events::capabilities(capabilities))
             .with_server_info(metadata::implementation())
             // 2026-07-28 n'a plus d'initialize : un client qui fait encore la poignée de main obtient au mieux 2025-11-25.
@@ -871,6 +898,23 @@ impl ServerHandler for OpnsenseMcp {
         self.listen_resources(context).await
     }
 
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(skills::list())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        skills::get(&request.uri)
+    }
+
+    /// Resources d'état, puis les `SKILL.md` (repli pour les clients sans l'extension skills).
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -882,6 +926,7 @@ impl ServerHandler for OpnsenseMcp {
                 .map(|r| {
                     Resource::new(r.uri, r.name).with_description(r.description).with_mime_type("application/json")
                 })
+                .chain(skills::resources())
                 .collect(),
             ..Default::default()
         })
@@ -893,6 +938,12 @@ impl ServerHandler for OpnsenseMcp {
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
+        if let Some(text) = skills::read(&uri) {
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(text, uri).with_mime_type("text/markdown"),
+            ])
+            .into());
+        }
         match resources::read(&self.svc, &uri).await {
             None => Err(McpError::resource_not_found("resource inconnue", Some(json!({ "uri": uri })))),
             Some(Err(e)) => {

@@ -1,4 +1,4 @@
-//! Prompts du domaine DNS et DHCP : réserver une IP, publier un nom DNS local, bloquer un domaine.
+//! Prompts du domaine DNS et DHCP : réserver une IP, bloquer un domaine (publier un hôte : skill dns-dhcp-host).
 use rmcp::{
     ErrorData as McpError,
     handler::server::wrapper::Parameters,
@@ -19,18 +19,6 @@ pub struct ReserveIpArgs {
     pub hostname: Option<String>,
     /// Serveur DHCP : « kea » (défaut) ou « dnsmasq »
     pub server: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct DnsOverrideArgs {
-    /// Nom d'hôte (sans domaine)
-    pub hostname: String,
-    /// Domaine local
-    pub domain: String,
-    /// IP cible (IPv4 → enregistrement A, IPv6 → AAAA)
-    pub ip: String,
-    /// Noms supplémentaires « hote.domaine » séparés par des virgules
-    pub aliases: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -73,27 +61,6 @@ En cas d'échec, citer les validations renvoyées.",
     )
 }
 
-pub fn dns_override(a: &DnsOverrideArgs) -> String {
-    let rr = if a.ip.contains(':') { "AAAA" } else { "A" };
-    let aliases = match a.aliases.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(list) => format!(
-            "3. Pour chaque nom de {list} : create(kind=\"unbound.host_alias\", item={{host: \"<uuid de l'override>\", hostname, domain}}, dry_run=true) puis dry_run=false.\n"
-        ),
-        None => "3. Pas d'alias demandé.\n".into(),
-    };
-    format!(
-        "Objectif : faire résoudre {h}.{d} en {ip} par Unbound.\n\
-1. search(kind=\"unbound.host_override\", phrase=\"{h}\") : s'il existe déjà, le modifier (update) plutôt que d'en créer un second.\n\
-2. create(kind=\"unbound.host_override\", item={{hostname: \"{h}\", domain: \"{d}\", rr: \"{rr}\", server: \"{ip}\", description}}, dry_run=true), puis dry_run=false.\n\
-{aliases}\
-4. apply(kind=\"unbound.host_override\") : l'utilisateur confirme (Unbound rechargé : courte coupure DNS).\n\
-5. Vérifier : api_get(path=\"unbound/diagnostics/listlocaldata\").",
-        h = a.hostname,
-        d = a.domain,
-        ip = a.ip,
-    )
-}
-
 pub fn block_domain(a: &BlockDomainArgs) -> String {
     let field = if a.subdomains.unwrap_or(false) { "wildcards" } else { "blocklists" };
     let nets = a.source_nets.as_deref().unwrap_or("");
@@ -120,12 +87,6 @@ impl OpnsenseMcp {
     #[prompt(name = "reserve-ip")]
     async fn reserve_ip(&self, Parameters(a): Parameters<ReserveIpArgs>) -> Result<Vec<PromptMessage>, McpError> {
         Ok(vec![PromptMessage::new_text(Role::User, reserve_ip(&a))])
-    }
-
-    /// Override DNS Unbound (A/AAAA) avec alias éventuels
-    #[prompt(name = "dns-override")]
-    async fn dns_override(&self, Parameters(a): Parameters<DnsOverrideArgs>) -> Result<Vec<PromptMessage>, McpError> {
-        Ok(vec![PromptMessage::new_text(Role::User, dns_override(&a))])
     }
 
     /// Bloquer un domaine avec la DNSBL d'Unbound, puis le vérifier
@@ -162,20 +123,13 @@ mod tests {
             server: Some("dnsmasq".into()),
         });
         assert!(dm.contains("dnsmasq.host") && !dm.contains("kea.reservation"));
-        let dns = dns_override(&DnsOverrideArgs {
-            hostname: "nas".into(),
-            domain: "lan".into(),
-            ip: "fd00::5".into(),
-            aliases: Some("files.lan".into()),
-        });
-        assert!(dns.contains("rr: \"AAAA\"") && dns.contains("unbound.host_alias"));
         let block =
             block_domain(&BlockDomainArgs { domain: "ads.example".into(), subdomains: Some(true), source_nets: None });
         assert!(block.contains("wildcards") && block.contains("apply(kind=\"unbound.dnsbl\")"));
         // Ajout entrée par entrée : jamais de réécriture de la liste entière.
         assert!(block.contains("unbound/settings/update_blocklist") && block.contains("type: \"wildcards\""));
         assert!(!block.contains("<valeur actuelle>"), "{block}");
-        for t in [kea, dm, dns, block] {
+        for t in [kea, dm, block] {
             kinds_exist(&t);
         }
     }

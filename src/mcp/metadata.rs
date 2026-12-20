@@ -24,6 +24,7 @@ const TITLES: &[(&str, &str)] = &[
     ("api_get", "Lecture générique de l'API"),
     ("api_search", "Recherche générique de l'API"),
     ("action", "Action OPNsense (redémarrage, états, mises à jour…)"),
+    ("batch", "Lot d'écritures (une seule confirmation)"),
 ];
 
 /// Icône du serveur (SVG embarqué : aucune requête réseau pour l'afficher).

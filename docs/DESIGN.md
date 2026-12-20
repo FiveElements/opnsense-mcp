@@ -374,12 +374,19 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   premier effet de bord ; la réponse `Confirmation::Deferred` arrête l'opération (`ServiceError::ConfirmationPending`) sans rien modifier.
   L'adaptateur choisit par appel (`mcp::mrtr::Gate`) :
   - 2025-06-18 / 2025-11-25 : `PeerConfirmer` (élicitation, requête serveur → client) ;
-  - 2026-07-28 : `MrtrConfirmer`. Premier tour : `Deferred` + `InputRequiredResult` (clé `confirm`, formulaire booléen) et
+  - 2026-07-28 : `MrtrConfirmer`. Premier tour : `Deferred` + `InputRequiredResult` (clé `confirm`, formulaire sans champ) et
     `requestState` = `RequestStateCodec` (HMAC-SHA256, clé de 256 bits tirée au démarrage) portant un nonce, scellé avec TTL 120 s et
     les données associées `domaine ‖ outil ‖ arguments canoniques (clés triées) ‖ message`. Second tour : la question recalculée par
     le service doit ouvrir le jeton (même outil, mêmes arguments, même objet résumé, même diff de champs), le nonce est consommé
-    (registre en mémoire purgé à expiration) et seul `accept` + `confirm: true` vaut accord. Tout échec repose la question.
+    (registre en mémoire purgé à expiration) et la réponse est lue par `mcp::confirm::decision`. Tout échec repose la question.
     Les arguments sont capturés par l'extracteur `ToolRound`, déclaré avant `Parameters` (qui les consomme) ;
+  - **forme de la question** (`mcp::confirm`) : schéma `{"type": "object", "properties": {}}` (titre et description
+    seulement), commun à l'élicitation, au MRTR et aux tâches. `decision` : `action: "accept"` vaut accord, `decline`,
+    `cancel` ou toute autre réponse valent refus ; seule exception, un `content.confirm` présent et différent de `true`
+    (ancien formulaire) refuse. Avant 0.3.1, le booléen requis `confirm` était rendu par Claude Code en champ texte « not
+    set » et un Accepter sans contenu valait refus : l'agent rappelait l'outil et la question revenait en boucle.
+    L'accord reste humain : seul le client hôte remplit `inputResponses` ou répond à l'élicitation, et le jeton MRTR lie
+    toujours la réponse à la question exacte ;
   - client sans élicitation : refus (`Unavailable`) ; `OPNSENSE_SKIP_CONFIRMATION` : `AlwaysApprove`, annoncé partout :
     instructions du serveur, descriptions des outils qui parlent de confirmation (`metadata::disclose_skipped_confirmations`),
     résultats (`confirmation: "disabled"`, `next_step` qui n'annonce plus de question, texte régénéré).
@@ -387,7 +394,39 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   remplis par le client hôte (pas des arguments d'outil), le jeton est signé et lié à l'opération. Cela suppose que l'agent ne
   contrôle pas le client hôte ni l'hôte du serveur (modèle de menace, `SECURITY.md`) : la signature prouve que la question
   vient du serveur, pas qu'un humain y a répondu. Limite connue : un seul accord par appel (aucune opération
-  n'en demande deux).
+  n'en demande deux ; un lot n'en demande qu'un).
+- **Lot d'écritures** (`batch`, `app/service/batch.rs`) : 1 à 50 opérations `create`/`update`/`delete`/`toggle`.
+  - *Cibles* : une seule cible d'apply, ou `firewall/filter/apply` plus une cible dont l'apply recharge pf (alias, groupes…),
+    puisqu'un seul apply de cette dernière charge les deux (`loaded_targets`). Tout autre mélange est refusé : un lot = un
+    apply, et le rollback reste par cible. Refusés aussi : kinds « settings » (pre-images partielles, `update` unitaire),
+    `"<generate>"` (une clé par appel), un même objet deux fois.
+  - *Préparation* (verrou d'écriture tenu) : chaque opération passe par les mêmes fonctions que l'outil unitaire
+    (`prepare_create`/`prepare_patch` donc `check_write` et champs d'exécution, `fetch_writable` donc règles automatiques
+    refusées, `check_containers`, cascades lues avant la question, `flip_needed`). Une opération sans effet est listée
+    « inchangé ».
+  - *Question unique* si au moins une opération l'exigerait seule (mêmes critères que les outils unitaires) : une ligne
+    par opération, valeurs avant → après **en entier** (masquées ; pas de limite de champs ni de longueur, contrairement
+    aux questions unitaires) ; au-delà de 60 000 caractères le lot est refusé (à scinder) plutôt que tronqué. Elle finit
+    par l'empreinte salée (`content_digest`) des opérations exactes (chemin, corps envoyé, état demandé), des objets lus et
+    de leurs rattachés. En MRTR, le jeton est lié à l'outil, aux arguments et à ce message : un objet modifié entre les
+    deux tours change l'empreinte, l'accord ne s'ouvre plus et la question est reposée sur le nouvel état.
+  - *Exécution* dans l'ordre : chaque objet est relu et comparé à l'état montré (`concurrent_modification` sinon) ; une
+    sauvegarde avant la première écriture (référence du changeset si le lot l'ouvre) ; `commit` comme les outils
+    unitaires (réponse perdue vérifiée par relecture, jamais de nouvel essai).
+  - *Échec* : `rollback_target(cible, …, from)` ne défait que les mutations du lot (indices ≥ nombre de mutations en
+    attente avant le lot), cibles dans l'ordre inverse de leur dernière écriture ; les écritures antérieures restent en
+    attente (et défaisables par `rollback_pending`). Erreur `batch_failed` : rang de l'opération, code de la cause,
+    validations OPNsense, `status` `partial` (lot entièrement défait) ou `partial_rollback_failed`, mutations et pas de
+    rollback, sauvegarde de référence. Rien n'est appliqué : l'apply, son anti-lockout et sa confirmation restent à part.
+- **Skills** (SEP-2640, `mcp/skills.rs`) : quatre `SKILL.md` (`skills/<nom>/`) embarqués par `include_str!` ; `enable_skills()`
+  sans `directoryRead` (un fichier par skill) ; `skills/list` et `skills/get` renvoient l'en-tête (`name`, `description`
+  lus dans le bloc `---`, fins de ligne \n ou \r\n) et le manifeste (`sha256:` et taille calculés par
+  `SkillResource::from_bytes`) ; `resources/read` sert le fichier (`text/markdown`). Repli : `resources/list` liste les
+  mêmes URI, et chaque skill est un prompt du même nom (corps sans en-tête, argument `request` facultatif). À la demande
+  seulement : une ligne des instructions du serveur, rien dans les descriptions d'outils. Contenu générique (dépôt
+  public : test sans IP ni nom de domaine local), une page par skill, sans redite du flux CRUD. Prompts recoupant les
+  skills retirés (`open-port`, `publish-service`, `dns-override`) ; `wireguard-peer` sert le skill. `listChanged`
+  reste non déclaré : la liste est fixe.
 - **Tasks** (SEP-2663) : `apply`, `action` (hors `dry_run`) et `service_control` deviennent des tâches (`TaskManager` de rmcp, TTL 10 min, sondage 500 ms) quand
   le client déclare `io.modelcontextprotocol/tasks`. Confirmation dans la tâche (`TaskContext::request_input` → `input_required`,
   réponse par `tasks/update`, délai 120 s) ; `tasks/cancel` n'est honoré qu'avant l'accord (statut `cancelled`), jamais au milieu

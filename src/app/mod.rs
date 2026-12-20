@@ -9,6 +9,7 @@ pub use changeset::{ApplyReport, ChangesetState, MutationReport, PendingTarget};
 pub use confirm::{Confirmation, Confirmer};
 pub use error::ServiceError;
 pub use progress::{EventLevel, NoProgress, ProgressSink};
+pub use service::batch::{BatchItemOutcome, BatchOp, BatchOutcome, BatchVerb, MAX_BATCH_OPS};
 pub use service::{
     ActionOutcome, ApiSearchPage, ApplyOptions, ApplyOutcome, OpnsenseService, RuleScope, SearchOptions, SearchPage,
     ServiceAction, ServicePolicy, WriteOutcome,
@@ -18,6 +19,8 @@ pub use service::{
 mod changeset_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_batch;
 #[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
