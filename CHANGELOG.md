@@ -1,0 +1,85 @@
+# Journal des modifications
+
+Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
+[Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
+
+## [0.3.0](https://github.com/FiveElements/opnsense-mcp/compare/v0.2.0...v0.3.0) (2026-12-20)
+
+Première version publiée avec un journal : cette section résume tout ce qui a été fait depuis le premier commit.
+
+### Fonctionnalités
+
+- **Serveur MCP OPNsense en Rust** (rmcp 3.16) : outils génériques par type d'objet (`kind`), resources d'état
+  (WireGuard, baux Kea, services) et prompts de workflow ; transports stdio et Streamable HTTP (boucle locale et
+  jeton porteur) ; lecture seule par défaut (`OPNSENSE_ALLOW_WRITES`).
+- **Registre de kinds généré** depuis le source d'OPNsense 26.7.11 (`examples/gen_models.rs`,
+  `data/opnsense_models.json`) : contrôleurs CRUD du cœur et des plugins, toggles (cible, inversé, bascule seule),
+  applies, secrets, séparateurs, kinds « settings » (réglages globaux sans uuid) ; alias courts et suggestion des
+  trois kinds les plus proches ; `list_kinds` filtrable.
+- **Catalogue de 2 471 endpoints** (`find_endpoints`), `api_get` (lectures GET sur liste blanche, paramètres de
+  requête contrôlés), `api_search` (recherches et journaux paginés par 50) et `action` (actions hors CRUD classées
+  none / confirm / critical / forbidden, corps contrôlé avant toute question).
+- **Domaines couverts** : pare-feu et NAT (filtre, d_nat, source NAT, 1:1, NPT, alias, groupes, catégories),
+  DNS et DHCP (Unbound, dnsmasq, Kea v4/v6), système (interfaces, routes et passerelles, trust, cron, syslog, Monit,
+  IDS, shaper, portail captif, firmware, sauvegardes), VPN et plugins (WireGuard, OpenVPN, IPsec, HAProxy, nginx,
+  Caddy, ACME, FRR, ZeroTier…).
+- **Génération de clés par l'API** (`"<generate>"` : clé privée WireGuard, PSK, clé statique OpenVPN), toujours
+  confirmée, jamais renvoyée ; plugin absent signalé avec le paquet à installer.
+- **Sûreté transactionnelle des écritures** : sauvegarde locale avant écriture et sauvegarde de référence protégée
+  de la rotation ; contrôle de dérive (empreinte SHA-256 des collections touchées) avant apply ; rollback objet par
+  objet (état d'avant notre première écriture, sans écraser un tiers) et relance du service si l'apply échoue ;
+  `rollback_pending` ; réponses perdues vérifiées par relecture, jamais de nouvel essai d'un POST ; diff
+  `config.xml` masqué ; révisions récentes d'autres comptes signalées.
+- **Contrôle anti-lockout** avant tout rechargement de pf (pare-feu, NAT, alias, groupes, et applies d'autres
+  modules qui rechargent pf : dnsmasq, portail captif, IPsec, affectations d'interfaces, routes, Tor, WireGuard) :
+  simulation de pf (ordre réel, `quick`, refus par défaut, clients observés dans les états), refus certain ou
+  confirmation renforcée, puis sondes de l'API sur une connexion neuve.
+- **MCP 2026-07-28** et compatibilité 2025-06-18 / 2025-11-25 : confirmations MRTR signées (HMAC, usage unique,
+  TTL 120 s) et élicitation classique ; extension Tasks (SEP-2663) pour apply et service_control, tâches liées à
+  leur session ; progression, journal MCP et abonnements aux resources.
+- **Arrêt propre** (fin de stdin, Ctrl-C, SIGTERM) : attente des écritures et tâches en cours, au plus
+  `OPNSENSE_SHUTDOWN_SECS`.
+- **Configuration** : épinglage du certificat (`OPNSENSE_CERT_SHA256`), clé API dans un fichier
+  (`OPNSENSE_API_KEY_FILE`), `OPNSENSE_POLL_SECS`, `OPNSENSE_SKIP_CONFIRMATION` annoncé partout (instructions,
+  descriptions d'outils, `next_step`, champ `confirmation: "disabled"`).
+
+### Corrections et durcissements
+
+- **Exécution de commandes** (P0) : champs qui font exécuter une commande par le pare-feu (Monit `custom`/`exec`,
+  commandes NRPE, `userparameter` Zabbix, Lua HAProxy, SSH distant ACME, `path` relayd) refusés avant toute question,
+  aussi dans le corps d'`action` ; champs à risque (cron, configd ACME, hôtes SFTP/SSH, `customOptions` HAProxy)
+  confirmés en critique avec la valeur montrée en entier.
+- **Applies qui rechargent pf** (P0) : traités comme le pare-feu (anti-lockout, risque critique, sondes, écritures
+  pare-feu en attente listées et chargées : `loaded_targets`) au lieu d'une confirmation simple trompeuse.
+- **Groupes de pare-feu** (P0) : `ifname` toujours renvoyé (sinon OPNsense vidait les règles qui citent le groupe),
+  écritures confirmées ; `name` des catégories et `network` des routes préservés de même ; `servers` des pairs
+  WireGuard réinjecté.
+- **Confirmations** : valeurs `champ : «avant» → «après»` masquées, liste exacte des écritures chargées et empreinte
+  salée de leur contenu (liée à l'accord MRTR), objet et rattachés revérifiés après l'accord
+  (`concurrent_modification`), annulation respectée même après un accord, texte neutralisé (contrôles, caractères
+  invisibles et bidirectionnels retirés, troncature annoncée) ; création confirmée dans les modules critiques ;
+  activation d'une règle confirmée ; bascules seules (HAProxy, ACME) jamais inversées à l'aveugle.
+- **Rollback** : plus d'objet fantôme (création puis suppression), valeurs d'origine restaurées (mise à jour puis
+  suppression), objet d'un tiers jamais adopté ni supprimé, état `service_maybe_stopped` ; cascades multiples
+  (IPsec : locals, remotes, children) ; lot transactionnel non exposé retiré.
+- **Verrou d'écriture borné** (`busy` après 60 s), services protégés (`protected_service`), erreurs typées avec
+  `code` et chemin.
+- **Marqueurs `.keep` orphelins** : une seule gestion, signalés au démarrage puis à la première écriture ou au premier
+  apply, levés seulement au-delà de 7 jours ; un marqueur sans sauvegarde est retiré.
+- **Masquage des secrets** : heuristique par nom et par contenu (clés base64, PEM), secrets ACME (Namecheap, DNSExit,
+  KAS, netcup) et cookie Tor, erreurs et validations OPNsense masquées, moins de faux positifs.
+- **Actions** : tables internes `sshlockout`, `virusprot`, `bogons`, `__*` refusées pour `alias_util` (même en
+  `dry_run`) ; suppressions irréversibles et actions de haute disponibilité critiques, `hasync stop` interdit ;
+  plancher critique pour les règles de domaine des modules qui portent l'accès.
+- **Transport et client** : TLS strict (CA fourni seul, pas de redirection), Origin et entropie du jeton contrôlés,
+  Bearer insensible à la casse, écoute sur la boucle locale seulement, réponses plafonnées, erreurs tronquées sans
+  corps brut, recherches par pages de 50 (réponses > 64 Ko corrompues par OPNsense 26.7.11).
+- **Sauvegardes** : fichiers privés (ACL propriétaire seul sous Windows), rotation au mieux.
+
+### CI, documentation
+
+- CI : fmt, clippy, tests sur 3 OS, couverture (85 % au total, 80 % sur le changeset), cargo-deny (OpenSSL et
+  native-tls interdits) et audit RustSec hebdomadaire, données régénérées de façon reproductible, Dependabot avec
+  délai de 7 jours, release-please et binaires attestés.
+- Documentation : README par domaine, DESIGN (domaines, changeset, cycle de vie), SECURITY.md et modèle de menace,
+  LICENSE.
