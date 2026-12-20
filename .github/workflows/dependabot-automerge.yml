@@ -1,5 +1,10 @@
 # Auto-merge des PR Dependabot : GitHub fusionne seul dès que la vérification requise « ci-success » est verte.
 # Prérequis : Settings > General > "Allow auto-merge" et protection de main exigeant "ci-success".
+#
+# Périmètre volontairement étroit (chaîne d'approvisionnement) :
+# - correctifs (semver patch) de crates uniquement, déjà retardés de 7 jours par le cooldown de dependabot.yml ;
+# - mineures et majeures de crates, et TOUTES les mises à jour d'actions GitHub : revue humaine (les actions
+#   s'exécutent avec contents: write et id-token: write dans release.yml).
 name: Dependabot auto-merge
 
 on: pull_request
@@ -19,8 +24,7 @@ jobs:
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      # Correctifs et mineures uniquement ; les majeures (crates comme actions) restent en revue humaine.
-      - if: steps.meta.outputs.update-type != 'version-update:semver-major'
+      - if: steps.meta.outputs.package-ecosystem == 'cargo' && steps.meta.outputs.update-type == 'version-update:semver-patch'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
