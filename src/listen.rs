@@ -45,6 +45,7 @@ pub fn bind_unix(path: &Path) -> io::Result<tokio::net::UnixListener> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

@@ -1,0 +1,4 @@
+# Fins de ligne LF dans le dépôt et à l'extraction, y compris sous Windows : les skills sont servis tels quels
+# (include_str!, manifeste haché) et les tests comparent leur en-tête octet par octet.
+* text=auto eol=lf
+*.png binary

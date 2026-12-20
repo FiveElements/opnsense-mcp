@@ -40,10 +40,11 @@ rustPackages_1_100.rustPlatform.buildRustPackage {
   # TLS : rustls + aws-lc-rs, pas d'OpenSSL. aws-lc-sys compile avec le builder « cc » sur x86_64/aarch64 Linux et
   # macOS : ni cmake, ni perl, ni go, ni clang (bindings pré-générés).
   # Repli si une cible l'exige : nativeBuildInputs = [ cmake ]; dontUseCmakeConfigure = true;
-  # nixpkgs exporte AWS_LC_SYS_USE_SYSTEM=1 (aws-lc système attendu) : on force la compilation depuis les sources
-  # vendorisées, version figée par Cargo.lock. Exporté dans preConfigure pour couvrir build et check (même shell).
-  preConfigure = ''
-    export AWS_LC_SYS_USE_SYSTEM=0
+  # Le cargo-setup-hook de nixpkgs exporte AWS_LC_SYS_USE_SYSTEM=1 (aws-lc système attendu) pendant configurePhase :
+  # on le retire juste avant le build pour compiler les sources vendorisées, version figée par Cargo.lock. Même shell
+  # pour buildPhase et checkPhase : le check en profite aussi.
+  preBuild = ''
+    unset AWS_LC_SYS_USE_SYSTEM
   '';
 
   # Les tests ouvrent des serveurs wiremock et des sockets sur 127.0.0.1 ou dans le répertoire temporaire : possible
