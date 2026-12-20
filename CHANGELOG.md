@@ -3,7 +3,7 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
-## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
+## Unreleased
 
 ### Sécurité
 
@@ -28,6 +28,11 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   `loaded_targets` et fermées). Le compte rendu le dit désormais explicitement (pas d'`apply(firewall.rule)`
   ensuite) ; le skill `firewall-change` recommande `apply(firewall.alias)` pour un lot qui touche des alias,
   `apply(firewall.rule)` ne rechargeant pas les tables d'alias.
+
+## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
+
+### Corrections
+
 - **Anti-lockout : modification GUI non appliquée détectée au moment du contrôle.** Les révisions de `config.xml`
   d'un autre compte depuis le dernier rechargement de pf fait par le MCP (à défaut des dernières 24 h) sont lues
   avant tout rechargement (apply, action, `service_control`) ; s'il y en a (ou si l'historique est illisible), un
