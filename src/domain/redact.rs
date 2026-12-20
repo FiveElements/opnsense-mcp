@@ -345,25 +345,59 @@ impl Redactor {
     /// Réponse d'un diff de config.xml (`core/backup/diff` : `{"items": [lignes]}`, échappées en HTML) : chaque ligne
     /// est décodée puis masquée par nom d'élément XML (`<password>…</password>` → `<password><set></password>`,
     /// y compris sur plusieurs lignes), puis par forme (PEM, clés base64). Le reste de la réponse est masqué normalement.
-    pub fn redact_config_diff(&self, value: &Value) -> Value {
-        let mut out = self.redact(value);
+    /// `extra` : champs secrets déclarés par les modèles (voir [`Self::redact_config_diff_lines`]).
+    pub fn redact_config_diff(&self, value: &Value, extra: &[String]) -> Value {
+        let mut out = self.redact_fields(value, extra);
         if let Some(items) = value.get("items").and_then(Value::as_array)
             && let Some(o) = out.as_object_mut()
         {
-            let mut open: Option<String> = None;
-            let lines = items
-                .iter()
-                .map(|l| {
-                    Value::String(self.redact_config_line(&unescape_html(l.as_str().unwrap_or_default()), &mut open))
-                })
+            let lines = self
+                .redact_config_diff_lines(items.iter().map(|l| l.as_str().unwrap_or_default()), extra)
+                .into_iter()
+                .map(Value::String)
                 .collect();
             o.insert("items".into(), Value::Array(lines));
         }
         out
     }
 
+    /// Lignes d'un diff unifié de config.xml (`core/backup/diff`), échappées en HTML par OPNsense ou non : chaque ligne
+    /// est décodée, les blocs `<revision>…</revision>` (auteur de l'écriture, jeton d'API `user_apitoken` du compte :
+    /// bruit et secret) sont retirés, puis la valeur de tout élément au nom secret (`is_secret_field`, fragments
+    /// `token`, `password`, `psk`, `key`… : fail-closed, pas de liste de balises sûres) ou déclaré secret par un
+    /// modèle (`extra`) devient `<set>`, y compris sur plusieurs lignes, puis le matériel cryptographique reconnaissable
+    /// (PEM, clés base64) et les secrets d'URL partout. Un nouvel en-tête de bloc (`@@`) referme un bloc `<revision>`
+    /// dont la fin est hors contexte ; un secret ouvert reste masqué jusqu'à sa fermeture.
+    pub fn redact_config_diff_lines<'a>(
+        &self,
+        lines: impl IntoIterator<Item = &'a str>,
+        extra: &[String],
+    ) -> Vec<String> {
+        let mut open: Option<String> = None;
+        let mut in_revision = false;
+        let mut out = Vec::new();
+        for raw in lines {
+            let line = unescape_html(raw);
+            let header = line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@");
+            if header {
+                in_revision = false;
+            } else {
+                let body = line.get(1..).filter(|_| line.starts_with(['+', '-', ' '])).unwrap_or(&line);
+                let opens = body.contains("<revision>") || body.contains("<revision ");
+                let closes = body.contains("</revision>");
+                if in_revision || opens || closes {
+                    // ligne du bloc (ou fin d'un bloc commencé hors contexte) : retirée
+                    in_revision = (in_revision || opens) && !closes;
+                    continue;
+                }
+            }
+            out.push(self.redact_config_line(&line, &mut open, extra));
+        }
+        out
+    }
+
     /// Masque une ligne de diff de config.xml ; `open` = élément secret ouvert sur une ligne précédente.
-    fn redact_config_line(&self, line: &str, open: &mut Option<String>) -> String {
+    fn redact_config_line(&self, line: &str, open: &mut Option<String>, extra: &[String]) -> String {
         let header = line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@");
         let (prefix, body) = match line.chars().next() {
             Some(c @ ('+' | '-' | ' ')) if !header => line.split_at(c.len_utf8()),
@@ -377,16 +411,16 @@ impl Redactor {
             return match body.find(&close) {
                 Some(i) => {
                     *open = None;
-                    format!("{prefix}{SET}{}", self.redact_xml_body(&body[i..], open))
+                    format!("{prefix}{SET}{}", self.redact_xml_body(&body[i..], open, extra))
                 }
                 None => format!("{prefix}{SET}"),
             };
         }
-        format!("{prefix}{}", self.redact_xml_body(body, open))
+        format!("{prefix}{}", self.redact_xml_body(body, open, extra))
     }
 
     /// Remplace le contenu des éléments secrets d'un fragment XML ; un élément secret non fermé ouvre `open`.
-    fn redact_xml_body(&self, body: &str, open: &mut Option<String>) -> String {
+    fn redact_xml_body(&self, body: &str, open: &mut Option<String>, extra: &[String]) -> String {
         let mut out = String::with_capacity(body.len());
         let mut rest = body;
         while let Some(lt) = rest.find('<') {
@@ -405,7 +439,7 @@ impl Redactor {
             let name = tag.split_whitespace().next().unwrap_or_default();
             let opening =
                 !tag.starts_with('/') && !tag.starts_with('!') && !tag.starts_with('?') && !tag.ends_with('/');
-            if opening && self.is_secret_field(name) {
+            if opening && self.is_secret_field_in(name, extra) {
                 let close = format!("</{name}>");
                 match rest.find(&close) {
                     Some(i) => {
@@ -959,6 +993,72 @@ mod tests {
         assert_eq!(mask(&json!({"a": {"value": "A", "selected": 1}})), SET);
     }
 
+    /// Diff de config.xml tel qu'OPNsense le renvoie (échappé en HTML) : bloc `<revision>` retiré (jeton d'API du
+    /// compte qui écrit), aucune valeur secrète en sortie, qu'elle soit reconnue par son nom, déclarée par un modèle
+    /// (`extra`), multiligne ou dans un bloc `<revision>` dont le début est hors contexte.
+    #[test]
+    fn config_diff_drops_revision_blocks_and_never_leaks_secrets() {
+        let r = Redactor::default();
+        let raw = [
+            "--- /conf/backup/config-100.xml",
+            "+++ /conf/backup/config-200.xml",
+            "@@ -2,7 +2,7 @@",
+            "   <revision>",
+            "-    <username>admin</username>",
+            "+    <username>mcp</username>",
+            "-    <user_apitoken>T0KENQUJDREVGR0hJSktMTU5PUA==</user_apitoken>",
+            "+    <user_apitoken>NEWT0KENUVJTVFVWV1hZWg==</user_apitoken>",
+            "-    <time>100</time>",
+            "   </revision>",
+            "@@ -40,12 +40,12 @@",
+            "-      <password>hunter2</password>",
+            "+      <password>s3cret</password>",
+            "       <pre-shared-key>PSKVALUE1</pre-shared-key>",
+            "+      <sharedkey>SHAREDV</sharedkey><authkey>AUTHV</authkey><apitoken>APIV</apitoken>",
+            "+      <dns_namecheap_api>NAMECHEAPV</dns_namecheap_api>",
+            "+      <prv>-----BEGIN PRIVATE KEY-----",
+            "+MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            "+-----END PRIVATE KEY-----</prv>",
+            "       <descr>LAN & IoT</descr>",
+            "@@ -80,4 +80,4 @@",
+            "       <time>50</time>",
+            "-      <user_apitoken>ORPHANTOKEN</user_apitoken>",
+            "     </revision>",
+            "-      <enabled>1</enabled>",
+            "+      <enabled>0</enabled>",
+        ]
+        .map(|l| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        let extra = vec!["acmeclient.dns_namecheap_api".to_owned()];
+        let out = r.redact_config_diff_lines(raw.iter().map(String::as_str), &extra);
+        let all = out.join("\n");
+        for secret in [
+            "T0KENQUJDREVGR0hJSktMTU5PUA",
+            "NEWT0KENUVJTVFVWV1hZWg",
+            "hunter2",
+            "s3cret",
+            "PSKVALUE1",
+            "SHAREDV",
+            "AUTHV",
+            "APIV",
+            "NAMECHEAPV",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            "ORPHANTOKEN",
+        ] {
+            assert!(!all.contains(secret), "{secret} : {all}");
+        }
+        assert!(!all.contains("revision>") && !all.contains("<username>"), "{all}");
+        assert_eq!(out[3], "@@ -40,12 +40,12 @@");
+        assert_eq!(out[6], "       <pre-shared-key><set></pre-shared-key>");
+        assert!(out.contains(&"       <descr>LAN & IoT</descr>".to_owned()), "{all}");
+        assert!(out.contains(&"-      <user_apitoken><set></user_apitoken>".to_owned()), "{all}");
+        assert_eq!(out[out.len() - 2..], ["-      <enabled>1</enabled>", "+      <enabled>0</enabled>"]);
+        // le champ déclaré par un modèle n'est masqué par son nom que grâce à `extra`
+        let plain = r.redact_config_diff_lines(["+<dns_namecheap_api>NAMECHEAPV</dns_namecheap_api>"], &[]);
+        assert!(plain[0].contains("NAMECHEAPV"));
+        // bloc sur une seule ligne
+        assert!(r.redact_config_diff_lines(["+<revision><user_apitoken>X</user_apitoken></revision>"], &[]).is_empty());
+    }
+
     #[test]
     fn config_diff_masks_secret_elements_line_by_line() {
         let r = Redactor::default();
@@ -975,7 +1075,7 @@ mod tests {
             "-&lt;psk&gt;&lt;/psk&gt;",
             "+&lt;authorizedkeys&gt;c3NoLXJzYSBBQUFB&lt;/authorizedkeys&gt;",
         ]});
-        let out = r.redact_config_diff(&resp);
+        let out = r.redact_config_diff(&resp, &[]);
         let lines: Vec<&str> = out["items"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
         assert_eq!(lines[3], "-      <password><set></password>");
         assert_eq!(lines[4], "+      <password><set></password>");
@@ -1088,10 +1188,13 @@ mod tests {
         let notice = format!("caddy.reverse_proxy.handle mis à jour : /api/webhook/{hook}");
         assert_eq!(r.redact_text(&notice), "caddy.reverse_proxy.handle mis à jour : /api/webhook/<set>");
         // diff de config.xml (échappé en HTML, `&amp;` entre paramètres)
-        let diff = r.redact_config_diff(&json!({"items": [
-            format!("+&lt;HandlePath&gt;/api/webhook/{hook}&lt;/HandlePath&gt;"),
-            "-&lt;url&gt;https://x.example/?a=1&amp;amp;token=T0K&lt;/url&gt;",
-        ]}));
+        let diff = r.redact_config_diff(
+            &json!({"items": [
+                format!("+&lt;HandlePath&gt;/api/webhook/{hook}&lt;/HandlePath&gt;"),
+                "-&lt;url&gt;https://x.example/?a=1&amp;amp;token=T0K&lt;/url&gt;",
+            ]}),
+            &[],
+        );
         let text = diff.to_string();
         assert!(!text.contains(hook) && !text.contains("T0K"), "{text}");
         // textes anodins intacts

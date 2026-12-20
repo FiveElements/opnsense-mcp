@@ -746,7 +746,7 @@ impl OpnsenseService {
         let resp = self.api.get_query(&path, &query).await?;
         let resp = page_locally(resp, &query);
         if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
-            return Ok(self.redactor.redact_config_diff(&resp));
+            return Ok(self.redactor.redact_config_diff(&resp, kinds::all_secret_fields()));
         }
         if Catalog::is_pem_text(path.module(), path.controller(), path.command()) {
             return Ok(self.redactor.redact_pem_text(&resp));
@@ -2523,7 +2523,9 @@ impl OpnsenseService {
         if let Some(newest) = revs.first()
             && newest.id != start.id
         {
-            match revisions::config_diff(&*self.api, &self.redactor, &start.id, &newest.id).await {
+            match revisions::config_diff(&*self.api, &self.redactor, kinds::all_secret_fields(), &start.id, &newest.id)
+                .await
+            {
                 Ok(d) => report.config_diff = Some(d),
                 Err(e) => report
                     .warnings

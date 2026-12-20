@@ -5,6 +5,17 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
 
+### Sécurité
+
+- **Jeton d'API en clair dans le diff de configuration.** Le `config_diff` du compte rendu d'apply (et du rollback)
+  ne décodait pas l'échappement HTML des lignes de `core/backup/diff` : aucune balise n'était reconnue et le bloc
+  `<revision>` laissait passer `user_apitoken` (jeton du compte qui écrit), comme toute autre valeur secrète. Les
+  deux sorties de diff (compte rendu d'apply, `api_get core/backup/diff`) passent désormais par le même masquage :
+  décodage, blocs `<revision>` retirés, valeur de toute balise au nom secret (`token`, `password`, `psk`, `key`…)
+  ou déclarée secrète par un modèle de kind masquée, puis PEM et clés base64.
+- **Sens du diff de configuration.** Il va de la révision de référence (`---`, `from`) à la plus récente (`+++`,
+  `to`) : OPNsense compare ses deux arguments en sens inverse, ils sont donc passés dans l'ordre `{to}/{from}`.
+
 ### Corrections
 
 - **Anti-lockout : modification GUI non appliquée détectée au moment du contrôle.** Les révisions de `config.xml`

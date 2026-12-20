@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     backup::ConfigRevision,
-    domain::redact::{Redactor, SET},
+    domain::redact::Redactor,
     opnsense::{ApiError, ApiPath, OpnsenseApi},
 };
 
@@ -54,48 +54,42 @@ pub struct ConfigDiff {
     pub truncated: bool,
 }
 
-/// `core/backup/diff/this/{from}/{to}` : lignes de diff unifié du `config.xml` brut (secrets compris),
-/// passées une à une au masquage avant de quitter cette fonction.
+/// Diff unifié de `from` (ancienne révision, `---`) vers `to` (nouvelle, `+++`) : lignes du `config.xml` brut
+/// (secrets compris, échappées en HTML), passées une à une au masquage avant de quitter cette fonction.
+/// `core/backup/diff/this/{a}/{b}` d'OPNsense produit le diff de `b` vers `a` : il est donc appelé avec
+/// `{to}/{from}` pour que les lignes `-` soient l'ancien état et les `+` le nouveau, comme `from`/`to`.
 pub async fn config_diff(
     api: &dyn OpnsenseApi,
     redactor: &Redactor,
+    extra: &[String],
     from: &str,
     to: &str,
 ) -> Result<ConfigDiff, ApiError> {
-    let path = ApiPath::new("core", "backup", "diff").arg("this")?.arg(from)?.arg(to)?;
+    let path = ApiPath::new("core", "backup", "diff").arg("this")?.arg(to)?.arg(from)?;
     let resp = api.get(&path).await?;
     let raw: Vec<String> = match resp.get("items") {
         Some(Value::Array(items)) => items.iter().map(|l| l.as_str().unwrap_or_default().to_owned()).collect(),
         Some(Value::String(s)) => s.lines().map(str::to_owned).collect(),
         _ => Vec::new(),
     };
-    let mut lines = redact_diff_lines(redactor, raw.iter().map(String::as_str));
+    let mut lines = redact_diff_lines(redactor, raw.iter().map(String::as_str), extra);
     let truncated = lines.len() > MAX_DIFF_LINES;
     lines.truncate(MAX_DIFF_LINES);
     Ok(ConfigDiff { from: from.to_owned(), to: to.to_owned(), lines, truncated })
 }
 
-/// Masque des lignes de `config.xml` (ou de diff) : valeur des balises dont le nom désigne un secret
-/// (`<psk>`, `<password>`, `<privkey>`…), y compris sur plusieurs lignes, puis matériel cryptographique
-/// reconnaissable (PEM, clés base64) partout.
-pub fn redact_diff_lines<'a>(redactor: &Redactor, lines: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut open_secret: Option<String> = None;
-    lines
-        .map(|line| {
-            let (prefix, body) = split_diff_prefix(line);
-            let masked = if let Some(tag) = open_secret.clone() {
-                let close = format!("</{tag}>");
-                match body.find(&close) {
-                    Some(pos) => {
-                        open_secret = None;
-                        format!("{SET}{}", mask_tags(redactor, &body[pos..], &mut open_secret))
-                    }
-                    None => SET.to_owned(),
-                }
-            } else {
-                mask_tags(redactor, body, &mut open_secret)
-            };
-            let full = format!("{prefix}{}", redactor.redact_text(&masked));
+/// Masque des lignes de diff de `config.xml` (voir [`Redactor::redact_config_diff_lines`] : décodage HTML, blocs
+/// `<revision>` retirés, balises secrètes par nom ou déclarées par les modèles (`extra`), matériel cryptographique)
+/// et coupe les lignes trop longues.
+pub fn redact_diff_lines<'a>(
+    redactor: &Redactor,
+    lines: impl IntoIterator<Item = &'a str>,
+    extra: &[String],
+) -> Vec<String> {
+    redactor
+        .redact_config_diff_lines(lines, extra)
+        .into_iter()
+        .map(|full| {
             if full.chars().count() > MAX_LINE_CHARS {
                 let mut cut: String = full.chars().take(MAX_LINE_CHARS).collect();
                 cut.push('…');
@@ -105,53 +99,6 @@ pub fn redact_diff_lines<'a>(redactor: &Redactor, lines: impl Iterator<Item = &'
             }
         })
         .collect()
-}
-
-fn split_diff_prefix(line: &str) -> (&str, &str) {
-    match line.chars().next() {
-        Some(c @ ('+' | '-' | ' ')) => line.split_at(c.len_utf8()),
-        _ => ("", line),
-    }
-}
-
-/// Remplace la valeur des balises secrètes d'une ligne ; une balise ouverte sans fermeture sur la ligne
-/// masque la suite et les lignes suivantes jusqu'à sa fermeture.
-fn mask_tags(redactor: &Redactor, body: &str, open_secret: &mut Option<String>) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('>') else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let tag_text = &after[..end];
-        out.push('<');
-        out.push_str(tag_text);
-        out.push('>');
-        rest = &after[end + 1..];
-        let name = tag_text.split_whitespace().next().unwrap_or_default();
-        let opening = !name.is_empty() && !name.starts_with(['/', '?', '!']) && !tag_text.ends_with('/');
-        if opening && redactor.is_secret_field(name) {
-            let close = format!("</{name}>");
-            match rest.find(&close) {
-                Some(pos) => {
-                    out.push_str(if rest[..pos].is_empty() { "" } else { SET });
-                    rest = &rest[pos..];
-                }
-                None => {
-                    if !rest.trim().is_empty() {
-                        out.push_str(SET);
-                    }
-                    *open_secret = Some(name.to_owned());
-                    return out;
-                }
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -174,7 +121,7 @@ mod tests {
             "+        <description>pas un secret</description>",
             "         <basicauthpass/>",
         ];
-        let out = redact_diff_lines(&r, lines.into_iter());
+        let out = redact_diff_lines(&r, lines, &[]);
         let joined = out.join("\n");
         for secret in ["OLDSECRET", "NEWSECRET", "$2y$10$abc", "AAAAB3NzaC1yc2EAAAADAQABAAABAQ"] {
             assert!(!joined.contains(secret), "{secret} : {joined}");
@@ -187,11 +134,44 @@ mod tests {
         assert_eq!(out[10], "         <basicauthpass/>");
     }
 
+    /// OPNsense renvoie le diff de `{b}` vers `{a}` : appelé avec `{to}/{from}` pour aller de l'ancien (`-`) au nouveau
+    /// (`+`), cohérent avec `from`/`to` ; lignes échappées en HTML décodées et masquées.
+    #[tokio::test]
+    async fn diff_goes_from_old_to_new_and_is_masked() {
+        let api = crate::opnsense::fake::FakeApi::new().on(
+            "core/backup/diff/this/config-200.xml/config-100.xml",
+            serde_json::json!({"items": [
+                "--- /conf/backup/config-100.xml",
+                "+++ /conf/backup/config-200.xml",
+                "@@ -1,6 +1,6 @@",
+                " &lt;revision&gt;",
+                "-  &lt;user_apitoken&gt;OLDAPITOKEN&lt;/user_apitoken&gt;",
+                "+  &lt;user_apitoken&gt;NEWAPITOKEN&lt;/user_apitoken&gt;",
+                " &lt;/revision&gt;",
+                "-  &lt;enabled&gt;1&lt;/enabled&gt;",
+                "+  &lt;enabled&gt;0&lt;/enabled&gt;",
+            ]}),
+        );
+        let d = config_diff(&api, &Redactor::default(), &[], "config-100.xml", "config-200.xml").await.unwrap();
+        assert_eq!(api.paths(), ["GET core/backup/diff/this/config-200.xml/config-100.xml"]);
+        assert_eq!((d.from.as_str(), d.to.as_str()), ("config-100.xml", "config-200.xml"));
+        assert_eq!(
+            d.lines,
+            [
+                "--- /conf/backup/config-100.xml",
+                "+++ /conf/backup/config-200.xml",
+                "@@ -1,6 +1,6 @@",
+                "-  <enabled>1</enabled>",
+                "+  <enabled>0</enabled>",
+            ]
+        );
+    }
+
     #[test]
     fn key_material_is_masked_anywhere() {
         let r = Redactor::default();
         let key = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
-        let out = redact_diff_lines(&r, [format!("+  <pubkey_other>{key}</pubkey_other>").as_str()].into_iter());
+        let out = redact_diff_lines(&r, [format!("+  <pubkey_other>{key}</pubkey_other>").as_str()], &[]);
         assert!(!out[0].contains(key), "{}", out[0]);
     }
 }

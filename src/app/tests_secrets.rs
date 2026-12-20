@@ -201,4 +201,7 @@ fn module_secret_fields_cover_every_kind_of_the_module() {
     }
     assert!(kinds::module_secret_fields("acmeclient").iter().any(|f| f == "dns_namecheap_api"));
     assert!(kinds::module_secret_fields("no-such-module").is_empty());
+    let all = kinds::all_secret_fields();
+    assert!(KindId::all().all(|k| k.spec().secret_fields.iter().all(|f| all.contains(f))));
+    assert!(all.windows(2).all(|w| w[0] < w[1]), "triée, sans doublon");
 }
