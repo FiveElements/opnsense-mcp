@@ -18,7 +18,8 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
     let result = obj.get("result").and_then(Value::as_str).map(str::to_ascii_lowercase);
     let status = obj.get("status").and_then(Value::as_str).map(str::to_ascii_lowercase);
 
-    let failed_result = matches!(result.as_deref(), Some("failed" | "error"));
+    // `service_not_enabled` : refus de ZeroTier (toggle, delete) quand le service est désactivé, rien n'est modifié.
+    let failed_result = matches!(result.as_deref(), Some("failed" | "error" | "service_not_enabled"));
     let failed_status = matches!(status.as_deref(), Some("failed"));
 
     if failed_result || failed_status || !validations.is_empty() {
@@ -142,5 +143,6 @@ mod tests {
     fn failed_status_is_failure() {
         assert!(check(&json!({"status": "failed", "message": "x"})).is_err());
         assert!(check(&json!({"result": "Error"})).is_err());
+        assert!(check(&json!({"result": "service_not_enabled"})).is_err(), "ZeroTier désactivé");
     }
 }

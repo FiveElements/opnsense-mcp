@@ -1411,3 +1411,33 @@ fn every_error_json_carries_its_code() {
     };
     assert_eq!(batch.to_json()["code"], "batch_failed");
 }
+
+/// H1 : le nombre de lignes demandé fixe la taille de page envoyée au serveur (plus de rowCount figé à 50).
+#[tokio::test]
+async fn requested_rows_are_the_server_page_size() {
+    let api = FakeApi::new().on("wireguard/client/search_client", json!({"rows": [{"uuid": "u"}], "total": 21}));
+    let (svc, api, _) = service(api, false);
+    let opts = SearchOptions { rows: Some(10), page: Some(3), ..Default::default() };
+    svc.api_search("wireguard/client/search_client", &opts, &Map::new()).await.unwrap();
+    let body = api.calls()[0].body.clone().unwrap();
+    assert_eq!((body["current"].clone(), body["rowCount"].clone()), (json!(3), json!(10)));
+}
+
+/// M3 : une recherche lue en GET qui ignore la pagination (searchRecordsetBase) est découpée localement.
+#[tokio::test]
+async fn api_get_slices_searches_that_ignore_paging() {
+    let rows: Vec<Value> = (0..30).map(|i| json!({"id": i})).collect();
+    let api = FakeApi::new().on("unbound/overview/search_queries", json!({"rows": rows, "total": 30}));
+    let (svc, _, _) = service(api, false);
+    let query = json!({"current": 2, "rowCount": 10}).as_object().unwrap().clone();
+    let out = svc.api_get("unbound/overview/search_queries", &query).await.unwrap();
+    let ids: Vec<i64> = out["rows"].as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, (10..20).collect::<Vec<_>>());
+    assert_eq!((out["total"].clone(), out["rowCount"].clone()), (json!(30), json!(10)));
+    assert!(out["paging"].as_str().unwrap().contains("searchRecordsetBase"));
+    // réponse déjà paginée : inchangée
+    let api = FakeApi::new().on("unbound/overview/search_queries", json!({"rows": [{"id": 1}], "total": 30}));
+    let (svc, _, _) = service(api, false);
+    let out = svc.api_get("unbound/overview/search_queries", &query).await.unwrap();
+    assert!(out.get("paging").is_none());
+}

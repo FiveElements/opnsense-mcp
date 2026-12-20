@@ -279,6 +279,9 @@ pub struct KindSpec {
     pub group: String,
     pub module: String,
     pub controller: String,
+    /// Chemin de la collection dans le modèle du contrôleur (`hosts.host`, `aliases.alias`) ; `None` hors kinds
+    /// générés. Un `set` global du module qui l'écrit est refusé (`actions::check_body`).
+    pub model_path: Option<String>,
     pub search_command: Option<String>,
     pub crud: Option<Crud>,
     pub apply: Apply,
@@ -473,6 +476,7 @@ impl KindSpec {
             group: g.group,
             module: g.module,
             controller: g.controller,
+            model_path: g.model_path.filter(|p| !p.is_empty()),
             search_command: g.search,
             crud: Some(Crud { body_key: g.body_key, get: g.get, add: g.add, set: g.set, del: g.del, toggle }),
             apply,
@@ -515,6 +519,7 @@ impl KindSpec {
             group: "manual".into(),
             module: m.module.into(),
             controller: m.controller.into(),
+            model_path: None,
             search_command: opt(m.search),
             crud,
             apply,
@@ -545,6 +550,7 @@ impl KindSpec {
             group: "settings".into(),
             module: s.module.into(),
             controller: s.controller.into(),
+            model_path: None,
             search_command: None,
             crud: Some(Crud {
                 body_key: s.body_key.into(),

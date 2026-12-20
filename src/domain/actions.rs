@@ -272,8 +272,30 @@ fn owning_kind(path: &ApiPath) -> Option<(KindId, &'static str)> {
     })
 }
 
-/// Classe une action ; `Err` = l'outil `action` n'est pas le bon (message explicatif pour l'agent).
+/// Action qui recharge aussi le filtre pf ([`overrides::RELOADS_FILTER_ACTIONS`]) : critique, refusée tant que des
+/// écritures pare-feu sont en attente, contrôle anti-lockout et sonde de l'API (`OpnsenseService::action`).
+pub fn reloads_filter(path: &ApiPath) -> bool {
+    overrides::RELOADS_FILTER_ACTIONS.iter().any(|p| matches(p, path))
+}
+
+/// Classe une action ; `Err` = l'outil `action` n'est pas le bon (message explicatif pour l'agent). Une action qui
+/// recharge pf ([`reloads_filter`]) est au moins critique.
 pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
+    let policy = classify_rule(path)?;
+    if reloads_filter(path) && policy.risk < Critical {
+        return Ok(ActionPolicy {
+            risk: Critical,
+            reason: format!(
+                "{} ; recharge aussi le filtre pf (règles, NAT et alias en attente chargés, perte d'accès possible)",
+                policy.reason
+            ),
+            ..policy
+        });
+    }
+    Ok(policy)
+}
+
+fn classify_rule(path: &ApiPath) -> Result<ActionPolicy, String> {
     let catalog = Catalog::embedded();
     let forbidden = |reason: &str| ActionPolicy { risk: Forbidden, reason: reason.into(), method: "POST" };
     if (path.module(), path.controller()) == ("diagnostics", "log") {
@@ -334,11 +356,52 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
 ///
 /// Le corps ne peut jamais écrire un champ d'exécution de commande ([`ExecField`]) d'un kind du module (un `set`
 /// global écrit aussi les collections) : refusé, avec renvoi vers create/update du kind (valeur montrée en entier).
+/// Un `set` global ne peut pas non plus écrire une collection exposée par un kind ([`check_collection_body`]).
 pub fn check_body(path: &ApiPath, body: Option<&Map<String, Value>>) -> Result<(), String> {
     if let Some(b) = body {
         check_exec_body(path, b)?;
+        check_collection_body(path, b)?;
     }
     overrides::body_checks().find_map(|check| check(path, body)).unwrap_or(Ok(()))
+}
+
+/// `<module>/<contrôleur>/set` global (`ApiMutableModelControllerBase::setAction` → `BaseField::setNodes`) : il modifie
+/// les éléments existants des collections et en crée pour toute clé inconnue, hors changeset (ni pre-image, ni
+/// rollback, ni contrôle de dérive, ni confirmation des écritures critiques, ni `preserve_fields`, ni cascade, ni le
+/// `refactor` d'un renommage de groupe). Un corps qui atteint le chemin de collection d'un kind du module
+/// (`model_path`, relatif à la racine du modèle : `{"<modèle>": {"hosts": {"host": …}}}`) est refusé, avec renvoi vers
+/// le kind ; les autres clés (réglages généraux) restent permises.
+fn check_collection_body(path: &ApiPath, body: &Map<String, Value>) -> Result<(), String> {
+    if norm(path.command()) != "set" {
+        return Ok(());
+    }
+    let collections: Vec<(&'static str, Vec<&'static str>)> = KindId::all()
+        .filter(|k| k.spec().module.eq_ignore_ascii_case(path.module()))
+        .filter_map(|k| k.spec().model_path.as_deref().map(|p| (k.id(), p.split('.').collect())))
+        .collect();
+    if collections.is_empty() {
+        return Ok(());
+    }
+    // Chemins de clés du corps sous l'enveloppe du modèle (premier niveau, quel que soit son nom).
+    let mut stack: Vec<(Vec<&str>, &Map<String, Value>)> = vec![(vec![], body)];
+    while let Some((keys, map)) = stack.pop() {
+        for (k, v) in map {
+            let mut here = keys.clone();
+            here.push(k.as_str());
+            for (kind, segs) in &collections {
+                if here.len() == segs.len() + 1 && here[1..].iter().zip(segs).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+                    return Err(format!(
+                        "{path} : le corps écrit la collection {} du kind {kind} ; un set global la modifierait hors changeset (ni pre-image, ni rollback, ni contrôle de dérive) : utiliser create/update/delete(kind=\"{kind}\")",
+                        super::text::for_human(&here.join("."), 120)
+                    ));
+                }
+            }
+            if let Value::Object(child) = v {
+                stack.push((here, child));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Champs d'exécution des kinds du module de `path` (et des modules sans kind exposé).
@@ -535,9 +598,62 @@ mod tests {
         );
         assert!(check("relayd/settings/set", serde_json::json!({"relayd": {"host": {"path": "/x"}}})).is_err());
         assert!(check("monit/settings/set", serde_json::json!({"monit": {"general": {"interval": "120"}}})).is_ok());
-        assert!(
-            check("monit/settings/set", serde_json::json!({"monit": {"test": {"x": {"action": "alert"}}}})).is_ok()
-        );
+        // collection monit.settings.test : refusée par le contrôle des collections (renvoi vers le kind)
+        let err = check("monit/settings/set", serde_json::json!({"monit": {"test": {"x": {"action": "alert"}}}}))
+            .unwrap_err();
+        assert!(err.contains("monit.settings.test"), "{err}");
+    }
+
+    /// H2 : les actions qui rechargent pf sont critiques, et chacune existe dans le catalogue.
+    #[test]
+    fn filter_reloading_actions_are_critical() {
+        let c = Catalog::embedded();
+        for p in overrides::RELOADS_FILTER_ACTIONS {
+            let segs: Vec<&str> = p.split('/').collect();
+            assert!(c.lookup(segs[0], segs[1], segs[2]).is_some(), "absent du catalogue : {p}");
+        }
+        for p in [
+            "tor/service/start",
+            "tor/service/restart",
+            "ftpproxy/service/reload",
+            "acmeclient/certificates/sign/u",
+            "acmeclient/service/signallcerts",
+            "crowdsec/service/reconfigure",
+            "wireguard/service/restart",
+        ] {
+            let policy = class(p).unwrap();
+            assert_eq!(policy.risk, ActionRisk::Critical, "{p}");
+            assert!(reloads_filter(&ApiPath::parse(p).unwrap()), "{p}");
+        }
+        assert!(class("tor/service/start").unwrap().reason.contains("filtre pf"));
+        assert!(!reloads_filter(&ApiPath::parse("tor/service/stop").unwrap()));
+        assert_eq!(class("tor/service/stop").unwrap().risk, ActionRisk::Confirm);
+    }
+
+    /// M1 : un set global ne peut pas écrire une collection couverte par un kind (renvoi vers le kind).
+    #[test]
+    fn global_set_cannot_write_kind_collections() {
+        let check = |p: &str, b: serde_json::Value| check_body(&ApiPath::parse(p).unwrap(), b.as_object());
+        let err = check(
+            "unbound/settings/set",
+            serde_json::json!({"unbound": {"hosts": {"host": {"u1": {"server": "192.0.2.6"}}}}}),
+        )
+        .unwrap_err();
+        assert!(err.contains("unbound.settings.host_override") && err.contains("create/update/delete"), "{err}");
+        for (p, b) in [
+            ("kea/dhcpv4/set", serde_json::json!({"dhcpv4": {"ha_peers": {"peer": {"n": {"name": "x"}}}}})),
+            ("kea/dhcpv6/set", serde_json::json!({"dhcpv6": {"pd_pools": {"pd_pool": {}}}})),
+            ("firewall/group/set", serde_json::json!({"group": {"ifgroupentry": {"u": {"ifname": "x"}}}})),
+            ("firewall/alias/set", serde_json::json!({"alias": {"aliases": {"alias": {}}}})),
+        ] {
+            assert!(check(p, b).is_err(), "{p}");
+        }
+        // réglages généraux, ou clé homonyme hors de la racine du modèle : acceptés
+        assert!(check("unbound/settings/set", serde_json::json!({"unbound": {"general": {"port": "53"}}})).is_ok());
+        assert!(check("monit/settings/set", serde_json::json!({"monit": {"general": {"test": "1"}}})).is_ok());
+        assert!(check("kea/dhcpv4/set", serde_json::json!({"dhcpv4": {"general": {"interfaces": "lan"}}})).is_ok());
+        // autre commande que set : non concernée
+        assert!(check("unbound/settings/update_blocklist", serde_json::json!({"hosts": {"host": {}}})).is_ok());
     }
 
     /// Issue #3 : les lectures GET du firmware ne sont plus des actions critiques (renvoi vers api_get) ; les vraies

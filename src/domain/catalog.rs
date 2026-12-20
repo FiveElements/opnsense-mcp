@@ -165,7 +165,8 @@ const QUERY_GENERIC: &[(&str, QueryValue)] = &[
     ("limit", QueryValue::Int { min: 1, max: MAX_QUERY_LIMIT }),
     ("offset", QueryValue::Int { min: 0, max: 1_000_000 }),
 ];
-/// Paramètres de pagination d'une recherche `search*`/`query*` lue en GET (`searchBase` lit aussi la requête).
+/// Paramètres de pagination d'une recherche `search*`/`query*` lue en GET : `searchBase` les lit dans la requête,
+/// `searchRecordsetBase` les ignore (POST seulement) et renvoie tout le jeu, découpé alors par `api_get`.
 const QUERY_SEARCH: &[(&str, QueryValue)] = &[
     ("current", QueryValue::Int { min: 1, max: 1_000_000 }),
     ("rowCount", QueryValue::Int { min: 1, max: PAGE_ROWS }),
@@ -374,8 +375,10 @@ impl Catalog {
             return Err(format!("{} n'est pas une recherche (search*/query*)", e.path()));
         }
         // Le catalogue marque à tort certaines recherches GET seulement (firewall/filter/search_rule,
-        // unbound/overview/search_queries) : `searchBase` lit la requête quel que soit le verbe, POST est donc tenté
-        // d'abord, avec repli GET (`search_get_fallback`).
+        // unbound/overview/search_queries) : `searchBase` lit la requête quel que soit le verbe, mais
+        // `searchRecordsetBase` ne lit `current`/`rowCount`/`searchPhrase` que dans le POST (jeu complet en GET).
+        // POST est donc tenté d'abord, avec repli GET (`search_get_fallback`) dont la réponse complète est découpée
+        // localement (`fingerprint::fetch_range`).
         if !e.verb.split(',').any(|v| v == "POST" || v == "GET") {
             return Err(format!("{} n'accepte ni POST ni GET", e.path()));
         }

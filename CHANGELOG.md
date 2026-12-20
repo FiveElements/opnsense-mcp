@@ -35,6 +35,29 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 - **Fichiers secrets : contrôle de mode non contournable par `..` ou lien symbolique.** L'appartenance au répertoire
   des credentials systemd (qui dispense du contrôle « lisible par d'autres comptes ») se juge sur les chemins
   canonisés et non plus lexicalement.
+- **Pagination : réponse de plus de 64 Ko qui bloquait tout un kind.** Les recherches (`search`, `api_search`,
+  empreinte des collections avant écriture et apply, contrôle anti-lockout) demandaient toujours 50 lignes par page :
+  un alias de quelques milliers d'entrées rendait la page corrompue (bug chunked d'OPNsense) et interdisait toute
+  écriture sur le kind. Une page trop volumineuse est relue à la même position par pages de 10 puis de 1, puis la
+  taille normale reprend ; `rows` demandé est désormais la taille de page envoyée. Une ligne trop grosse même seule
+  donne une erreur dédiée (position de la ligne) ; l'écriture reste refusée (empreinte impossible).
+- **Actions qui rechargent pf passées au niveau des applies du pare-feu.** `tor/service/start|restart`,
+  `ftpproxy/service/reload`, signature ACME (`acmeclient/certificates/sign`, `acmeclient/service/signallcerts`),
+  `crowdsec/service/reconfigure` et `wireguard/service/start|restart` (vérifiés dans le source 26.7.11) sont
+  critiques ; refusées tant que des écritures pare-feu (ou d'une cible dont l'apply recharge pf) sont en attente,
+  contrôle anti-lockout dans la confirmation, sonde de l'API après l'appel.
+- **`set` global d'un module : collections refusées.** `unbound/settings/set`, `kea/*/set`, `dnsmasq/settings/set`,
+  `firewall/group/set`… écrivaient les collections exposées par un kind (overrides, réservations, pairs HA, groupes)
+  hors changeset (ni pre-image, ni rollback, ni contrôle de dérive, ni `refactor` d'un groupe renommé). Un corps qui
+  atteint le chemin de collection d'un kind du module est refusé, avec renvoi vers create/update/delete du kind.
+- **Anti-lockout : états pf filtrés sur `ip:port` de l'API.** Le filtre sur l'adresse seule retenait aussi DNS, NTP,
+  DHCP… (200 premiers états, ordre quelconque) et pouvait manquer la connexion d'administration ; lecture paginée
+  (500 états au plus).
+- **Recherches `searchRecordsetBase` lues en GET.** Elles ignorent `current`/`rowCount` hors POST et renvoient tout
+  le jeu : `api_get` découpe la page demandée (signalé par `paging`) et le repli GET d'`api_search` ne relit plus
+  les pages suivantes (fini les doublons). Commentaire du catalogue corrigé.
+- **ZeroTier : `service_not_enabled` et `not_found` ne passent plus pour des succès** (toggle et suppression sur un
+  service désactivé).
 - **Anti-lockout : faux positif `lockout_refused`** : un blocage déjà en place (refus par défaut, `sshlockout`,
   `virusprot`… sur une interface où la WebGUI est volontairement fermée) faisait refuser tout apply qui recharge pf. Le
   contrôle compare désormais la simulation pf **avant** (écritures en attente du MCP défaites d'après leurs pre-images)

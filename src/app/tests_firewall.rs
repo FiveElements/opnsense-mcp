@@ -817,3 +817,71 @@ async fn new_rule_is_judged_on_the_mcp_interface() {
     assert!(err.to_string().contains("interface lan") && !err.to_string().contains("inconnu"), "{err}");
     assert!(human.asked().is_empty() && !api.posts().iter().any(|p| p == "firewall/filter/apply"));
 }
+
+/// H2 : une action qui recharge pf (Tor `restart` : `filter reload`) est critique, refusée tant que des écritures
+/// pare-feu sont en attente (elles seraient chargées sans contrôle), puis contrôlée et suivie d'une sonde de l'API.
+#[tokio::test]
+async fn filter_reloading_action_is_guarded_like_an_apply() {
+    let rule = KindId::of("firewall.rule").spec();
+    let model = Arc::new(
+        ModelApi::new()
+            .at("192.168.1.1", 443)
+            .collection(rule)
+            .collection(KindId::of("firewall.group.item").spec())
+            .collection(KindId::of("firewall.d_nat").spec())
+            .collection(KindId::of("firewall.one_to_one").spec())
+            .on(
+                "interfaces/overview/interfaces_info",
+                json!({"rows": [{"identifier": "lan", "addr4": "192.168.1.1/24"}], "total": 1}),
+            )
+            .on("diagnostics/firewall/query_states", json!({"rows": [], "total": 0}))
+            .on("tor/service/restart", json!({"response": "OK"}))
+            .on("core/system/status", json!({"status": "ok"}))
+            .on("firewall/filter/apply", json!({"status": "OK"})),
+    );
+    let svc = OpnsenseService::new(
+        model.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let pass = json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+        "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "description": "autorise lan"});
+    svc.create(KindId::of("firewall.rule"), obj(pass), false, &yes()).await.unwrap();
+    let human = yes();
+    let err = svc.action("tor/service/restart", None, false, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains("firewall/filter/apply"), "{err}");
+    assert!(human.asked().is_empty(), "refus avant toute question");
+    assert!(!model.posts().contains(&"tor/service/restart".to_owned()));
+    // écritures appliquées : confirmation critique, appel, puis sonde de l'API sur une connexion neuve
+    svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap();
+    let human = yes();
+    let out = svc.action("tor/service/restart", None, false, &human).await.unwrap();
+    assert_eq!(out.risk, crate::domain::actions::ActionRisk::Critical);
+    let asked = human.asked()[0].clone();
+    assert!(asked.contains("ACTION CRITIQUE") && asked.contains("filtre pf"), "{asked}");
+    assert!(out.next_step.contains("API toujours joignable"), "{}", out.next_step);
+    let calls = model.calls();
+    let at = calls.iter().rposition(|c| c.path == "tor/service/restart").unwrap();
+    assert!(calls[at + 1..].iter().any(|c| c.path == "core/system/status"), "sonde après l'action");
+}
+
+/// H2 : API injoignable après une action qui recharge pf : signalé avec la sauvegarde à restaurer.
+#[tokio::test]
+async fn filter_reloading_action_reports_an_unreachable_api() {
+    let api = Arc::new(
+        lockout_api(vec![], vec![])
+            .with_defaults()
+            .on("core/backup/download/this", json!(XML))
+            .on("tor/service/start", json!({"response": "OK"}))
+            .on_fault("core/system/status", crate::opnsense::fake::Fault::Connect),
+    );
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let out = svc.action("tor/service/start", None, false, &yes()).await.unwrap();
+    assert!(out.next_step.contains("API injoignable") && out.next_step.contains("sauvegarde"), "{}", out.next_step);
+    assert!(out.backup.is_some());
+}
