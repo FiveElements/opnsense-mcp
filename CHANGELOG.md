@@ -3,7 +3,7 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
-## Unreleased
+## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
 
 ### Corrections
 
@@ -104,16 +104,6 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   « réponse > 64 Ko » corrigé.
 - **ZeroTier** : les erreurs de `set` (champ `validation` au singulier) sont rendues champ par champ ; create et
   update disent qu'ils n'enregistrent que la configuration (join/leave seulement par toggle ou delete).
-
-## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
-
-
-### Bug Fixes
-
-* **changeset:** verrou, rollback et revérifications pour la release ([da9f458](https://github.com/FiveElements/opnsense-mcp/commit/da9f45868125b836831578864043e879b0394142))
-* **lockout:** révisions étrangères lues au contrôle, rechargements pf oubliés, IPv6 et NAT ([1e41c1a](https://github.com/FiveElements/opnsense-mcp/commit/1e41c1aa51c7d3deec2629435d93be303d125423))
-* masquage des réponses d'action, panics, erreurs MCP et recherches GET ([cfd060f](https://github.com/FiveElements/opnsense-mcp/commit/cfd060f6d79d47b27a85e32a166fe095ff692eb1))
-* **securite:** socket Unix sans fenêtre, tâches liées à une session, gardes Nix ([bf2a63e](https://github.com/FiveElements/opnsense-mcp/commit/bf2a63e88f3ebde0a560142a18dda4bf4a0d4ebc))
 
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 
