@@ -70,18 +70,48 @@ fn path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ApiError> {
     spec.crud_path(verb).ok_or_else(|| ApiError::InvalidPath(format!("{} est en lecture seule", spec.id)))
 }
 
-/// Corps d'écriture reconstruit depuis une pre-image : selects aplatis selon les séparateurs du type.
+/// Corps d'écriture reconstruit depuis une pre-image : selects aplatis selon les séparateurs du type, puis chaque
+/// feuille ramenée à une chaîne ([`form_values`]) ; uuid et champs d'affichage (`%…`) retirés.
 fn write_body(spec: &'static KindSpec, preimage: &Value, overrides: &[(&str, &str)]) -> Value {
-    let mut flat = match item::flatten_with(preimage, &|f| spec.separator(f)) {
-        Value::Object(m) => m,
+    let seps = |f: &str| spec.separator(f);
+    let mut flat = match item::flatten_with(preimage, &seps) {
+        Value::Object(m) => form_values(&m, "", &seps),
         _ => Map::new(),
     };
     flat.remove("uuid");
+    flat.retain(|k, _| !k.starts_with('%'));
     for (k, v) in overrides {
         flat.insert((*k).to_owned(), json!(v));
     }
     let key = spec.crud.as_ref().map_or("item", |c| c.body_key.as_str());
     json!({ key: flat })
+}
+
+/// Valeurs d'une pre-image aplatie telles qu'`add_*`/`set_*` les acceptent : des chaînes, dans des conteneurs.
+///
+/// `get_*` renvoie un select sans aucune option (catégories quand il n'en existe aucune, liste de choix vide…) sous
+/// la forme `[]` ou `{}`, que [`item::flatten_with`] laisse tel quel ; renvoyé dans le corps, un tableau ou un objet à
+/// la place d'une valeur simple fait échouer `BaseField::setNodes` en HTTP 500 : toute recréation ou restauration
+/// d'un tel objet échouait. Tableau → valeurs jointes par le séparateur du champ, objet vide et null → "", booléen →
+/// "1"/"0", nombre → chaîne ; un objet non vide est un conteneur du modèle (`option_data`…), parcouru.
+fn form_values(map: &Map<String, Value>, prefix: &str, seps: item::Separators<'_>) -> Map<String, Value> {
+    map.iter()
+        .map(|(k, v)| {
+            let full = format!("{prefix}{k}");
+            let value = match v {
+                Value::Object(m) if !m.is_empty() => Value::Object(form_values(m, &format!("{full}."), seps)),
+                Value::Object(_) => Value::String(String::new()),
+                Value::Array(items) => {
+                    let sep = seps(&full);
+                    let parts: Vec<String> =
+                        items.iter().map(|i| item::as_text_sep(i, sep)).filter(|s| !s.is_empty()).collect();
+                    Value::String(parts.join(sep))
+                }
+                other => Value::String(item::as_text(other)),
+            };
+            (k.clone(), value)
+        })
+        .collect()
 }
 
 /// Pre-image à restaurer d'un objet modifié plusieurs fois : la première (objet complet) ; pour un kind « settings »
@@ -298,5 +328,41 @@ mod tests {
             m(WriteAction::Delete, "b"),
         ];
         assert_eq!(plan(&ms), vec![vec![1, 4], vec![3], vec![0, 2]]);
+    }
+
+    /// Corps rejoué : uniquement des chaînes (un tableau ou un objet vide donnait HTTP 500 à OPNsense), conteneurs
+    /// conservés, uuid et champs d'affichage retirés.
+    #[test]
+    fn replayed_body_holds_only_strings() {
+        let spec = KindId::of("firewall.alias").spec();
+        let pre = json!({
+            "uuid": "u1",
+            "%type": "Host(s)",
+            "name": "A",
+            "enabled": true,
+            "counters": null,
+            "categories": [],
+            "proto": {},
+            "list": ["x", "", "y"],
+            "port": 8080,
+            "content": {"B": {"value": "B", "selected": 1}, "C": {"value": "C", "selected": 1}, "D": {"value": "D", "selected": 0}},
+            "nested": {"inner": [], "sel": {"a": {"value": "a", "selected": "1"}}},
+        });
+        let body = write_body(spec, &pre, &[("name", "A2")]);
+        let key = spec.crud.as_ref().unwrap().body_key.as_str();
+        assert_eq!(
+            body[key],
+            json!({
+                "name": "A2",
+                "enabled": "1",
+                "counters": "",
+                "categories": "",
+                "proto": "",
+                "list": "x,y",
+                "port": "8080",
+                "content": "B\nC",
+                "nested": {"inner": "", "sel": "a"},
+            })
+        );
     }
 }

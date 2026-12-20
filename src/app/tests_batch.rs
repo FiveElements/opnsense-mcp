@@ -280,3 +280,123 @@ async fn firewall_alias_and_rules_may_share_a_batch() {
     let out = svc.batch(ops, true, &Recorder::new(Confirmation::Approved)).await.unwrap();
     assert_eq!(out.targets.len(), 2, "{:?}", out.targets);
 }
+
+fn alias() -> &'static KindSpec {
+    KindId::of("firewall.alias").spec()
+}
+
+fn rule() -> &'static KindSpec {
+    KindId::of("firewall.rule").spec()
+}
+
+/// Règle, alias A (qui cite B) et alias B, lus comme OPNsense : `content` en select de tous les alias.
+fn aliases() -> ModelApi {
+    model()
+        .select_of_names(alias(), "content")
+        .row(alias(), "a1", json!({"name": "A", "type": "network", "content": "B", "description": ""}))
+        .row(alias(), "a2", json!({"name": "B", "type": "host", "content": "192.0.2.1", "description": ""}))
+        .row(rule(), "f1", json!({"action": "pass", "interface": "lan", "source_net": "A", "description": "x"}))
+}
+
+fn delete_rule_then_aliases() -> Vec<BatchOp> {
+    vec![
+        op(json!({"op": "delete", "kind": "firewall.rule", "uuid": "f1"})),
+        op(json!({"op": "delete", "kind": "firewall.alias", "uuid": "a1"})),
+        op(json!({"op": "delete", "kind": "firewall.alias", "uuid": "a2"})),
+    ]
+}
+
+/// Supprimer l'alias A retire A des options lues de l'alias B sans changer B : le lot n'y voit pas une modification
+/// pendant la confirmation (régression : `concurrent_modification` sur B).
+#[tokio::test]
+async fn deleting_an_alias_does_not_look_like_a_change_of_the_next_one() {
+    let (svc, api, _) = svc(aliases());
+    let confirm = Recorder::new(Confirmation::Approved);
+    let out = svc.batch(delete_rule_then_aliases(), false, &confirm).await.unwrap();
+    assert_eq!(out.status, "written");
+    assert!(out.ops.iter().all(|o| o.status == "written"), "{:?}", out.ops);
+    assert!(api.rows(alias()).is_empty() && api.rows(rule()).is_empty());
+    assert!(confirm.asked()[0].contains("jamais réordonnées"), "{}", confirm.asked()[0]);
+}
+
+/// Une vraie modification de B pendant la question reste détectée ; le rollback recrée A puis la règle, et
+/// `mutations[]` suit l'ordre d'exécution, rang de l'opération compris, d'une cible à l'autre.
+#[tokio::test]
+async fn a_real_change_of_a_later_alias_is_still_detected() {
+    let (svc, api, _) = svc(aliases());
+    let shared = api.clone();
+    let mut confirm = Recorder::new(Confirmation::Approved);
+    confirm.meanwhile =
+        Some(Box::new(move || shared.external_set(alias(), "a2", "content", "192.0.2.2", "root@192.0.2.9")));
+    let err = svc.batch(delete_rule_then_aliases(), false, &confirm).await.unwrap_err();
+    let ServiceError::BatchFailed { index, cause, state, report, .. } = &err else { panic!("{err}") };
+    assert_eq!((*index, *cause, *state), (3, "concurrent_modification", ChangesetState::Partial));
+    let ranks: Vec<Option<usize>> = report.mutations.iter().map(|m| m.index).collect();
+    assert_eq!(ranks, vec![Some(1), Some(2)], "{:?}", report.mutations);
+    let names: Vec<String> =
+        api.rows(alias()).values().map(|r| r["name"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(names.len(), 2, "A recréé : {names:?}");
+    assert_eq!(api.rows(rule()).len(), 1, "règle recréée");
+    let json = err.to_json();
+    assert_eq!(
+        (json["written"].clone(), json["rolled_back"].clone(), json["not_rolled_back"].clone()),
+        (json!(2), json!(2), json!(0))
+    );
+    assert_eq!(json["mutations"][0]["index"], 1);
+}
+
+/// Lot interrompu par une modification concurrente : le message dit exactement ce qui a été fait et défait. La
+/// pre-image d'un objet portant un select sans option (`[]`) est recréée (régression : HTTP 500 à chaque recréation).
+#[tokio::test]
+async fn an_interrupted_batch_says_exactly_what_was_done_and_undone() {
+    let api = model().row(
+        res(),
+        "r4",
+        json!({"hostname": "box", "hw_address": "aa:bb:cc:dd:ee:04", "description": "", "categories": [], "tags": {}}),
+    );
+    let (svc, api, _) = svc(api);
+    let shared = api.clone();
+    let mut confirm = Recorder::new(Confirmation::Approved);
+    confirm.meanwhile =
+        Some(Box::new(move || shared.external_set(res(), "r3", "description", "GUI", "root@192.0.2.9")));
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r4"})),
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r1"})),
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r3"})),
+    ];
+    let err = svc.batch(ops, false, &confirm).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("rien n'a été modifié"), "{msg}");
+    assert!(msg.contains("cette opération n'a pas été exécutée"), "{msg}");
+    assert!(msg.contains("les 2 écriture(s) du lot déjà faites ont été défaites"), "{msg}");
+    let rows = api.rows(res());
+    assert_eq!(rows.len(), 4, "r4 et r1 recréés : {rows:?}");
+    let box_row = rows.values().find(|r| r["hostname"] == "box").expect("r4 recréé");
+    assert_eq!((box_row["categories"].clone(), box_row["tags"].clone()), (json!(""), json!("")));
+}
+
+/// Recréations refusées : l'état laissé en place est dit tel quel (faites, défaites, NON défaites).
+#[tokio::test]
+async fn a_failed_rollback_is_reported_with_its_counts() {
+    let (svc, api, _) = svc(model());
+    let shared = api.clone();
+    let mut confirm = Recorder::new(Confirmation::Approved);
+    confirm.meanwhile =
+        Some(Box::new(move || shared.external_set(res(), "r3", "description", "GUI", "root@192.0.2.9")));
+    api.fail_always("kea/dhcpv4/add_reservation", Fault::Http(500));
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r1"})),
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r2"})),
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r3"})),
+    ];
+    let err = svc.batch(ops, false, &confirm).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("rien n'a été modifié"), "{msg}");
+    assert!(
+        msg.contains("ROLLBACK INCOMPLET du lot : 2 écriture(s) faite(s), 0 défaite(s), 2 NON défaite(s)"),
+        "{msg}"
+    );
+    let json = err.to_json();
+    assert_eq!(json["status"], "partial_rollback_failed");
+    assert_eq!(json["not_rolled_back"], 2);
+}

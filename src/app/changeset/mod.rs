@@ -199,6 +199,7 @@ impl Changeset {
         self.mutations
             .iter()
             .map(|m| MutationReport {
+                index: None,
                 kind: m.spec.id.as_str(),
                 action: m.action,
                 uuid: m.uuid.clone(),
@@ -278,6 +279,9 @@ pub struct RollbackStep {
 /// Une mutation dans le compte rendu (sans aucune valeur d'objet).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MutationReport {
+    /// Lot : rang de l'opération qui a fait cette écriture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
     pub kind: &'static str,
     pub action: WriteAction,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +368,7 @@ mod tests {
         assert!(!format!("{m:?}").contains("TOPSECRET") && !format!("{m:?}").contains("NEWSECRET"));
         assert_eq!(
             serde_json::to_value(MutationReport {
+                index: None,
                 kind: "k",
                 action: WriteAction::Toggle,
                 uuid: None,

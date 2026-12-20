@@ -204,6 +204,8 @@ struct Model {
     revisions: Vec<Value>,
     /// Suppressions en cascade : (parent, enfant, champ de l'enfant portant l'uuid du parent).
     cascades: Vec<(CollectionKey, CollectionKey, String)>,
+    /// Champs select renvoyés par `get` avec toutes leurs options possibles : (collection, champ).
+    options: Vec<(CollectionKey, String)>,
     diff: Option<Value>,
     next: u64,
     base_time: u64,
@@ -273,6 +275,22 @@ impl ModelApi {
     pub fn cascade(self, parent: &KindSpec, child: &KindSpec, field: &str) -> Self {
         self.model.lock().unwrap().cascades.push((parent.id.clone(), child.id.clone(), field.to_owned()));
         self
+    }
+
+    /// `get` renvoie `field` comme OPNsense un select : chaque `name` de la collection (et chaque valeur choisie) en
+    /// option, `selected` pour les valeurs enregistrées (`content` d'un alias : tous les autres alias proposés).
+    /// Supprimer un objet change donc la lecture brute des autres, sans changer leurs valeurs.
+    pub fn select_of_names(self, spec: &KindSpec, field: &str) -> Self {
+        self.model.lock().unwrap().options.push((spec.id.clone(), field.to_owned()));
+        self
+    }
+
+    /// Fin tardive d'une suppression envoyée (traitée par OPNsense après notre relecture) : objet retiré, révision
+    /// au nom du MCP.
+    pub fn late_delete(&self, spec: &KindSpec, uuid: &str) {
+        let mut m = self.model.lock().unwrap();
+        find(&mut m.collections, spec).rows.remove(uuid);
+        push_revision(&mut m, MCP_USER, "suppression traitée en retard");
     }
 
     /// Lignes renvoyées par `core/backup/diff/this/{a}/{b}`.
@@ -391,6 +409,10 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
     let uuid = args.first().cloned().unwrap_or_default();
     let fields =
         || body.and_then(|b| b.get(c.body_key.as_str())).and_then(Value::as_object).cloned().unwrap_or_default();
+    // OPNsense : un tableau à la place d'une valeur simple fait échouer `BaseField::setNodes` (HTTP 500).
+    if matches!(verb.as_deref(), Some("add" | "set")) && fields().values().any(Value::is_array) {
+        return Err(ApiError::Http { status: 500, message: "Internal Server Error".into() });
+    }
     let resp = if c.search == cmd {
         let current = body.and_then(|b| b.get("current")).and_then(Value::as_u64).unwrap_or(1).max(1);
         let count = body.and_then(|b| b.get("rowCount")).and_then(Value::as_u64).unwrap_or(10);
@@ -409,7 +431,32 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
     } else {
         match verb.as_deref() {
             Some("get") => match c.rows.get(&uuid) {
-                Some(f) => json!({ c.body_key.clone(): f }),
+                Some(f) => {
+                    let mut f = f.clone();
+                    let names: Vec<String> = c
+                        .rows
+                        .values()
+                        .filter_map(|r| r.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                        .collect();
+                    for (_, field) in m.options.iter().filter(|(id, _)| *id == c.id) {
+                        let chosen: Vec<String> = f
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .split(['\n', ','])
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        let select: Map<String, Value> = names
+                            .iter()
+                            .chain(&chosen)
+                            .map(|n| (n.clone(), json!({"value": n, "selected": u8::from(chosen.contains(n))})))
+                            .collect();
+                        f.insert(field.clone(), Value::Object(select));
+                    }
+                    json!({ c.body_key.clone(): f })
+                }
                 None => json!([]),
             },
             Some("add") => {

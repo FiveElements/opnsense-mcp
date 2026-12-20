@@ -59,7 +59,7 @@ impl OpnsenseService {
     /// États pf vers l'adresse de l'API (connexions d'administration en cours).
     async fn admin_states(&self, ip: std::net::IpAddr) -> Option<Vec<Value>> {
         let body = json!({ "current": 1, "rowCount": 200, "searchPhrase": ip.to_string() });
-        let v = self.api.post(&ApiPath::new("diagnostics", "firewall", "query_states"), Some(&body)).await.ok()?;
+        let v = self.api.post_read(&ApiPath::new("diagnostics", "firewall", "query_states"), Some(&body)).await.ok()?;
         v.get("rows").and_then(Value::as_array).cloned()
     }
 

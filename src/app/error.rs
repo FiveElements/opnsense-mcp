@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::changeset::{ApplyReport, ChangesetState};
+use super::changeset::{ApplyReport, ChangesetState, RollbackStatus};
 use crate::{backup::BackupError, opnsense::ApiError};
 
 #[derive(Debug, thiserror::Error)]
@@ -60,7 +60,7 @@ pub enum ServiceError {
     /// appliqué. Les écritures en attente d'avant le lot sont conservées.
     #[error(
         "lot interrompu à l'opération {index}/{total} : {message} — {}{}",
-        batch_state(*state),
+        batch_state(report),
         reference_hint(reference.as_deref())
     )]
     BatchFailed {
@@ -107,12 +107,31 @@ pub enum ServiceError {
     Unexpected(String),
 }
 
-fn batch_state(state: ChangesetState) -> &'static str {
-    match state {
-        ChangesetState::Partial => {
-            "les écritures du lot déjà faites ont été défaites (état d'avant le lot), rien n'est appliqué"
-        }
-        _ => "ROLLBACK INCOMPLET du lot : voir mutations[].rollback, rien n'est appliqué",
+/// Écritures d'un lot interrompu enregistrées avant l'arrêt (réussies ou d'issue inconnue), et parmi elles celles que
+/// le rollback a défaites.
+fn batch_counts(report: &ApplyReport) -> (usize, usize) {
+    let undone = report
+        .mutations
+        .iter()
+        .filter(|m| m.rollback.as_ref().is_some_and(|r| r.status == RollbackStatus::RolledBack))
+        .count();
+    (report.mutations.len(), undone)
+}
+
+/// État exact d'un lot interrompu : écritures faites, défaites, laissées en place.
+fn batch_state(report: &ApplyReport) -> String {
+    let (written, undone) = batch_counts(report);
+    if written == 0 {
+        "aucune écriture du lot n'avait eu lieu : rien n'a été modifié, rien n'est appliqué".into()
+    } else if undone >= written {
+        format!(
+            "les {written} écriture(s) du lot déjà faites ont été défaites (état d'avant le lot), rien n'est appliqué"
+        )
+    } else {
+        format!(
+            "ROLLBACK INCOMPLET du lot : {written} écriture(s) faite(s), {undone} défaite(s), {} NON défaite(s) : toujours dans config.xml et en attente (un apply les chargerait), voir mutations[].rollback ; rien n'est appliqué",
+            written - undone
+        )
     }
 }
 
@@ -207,12 +226,17 @@ impl ServiceError {
                 v
             }
             ServiceError::BatchFailed { index, cause, api, reference, state, report, .. } => {
+                let (written, undone) = batch_counts(report);
                 let mut v = json!({
                     "error": self.to_string(),
                     "code": "batch_failed",
                     "status": state.as_str(),
                     "failed_index": index,
                     "cause": cause,
+                    "written": written,
+                    "rolled_back": undone,
+                    "not_rolled_back": written.saturating_sub(undone),
+                    "order": "opérations exécutées dans l'ordre donné ; mutations[] dans cet ordre (index = rang de l'opération) ; rollback en ordre inverse",
                     "reference_backup": reference,
                 });
                 if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {

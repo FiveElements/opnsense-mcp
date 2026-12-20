@@ -160,6 +160,26 @@ impl Prepared {
     }
 }
 
+/// Valeurs enregistrées d'un objet lu, pour le contrôle « modifié pendant la confirmation » : selects réduits aux
+/// options choisies, select sans option (`[]`, `{}`) ramené à "".
+///
+/// `get_*` renvoie avec chaque select la liste de **toutes** les options possibles (pour un alias : tous les autres
+/// alias). Supprimer l'alias A plus tôt dans le lot retirait A des options de l'alias B : la lecture brute de B
+/// changeait sans que B change, et le lot échouait en `concurrent_modification`. Une modification réelle (valeur
+/// d'un champ, option choisie, objet rattaché) change toujours ces valeurs : elle reste détectée.
+fn stored(v: &Value) -> Value {
+    fn empty_selects(v: Value) -> Value {
+        match v {
+            Value::Object(m) if m.is_empty() => Value::String(String::new()),
+            Value::Array(a) if a.is_empty() => Value::String(String::new()),
+            Value::Object(m) => Value::Object(m.into_iter().map(|(k, v)| (k, empty_selects(v))).collect()),
+            Value::Array(a) => Value::Array(a.into_iter().map(empty_selects).collect()),
+            other => other,
+        }
+    }
+    empty_selects(item::flatten(v))
+}
+
 /// Changements montrés en entier (aucune limite de champs ni de longueur : la taille de la question est bornée à
 /// part) ; valeurs déjà masquées par le diff.
 fn full_changes(changes: &[FieldChange]) -> String {
@@ -176,6 +196,16 @@ fn full_changes(changes: &[FieldChange]) -> String {
 
 fn invalid(index: usize, msg: impl std::fmt::Display) -> ServiceError {
     ServiceError::InvalidInput(format!("opération {index} : {msg}"))
+}
+
+/// Contexte d'un échec de lot : opération en cause, cibles touchées, écritures enregistrées, écritures en attente
+/// d'avant le lot par cible.
+struct Failure<'a> {
+    index: usize,
+    total: usize,
+    touched: &'a [String],
+    recorded: &'a [(String, usize)],
+    from: &'a HashMap<String, usize>,
 }
 
 /// Cibles d'apply du lot et type dont l'apply les charge toutes : une seule cible, ou le pare-feu
@@ -284,6 +314,8 @@ impl OpnsenseService {
         let mut saved: Option<(BackupRecord, BackupRecord)> = None;
         let mut results = Vec::with_capacity(total);
         let mut touched: Vec<String> = Vec::new();
+        // Écritures enregistrées (réussies ou d'issue inconnue), dans l'ordre : (cible, rang de l'opération).
+        let mut recorded: Vec<(String, usize)> = Vec::new();
         for (i, p) in prepared.into_iter().enumerate() {
             let index = i + 1;
             let mut item = p.outcome(index, "unchanged");
@@ -310,8 +342,14 @@ impl OpnsenseService {
             let done = match step {
                 Ok(()) => {
                     touched.retain(|t| *t != target);
-                    touched.push(target);
-                    self.commit(op).await.map_err(|e| module_missing(spec, e))
+                    touched.push(target.clone());
+                    let count = || self.changesets(|m| m.get(&target).map_or(0, |c| c.mutations.len()));
+                    let before = count();
+                    let done = self.commit(op).await.map_err(|e| module_missing(spec, e));
+                    if count() > before {
+                        recorded.push((target, index));
+                    }
+                    done
                 }
                 Err(e) => Err(e),
             };
@@ -324,7 +362,10 @@ impl OpnsenseService {
                     item.warnings = c.warnings;
                     results.push(item);
                 }
-                Err(e) => return Err(self.batch_failed(index, total, e, &touched, &from, saved.as_ref()).await),
+                Err(e) => {
+                    let ctx = Failure { index, total, touched: &touched, recorded: &recorded, from: &from };
+                    return Err(self.batch_failed(ctx, e, saved.as_ref()).await);
+                }
             }
         }
         let (backup, reference) = saved.map_or((None, None), |(b, r)| (Some(b), Some(r)));
@@ -352,7 +393,7 @@ impl OpnsenseService {
         let writes = prepared.iter().filter(|p| p.op.is_some()).count();
         let critical = prepared.iter().any(|p| p.op.is_some() && (p.spec.critical_writes || critical_module(p.spec)));
         let mut message = format!(
-            "Exécuter ce lot de {writes} écriture(s) ({}) ? Exécutées dans l'ordre ; si l'une échoue, celles du lot déjà faites sont défaites. Rien n'est actif avant apply (confirmé à part).{}",
+            "Exécuter ce lot de {writes} écriture(s) ({}) ? Exécutées dans l'ordre ci-dessous, jamais réordonnées ; si l'une échoue, celles du lot déjà faites sont défaites (ordre inverse). Rien n'est actif avant apply (confirmé à part).{}",
             targets.join(" + "),
             if critical {
                 " OPÉRATION SENSIBLE : une fois appliquée, une erreur peut couper le réseau ou l'accès d'administration."
@@ -573,29 +614,30 @@ impl OpnsenseService {
             detail: detail.into(),
         };
         let again = self.fetch(spec, uuid).await?;
-        if &again != current {
+        if stored(&again) != stored(current) {
             return Err(changed("objet modifié"));
         }
         if *verb == BatchVerb::Delete {
             let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
-            let now = self.cascade_children(kind, uuid).await.map(|c| cascade_value(&c));
-            if now.as_ref() != cascade {
+            let now = self.cascade_children(kind, uuid).await.map(|c| stored(&cascade_value(&c)));
+            if now != cascade.map(stored) {
                 return Err(changed("objets rattachés modifiés ou illisibles"));
             }
         }
         Ok(())
     }
 
-    /// Échec d'une opération : défait les écritures du lot (cibles dans l'ordre inverse de leur dernière écriture).
+    /// Échec d'une opération : défait les écritures du lot (cibles dans l'ordre inverse de leur dernière écriture ;
+    /// dans une cible, objets dans l'ordre inverse de leur écriture). Le message dit exactement ce qui a été fait,
+    /// défait et laissé en place ; `mutations[]` est rendu dans l'ordre d'exécution, chaque écriture portant le rang
+    /// de son opération (`index`).
     async fn batch_failed(
         &self,
-        index: usize,
-        total: usize,
+        ctx: Failure<'_>,
         error: ServiceError,
-        touched: &[String],
-        from: &HashMap<String, usize>,
         saved: Option<&(BackupRecord, BackupRecord)>,
     ) -> ServiceError {
+        let Failure { index, total, touched, recorded, from } = ctx;
         // Le message d'origine est recopié dans l'erreur du lot : masqué ici (la couche MCP ne masque que les erreurs
         // d'API et les erreurs inattendues de premier niveau).
         let error = match error {
@@ -610,12 +652,25 @@ impl OpnsenseService {
             let s = self
                 .rollback_target(target, &mut part, ChangesetState::Partial, from.get(target).copied().unwrap_or(0))
                 .await;
-            report.mutations.extend(part.mutations);
+            // k-ième écriture du lot sur cette cible ↔ k-ième opération enregistrée pour elle.
+            let mut ranks = recorded.iter().filter(|(t, _)| t == target).map(|(_, i)| *i);
+            for mut m in part.mutations {
+                m.index = ranks.next();
+                report.mutations.push(m);
+            }
             if s != ChangesetState::Partial {
                 state = s;
             }
         }
+        report.mutations.sort_by_key(|m| m.index.unwrap_or(usize::MAX));
         report.pending_targets = self.pending_targets("");
+        // « rien n'a été modifié » d'une modification concurrente ne vaut que pour l'opération refusée, pas pour le lot.
+        let message = match &error {
+            ServiceError::ConcurrentModification { kind, uuid, detail } => format!(
+                "{kind} {uuid} a changé depuis la confirmation ({detail}) : cette opération n'a pas été exécutée"
+            ),
+            other => other.to_string(),
+        };
         let api = match &error {
             ServiceError::Api(_) => Some(error.to_json()),
             _ => None,
@@ -628,7 +683,7 @@ impl OpnsenseService {
         ServiceError::BatchFailed {
             index,
             total,
-            message: error.to_string(),
+            message,
             cause: error.code(),
             api,
             reference,

@@ -313,8 +313,30 @@ async fn indeterminate_update_and_delete_are_verified() {
     assert!(out.warnings[0].contains("confirmée par relecture"));
     api.fail("kea/dhcpv4/del_reservation/r2", Fault::Interrupted);
     let err = svc.delete(KindId::of("kea.reservation"), "r2", &yes()).await.unwrap_err();
-    assert!(matches!(err, ServiceError::NotApplied { .. }), "{err}");
+    // Objet encore présent à la relecture : jamais « non appliquée » (la suppression a pu être traitée après).
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
     assert!(api.rows(res()).contains_key("r2"));
+    // Suivie comme écriture d'issue inconnue : l'apply n'y voit pas de dérive.
+    let out = svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap();
+    assert_eq!(out.status, "applied");
+}
+
+/// Réponse perdue d'une suppression qu'OPNsense traite après notre relecture (« error sending request ») : la
+/// suppression reste suivie (indéterminée), le nouvel essai répond not_found et l'apply n'est pas refusé en dérive.
+#[tokio::test]
+async fn delete_processed_after_the_reread_is_not_drift() {
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    api.fail("kea/dhcpv4/del_reservation/r2", Fault::Interrupted);
+    let err = svc.delete(k, "r2", &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+    assert!(!err.to_string().contains("nouvel essai est possible"), "{err}");
+    api.late_delete(res(), "r2");
+    let again = svc.delete(k, "r2", &yes()).await.unwrap_err();
+    assert_eq!(again.code(), "not_found");
+    let out = svc.apply(k, &yes()).await.unwrap();
+    assert_eq!(out.status, "applied", "suppression suivie, pas de refused_stale");
+    assert!(!api.rows(res()).contains_key("r2"));
 }
 
 // ---------- cibles ----------

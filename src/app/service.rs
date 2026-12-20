@@ -611,7 +611,7 @@ impl OpnsenseService {
             let resp = if get {
                 self.api.get_query(path, &query_pairs(&body)).await?
             } else {
-                self.api.post(path, Some(&body)).await?
+                self.api.post_read(path, Some(&body)).await?
             };
             let chunk: Vec<Value> = resp.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
             let n = chunk.len() as u64;
@@ -2145,6 +2145,7 @@ impl OpnsenseService {
             .iter()
             .zip(steps)
             .map(|(m, step)| MutationReport {
+                index: None,
                 kind: m.spec.id.as_str(),
                 action: m.action,
                 uuid: m.uuid.clone(),
