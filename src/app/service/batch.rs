@@ -17,7 +17,7 @@ use super::{
     crud_path, enabled_state, keygen_request, module_missing, sanitize, toggle_verb,
 };
 use crate::{
-    app::{ApplyReport, ChangesetState, Confirmer, ServiceError},
+    app::{ApplyReport, ChangesetState, Confirmer, NoProgress, ProgressSink, ServiceError, progress::Steps},
     backup::BackupRecord,
     domain::{
         item::{self, FieldChange},
@@ -245,6 +245,17 @@ impl OpnsenseService {
         dry_run: bool,
         confirmer: &dyn Confirmer,
     ) -> Result<BatchOutcome, ServiceError> {
+        self.batch_observed(ops, dry_run, confirmer, &NoProgress).await
+    }
+
+    /// Comme [`Self::batch`], avec une étape de progression par écriture faite.
+    pub async fn batch_observed(
+        &self,
+        ops: Vec<BatchOp>,
+        dry_run: bool,
+        confirmer: &dyn Confirmer,
+        progress: &dyn ProgressSink,
+    ) -> Result<BatchOutcome, ServiceError> {
         if ops.is_empty() || ops.len() > MAX_BATCH_OPS {
             return Err(ServiceError::InvalidInput(format!(
                 "un lot compte de 1 à {MAX_BATCH_OPS} opérations (reçu {})",
@@ -312,6 +323,7 @@ impl OpnsenseService {
             .map(|t| (t.clone(), self.changesets(|m| m.get(t).map_or(0, |c| c.mutations.len()))))
             .collect();
         let mut saved: Option<(BackupRecord, BackupRecord)> = None;
+        let mut steps = Steps::new(progress, u32::try_from(writes).unwrap_or(u32::MAX));
         let mut results = Vec::with_capacity(total);
         let mut touched: Vec<String> = Vec::new();
         // Écritures enregistrées (réussies ou d'issue inconnue), dans l'ordre : (cible, rang de l'opération).
@@ -361,6 +373,7 @@ impl OpnsenseService {
                     }
                     item.warnings = c.warnings;
                     results.push(item);
+                    steps.step(&format!("opération {index}/{total} écrite")).await;
                 }
                 Err(e) => {
                     let ctx = Failure { index, total, touched: &touched, recorded: &recorded, from: &from };

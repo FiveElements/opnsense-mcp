@@ -1,7 +1,7 @@
 //! Extension Tasks (SEP-2663, `io.modelcontextprotocol/tasks`) pour les opérations longues.
 //!
-//! Quand le client déclare l'extension, `apply` (rechargement + sonde de l'API pour le pare-feu, sauvegarde préalable)
-//! et `service_control` ne bloquent plus l'appel : le serveur répond `CreateTaskResult`, le client suit la tâche par
+//! Quand le client déclare l'extension, `apply` (rechargement + sonde de l'API pour le pare-feu, sauvegarde préalable),
+//! `service_control`, `action` et `batch` (hors dry_run) ne bloquent plus l'appel : le serveur répond `CreateTaskResult`, le client suit la tâche par
 //! `tasks/get` (et reçoit au mieux des `notifications/tasks`), puis lit le résultat final.
 //!
 //! La confirmation humaine se fait **dans** la tâche : statut `input_required` avec une élicitation « confirm »,
@@ -129,6 +129,8 @@ pub fn spawn(
 /// Exécute `fut` dans sa propre tâche tokio : si le futur renvoyé est abandonné (TTL de la tâche MCP dépassé,
 /// `sweep_expired` de rmcp), l'opération continue jusqu'à son terme (apply, sonde, rollback) au lieu d'être coupée
 /// entre deux écritures. Son résultat est alors perdu, mais le changeset et le verrou d'écriture restent cohérents.
+/// Un panic de l'opération est rendu en erreur générique (`interrupted`, `indeterminate`) : son message n'est que
+/// journalisé.
 fn detached(
     fut: Pin<Box<dyn Future<Output = CallToolResult> + Send>>,
 ) -> impl Future<Output = CallToolResult> + Send + 'static {
@@ -136,9 +138,10 @@ fn detached(
     async move {
         match handle.await {
             Ok(result) => result,
-            Err(e) => CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-                "opération interrompue ({e}) : vérifier l'état avec search/get"
-            ))]),
+            Err(e) => {
+                tracing::error!(error = %e, "opération en tâche interrompue : erreur générique renvoyée au client");
+                super::mrtr::tool_result::<serde_json::Value>(Err(crate::app::ServiceError::Interrupted))
+            }
         }
     }
 }
@@ -201,6 +204,12 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         let text = serde_json::to_string(&result).unwrap_or_default();
         assert!(text.contains("opération interrompue"), "{text}");
+        assert!(!text.contains("panne simulée"), "message du panic transmis : {text}");
+        let v = result.structured_content.unwrap_or_default();
+        assert_eq!(
+            (v["code"].clone(), v["indeterminate"].clone()),
+            (serde_json::json!("interrupted"), serde_json::json!(true))
+        );
     }
 
     /// Le profil release garde l'unwind : avec panic = "abort", le cas précédent tuerait le processus.

@@ -419,6 +419,8 @@ async fn a_failed_rollback_is_reported_with_its_counts() {
     let json = err.to_json();
     assert_eq!(json["status"], "partial_rollback_failed");
     assert_eq!(json["not_rolled_back"], 2);
+    let step = json["next_step"].as_str().unwrap_or_default();
+    assert!(step.contains("NE PAS appeler apply") && step.contains("rollback_pending=true"), "{step}");
 }
 
 // ---------- toggles, suppressions en cascade et réponses perdues dans un lot ----------

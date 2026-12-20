@@ -285,6 +285,15 @@ pub fn service_reloads_filter(name: &str, start_or_restart: bool) -> bool {
     start_or_restart && overrides::RELOADS_FILTER_SERVICES.contains(&name.to_ascii_lowercase().as_str())
 }
 
+/// Actions qui renvoient la configuration générée d'un service en texte (mots de passe BGP, clés OSPF…) : réponse
+/// masquée ligne par ligne (`Redactor::redact_config_text`) et humain prévenu dans la confirmation.
+const CONFIG_DUMP_ACTIONS: &[&str] = &["quagga/diagnostics/generalrunningconfig"];
+
+/// L'action renvoie une configuration générée en texte ([`CONFIG_DUMP_ACTIONS`]).
+pub fn is_config_dump(path: &ApiPath) -> bool {
+    CONFIG_DUMP_ACTIONS.iter().any(|p| matches(p, path))
+}
+
 /// Classe une action ; `Err` = l'outil `action` n'est pas le bon (message explicatif pour l'agent). Une action qui
 /// recharge pf ([`reloads_filter`]) est au moins critique.
 pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {

@@ -1268,9 +1268,17 @@ async fn api_search_falls_back_to_get_when_post_is_refused() {
     assert_eq!(page.rows[0]["uuid"], "r1");
     let q = api.queries.lock().unwrap().clone();
     assert_eq!(q.len(), 1);
-    for kv in [("current", "1"), ("rowCount", "50"), ("searchPhrase", "web")] {
+    // B1 : `searchRecordsetBase` ignore la phrase en GET : elle n'est pas envoyée mais appliquée localement
+    for kv in [("current", "1"), ("rowCount", "50"), ("searchPhrase", "")] {
         assert!(q[0].contains(&(kv.0.to_owned(), kv.1.to_owned())), "{kv:?} absent de {:?}", q[0]);
     }
+    let other = SearchOptions { phrase: Some("absent".into()), ..Default::default() };
+    let page = svc.api_search("firewall/filter/search_rule", &other, &Map::new()).await.unwrap();
+    assert!(page.rows.is_empty() && page.total == 0, "{:?}", page.rows);
+    // filtres ignorés en GET : refusés plutôt que des lignes non filtrées présentées comme filtrées
+    let filters = json!({"category": "x"}).as_object().unwrap().clone();
+    let err = svc.api_search("firewall/filter/search_rule", &SearchOptions::default(), &filters).await.unwrap_err();
+    assert!(err.to_string().contains("ignore les filtres en GET"), "{err}");
     // pas de repli pour une recherche que le catalogue sait POST
     let err = svc.api_search("unbound/settings/search_forward", &opts, &Map::new()).await.unwrap_err();
     assert!(err.to_string().contains("405"), "{err}");
@@ -1415,6 +1423,49 @@ fn every_error_json_carries_its_code() {
         report: report(),
     };
     assert_eq!(batch.to_json()["code"], "batch_failed");
+    // nouvelles erreurs : code propre, `indeterminate` gardé pour l'écriture
+    let lost = ServiceError::ActionUnreachable {
+        path: "tor/service/start".into(),
+        source: ApiError::Interrupted("délai".into()),
+        restore: "restaurer".into(),
+    };
+    let v = lost.to_json();
+    assert_eq!((v["code"].clone(), v["indeterminate"].clone()), (json!("api_unreachable"), json!(true)));
+    assert_eq!(ServiceError::Interrupted.to_json()["indeterminate"], true);
+    assert!(ServiceError::Interrupted.to_read_json().get("indeterminate").is_none());
+}
+
+/// B3 : lot en échec d'issue inconnue et rollback incomplet : `indeterminate` de premier niveau et sortie indiquée.
+#[test]
+fn batch_failure_flags_indeterminate_and_points_to_rollback_pending() {
+    use super::changeset::{
+        ApplyReport, ChangesetState, MutationReport, MutationStatus, RollbackStatus, RollbackStep, WriteAction,
+    };
+    let mutation = |status| MutationReport {
+        index: Some(1),
+        kind: "kea.reservation",
+        action: WriteAction::Delete,
+        uuid: Some("u1".into()),
+        status: MutationStatus::Succeeded,
+        error: None,
+        rollback: Some(RollbackStep { status, detail: None, new_uuid: None }),
+    };
+    let failed = |cause, status| ServiceError::BatchFailed {
+        index: 2,
+        total: 2,
+        message: "m".into(),
+        cause,
+        api: None,
+        reference: None,
+        state: ChangesetState::Partial,
+        report: Box::new(ApplyReport { mutations: vec![mutation(status)], ..Default::default() }),
+    };
+    let v = failed("indeterminate", RollbackStatus::RollbackFailed).to_json();
+    assert_eq!(v["indeterminate"], true);
+    let step = v["next_step"].as_str().unwrap_or_default();
+    assert!(step.contains("rollback_pending=true") && step.contains("kea.reservation"), "{step}");
+    let v = failed("api_error", RollbackStatus::RolledBack).to_json();
+    assert!(v.get("indeterminate").is_none() && v.get("next_step").is_none(), "{v}");
 }
 
 /// H1 : le nombre de lignes demandé fixe la taille de page envoyée au serveur (plus de rowCount figé à 50).
@@ -1445,4 +1496,37 @@ async fn api_get_slices_searches_that_ignore_paging() {
     let (svc, _, _) = service(api, false);
     let out = svc.api_get("unbound/overview/search_queries", &query).await.unwrap();
     assert!(out.get("paging").is_none());
+}
+
+/// B1 : jeu complet plus petit qu'une page, page demandée au-delà de la fin : vide (`current` annoncé = 1).
+#[tokio::test]
+async fn api_get_page_past_the_end_of_an_ignored_paging_is_empty() {
+    let rows: Vec<Value> = (0..5).map(|i| json!({"id": i})).collect();
+    let api = FakeApi::new()
+        .on("unbound/overview/search_queries", json!({"rows": rows, "total": 5, "current": 1, "rowCount": 5}));
+    let (svc, _, _) = service(api, false);
+    let query = json!({"current": 2, "rowCount": 10}).as_object().unwrap().clone();
+    let out = svc.api_get("unbound/overview/search_queries", &query).await.unwrap();
+    assert_eq!(out["rows"], json!([]), "{out}");
+    assert_eq!((out["total"].clone(), out["current"].clone()), (json!(5), json!(2)));
+}
+
+/// B1 : searchPhrase refusée dans api_get (ignorée en GET par `searchRecordsetBase`) ; vide acceptée.
+#[test]
+fn api_get_refuses_a_search_phrase() {
+    let q = |v: Value| v.as_object().unwrap().clone();
+    use crate::domain::catalog::Catalog;
+    let err =
+        Catalog::check_query("unbound", "overview", "search_queries", &q(json!({"searchPhrase": "x"}))).unwrap_err();
+    assert!(err.contains("api_search"), "{err}");
+    assert!(Catalog::check_query("unbound", "overview", "search_queries", &q(json!({"searchPhrase": ""}))).is_ok());
+}
+
+/// B4 : ZeroTier n'enregistre que la configuration à la création et à la modification (join/leave par toggle).
+#[test]
+fn zerotier_writes_say_that_only_toggle_joins() {
+    let step = OpnsenseService::saved_next_step(KindId::of("zerotier.network.network").spec());
+    assert!(step.contains("toggle") && step.contains("n'est pas (re)joint"), "{step}");
+    let other = OpnsenseService::saved_next_step(KindId::of("kea.reservation").spec());
+    assert!(other.contains("apply"), "{other}");
 }

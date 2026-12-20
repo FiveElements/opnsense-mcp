@@ -28,6 +28,11 @@ firewall.group. Flux CRUD détaillé : instructions du serveur et list_kinds.
   seulement possible (alias, source non résolue) est cité dans la confirmation renforcée.
 - Renoncer avant l'apply : apply(kind, rollback_pending=true) défait les écritures en attente de la cible (un objet
   supprimé revient avec un nouvel uuid).
+- `batch_failed` : le lot s'est arrêté ; lire written, rolled_back, not_rolled_back. Si not_rolled_back > 0
+  (rollback incomplet), NE PAS appliquer : suivre next_step (apply(kind, rollback_pending=true)). Avec
+  indeterminate=true, l'opération en échec a peut-être eu lieu : relire avec get/search avant toute reprise.
+- `confirmation_timeout` : l'utilisateur n'a pas répondu dans le délai ; rien n'a été modifié. Relancer l'appel
+  seulement s'il le souhaite (une acceptation tardive du premier dialogue est sans effet).
 - `refused_stale` : la configuration a changé hors de ce serveur. Relire ; accept_drift=true seulement si
   l'utilisateur accepte de charger ces changements.
 - Après un apply réussi, pas de retour arrière automatique (OPNsense 26.x) : en cas de coupure, restaurer la

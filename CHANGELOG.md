@@ -79,6 +79,31 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
     dépendances Python installées avec `--require-hashes`, sources core et plugins lues au commit du tag.
   - Attente sur l'état au lieu d'un délai fixe dans `mcp_events` ; en-tête de l'auto-merge Dependabot à jour
     (`flake-check` aussi requis).
+- **Sécurité : réponses de l'outil `action` masquées comme une lecture.** Champs secrets déclarés par les modèles du
+  module (`secret_fields`) et secrets reconnaissables dans le texte libre (PEM, clés, URL), en plus du masquage par
+  nom. Configuration générée renvoyée en texte (`quagga/diagnostics/generalrunningconfig` : mots de passe BGP, clés
+  OSPF) : tout ce qui suit un mot secret (`password`, `…-key`, `key-string`, `secret`…) est masqué ligne par ligne,
+  et la confirmation prévient que la réponse contient la configuration du service.
+- **Panic d'un appel d'outil : toujours une réponse.** Hors tâche, un panic laissait le client sans réponse
+  (l'annonce de 0.3.2, « capturé dans un handler », était inexacte : seules les tâches l'étaient). `call_tool` le
+  capture désormais ; en tâche comme hors tâche, l'erreur est générique (`code: interrupted`, `indeterminate` pour un
+  outil qui écrit) et le message du panic n'est plus transmis, seulement journalisé.
+- **Action qui recharge pf en échec, puis API injoignable** : `code: api_unreachable` (au lieu de `unexpected`),
+  `indeterminate` de l'erreur d'origine conservé, sauvegarde à restaurer dans `restore`.
+- **`batch_failed`** : `indeterminate: true` de premier niveau quand l'opération en échec est d'issue inconnue, et
+  `next_step` (ne pas appliquer, `apply(kind, rollback_pending=true)`) quand le rollback est incomplet. Le skill
+  `firewall-change` traite `batch_failed` et `confirmation_timeout`.
+- **MRTR : question reposée expliquée.** Accord arrivé après le délai, lié à une question qui a changé ou déjà utilisé :
+  la nouvelle question dit pourquoi elle est reposée.
+- **`batch`** : progression notifiée par écriture, et exécution en tâche (SEP-2663) si le client la déclare.
+- **`resources/read`** : erreurs explicites (module absent → resource introuvable -32002 ; `code` et `uri` dans
+  `data`, jamais `indeterminate`) au lieu d'un -32603 opaque.
+- **Recherches lues en GET (`searchRecordsetBase`)** : la phrase et les filtres y sont ignorés par OPNsense.
+  `api_get` refuse `searchPhrase` (utiliser `api_search`) ; le repli GET d'`api_search` applique la phrase
+  localement après masquage et refuse les filtres. Une page au-delà de la fin est vide (et non la page 1). Message
+  « réponse > 64 Ko » corrigé.
+- **ZeroTier** : les erreurs de `set` (champ `validation` au singulier) sont rendues champ par champ ; create et
+  update disent qu'ils n'enregistrent que la configuration (join/leave seulement par toggle ou delete).
 
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 

@@ -23,7 +23,7 @@ pub enum ApiError {
     /// Bug d'OPNsense 26.7 : au-delà d'environ 64 Ko, le corps chunked arrive corrompu (`error decoding response body`,
     /// JSON tronqué). `received` : octets reçus avant l'erreur.
     #[error(
-        "réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search (query limit/rowCount/current d'api_get ; {received} octets reçus : {detail})"
+        "réponse > 64 Ko corrompue par OPNsense, paginer ou utiliser api_search (rows d'api_search, pages servies en POST ; limit d'api_get pour un journal : rowCount/current d'api_get sont ignorés en GET par la plupart des recherches ; {received} octets reçus : {detail})"
     )]
     Oversized { received: usize, detail: String },
     #[error("{}", rejected_message(result, validations))]

@@ -88,6 +88,15 @@ pub enum ServiceError {
     /// Échec d'un appel à l'API sur un chemin donné (lectures génériques, actions, services) ; erreur déjà masquée.
     #[error("{path} : {source}")]
     ApiAt { path: String, source: ApiError },
+    /// Action qui recharge pf en échec, puis API injoignable à la sonde : l'action (et le rechargement) a pu avoir lieu.
+    /// L'erreur d'origine garde son `indeterminate` ; la sauvegarde à restaurer est donnée à part.
+    #[error("{path} : {source} ; {restore}")]
+    ActionUnreachable { path: String, source: ApiError, restore: String },
+    /// Panic pendant l'opération (bogue) : réponse générique, le détail n'est que journalisé.
+    #[error(
+        "opération interrompue par une erreur interne du serveur : état inconnu, une écriture a pu avoir lieu ; vérifier avec search/get (et pending_targets) avant toute reprise"
+    )]
+    Interrupted,
     /// Lecture coûteuse abandonnée après son délai (recherche bornée, ex. alertes IDS) : rien n'a été modifié.
     #[error("{path} : lecture abandonnée après {secs} s (OPNsense trop lent) ; {hint}")]
     ReadTimeout { path: String, secs: u64, hint: &'static str },
@@ -140,6 +149,22 @@ fn batch_state(report: &ApplyReport) -> String {
     }
 }
 
+/// Sortie d'un lot dont le rollback est incomplet : défaire, jamais appliquer (l'apply chargerait les écritures
+/// restantes).
+fn batch_next_step(report: &ApplyReport, not_rolled_back: usize) -> Option<String> {
+    if not_rolled_back == 0 {
+        return None;
+    }
+    let kind = report
+        .mutations
+        .iter()
+        .find(|m| m.rollback.as_ref().is_none_or(|r| r.status != RollbackStatus::RolledBack))?
+        .kind;
+    Some(format!(
+        "NE PAS appeler apply : il chargerait les {not_rolled_back} écriture(s) non défaite(s). Les défaire avec apply(kind=\"{kind}\", rollback_pending=true) (confirmation de l'utilisateur ; défait aussi les écritures en attente d'avant le lot sur cette cible), puis vérifier avec search/get"
+    ))
+}
+
 fn reference_hint(reference: Option<&str>) -> String {
     match reference {
         Some(file) => format!(
@@ -161,6 +186,8 @@ impl ServiceError {
     pub fn code(&self) -> &'static str {
         match self {
             ServiceError::Api(_) | ServiceError::ApiAt { .. } => "api_error",
+            ServiceError::ActionUnreachable { .. } => "api_unreachable",
+            ServiceError::Interrupted => "interrupted",
             ServiceError::ReadTimeout { .. } => "read_timeout",
             ServiceError::Backup(_) => "backup_failed",
             ServiceError::WritesDisabled => "writes_disabled",
@@ -217,6 +244,9 @@ impl ServiceError {
                 }
                 v
             }
+            ServiceError::Interrupted => json!({
+                "error": "lecture interrompue par une erreur interne du serveur : aucune modification, nouvel essai possible"
+            }),
             other => {
                 let mut v = other.to_json();
                 if let Some(o) = v.as_object_mut() {
@@ -249,6 +279,17 @@ impl ServiceError {
                 merge_report(&mut v, report);
                 v
             }
+            ServiceError::ActionUnreachable { path, source, restore } => {
+                let mut v = source.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("error".into(), json!(self.to_string()));
+                    o.insert("status".into(), json!("api_unreachable"));
+                    o.insert("path".into(), json!(path));
+                    o.insert("restore".into(), json!(restore));
+                }
+                v
+            }
+            ServiceError::Interrupted => json!({ "error": self.to_string(), "indeterminate": true }),
             ServiceError::BatchFailed { index, cause, api, reference, state, report, .. } => {
                 let (written, undone) = batch_counts(report);
                 let mut v = json!({
@@ -269,6 +310,15 @@ impl ServiceError {
                     }
                 }
                 merge_report(&mut v, report);
+                if let Some(o) = v.as_object_mut() {
+                    // Opération en échec d'issue inconnue : même drapeau de premier niveau que les écritures unitaires.
+                    if *cause == "indeterminate" {
+                        o.insert("indeterminate".into(), json!(true));
+                    }
+                    if let Some(step) = batch_next_step(report, written.saturating_sub(undone)) {
+                        o.insert("next_step".into(), json!(step));
+                    }
+                }
                 v
             }
             ServiceError::Stale { report, .. } => {

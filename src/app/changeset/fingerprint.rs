@@ -118,7 +118,10 @@ where
             break;
         };
         let n = chunk.len() as u64;
-        if n > size {
+        // `searchRecordsetBase` en GET : jeu complet (plus de lignes que `rowCount`), toujours annoncé en page 1
+        // (`current`) ; une page au-delà de la fin est alors vide, jamais la page 1 renvoyée à sa place.
+        let echoed = resp.get("current").and_then(Value::as_u64);
+        if n > size || echoed.is_some_and(|c| c != page + 1) {
             // pagination ignorée : jeu complet depuis la première ligne
             out.rows = chunk.iter().skip(index(offset)).take(index(count)).cloned().collect();
             out.totals = vec![Some(total.unwrap_or(n).max(n))];
@@ -483,7 +486,8 @@ mod tests {
             self.calls.lock().unwrap().push((current, size));
             let row = |i: u64| json!({"uuid": format!("u{i}")});
             if self.ignore_paging {
-                return Ok(json!({"rows": (0..self.n).map(row).collect::<Vec<_>>(), "total": self.n}));
+                // `searchRecordsetBase` en GET : jeu complet, toujours annoncé en page 1
+                return Ok(json!({"rows": (0..self.n).map(row).collect::<Vec<_>>(), "total": self.n, "current": 1}));
             }
             let start = (current - 1) * size;
             let page: Vec<u64> = (start..(start + size).min(self.n)).collect();
@@ -554,5 +558,19 @@ mod tests {
         assert_eq!(ids(&got.rows), (50..60).collect::<Vec<_>>());
         assert_eq!(got.totals, [Some(120)]);
         assert_eq!(pager.calls.lock().unwrap().len(), 1);
+    }
+
+    /// B1 : pagination ignorée et jeu complet plus petit qu'une page : une page au-delà de la fin est vide (jamais la
+    /// page 1 renvoyée à sa place), repérée par le `current` annoncé.
+    #[tokio::test]
+    async fn a_page_past_the_end_of_an_ignored_paging_is_empty() {
+        let pager = Pager { ignore_paging: true, ..Pager::new(30) };
+        let got = pager.range(50, 50).await.unwrap();
+        assert!(got.rows.is_empty(), "{:?}", got.rows);
+        assert_eq!(got.totals, [Some(30)]);
+        assert_eq!(pager.calls.lock().unwrap().clone(), [(2, 50)]);
+        // première page : inchangée
+        let pager = Pager { ignore_paging: true, ..Pager::new(30) };
+        assert_eq!(ids(&pager.range(0, 50).await.unwrap().rows), (0..30).collect::<Vec<_>>());
     }
 }
