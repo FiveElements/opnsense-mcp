@@ -3,6 +3,39 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
+
+
+### Features
+
+* **app:** sûreté transactionnelle des écritures (dérive, rollback, écritures indéterminées) ([7076c75](https://github.com/FiveElements/opnsense-mcp/commit/7076c758f3292808d67c4b5c5ca41e093fc7c42b))
+* **domain:** couverture DNS et DHCP (Unbound, dnsmasq, Kea v4/v6) ([89ae116](https://github.com/FiveElements/opnsense-mcp/commit/89ae11681a2db40cca3ffc1b2f9747080473c9b5))
+* **domain:** couverture VPN et plugins (WireGuard, OpenVPN, IPsec, HAProxy, nginx, Caddy, ACME, FRR…) ([2043514](https://github.com/FiveElements/opnsense-mcp/commit/204351460f6791609eea64cf7d5bd2dd7c5075ba))
+* **domain:** domaine système (interfaces, routes, trust, firmware, sauvegardes…) et kinds « settings » ([debb8b4](https://github.com/FiveElements/opnsense-mcp/commit/debb8b4a3c09bce5f9f4d628b2b159b9be628125))
+* **domain:** registre de kinds généré depuis OPNsense 26.7.11, api_search et action ([fdd8f28](https://github.com/FiveElements/opnsense-mcp/commit/fdd8f280da9738b84d93f82cc9b0b3797ecdb4ef))
+* **firewall:** couverture du domaine pare-feu et NAT, contrôle anti-lockout avant apply ([17a8f0e](https://github.com/FiveElements/opnsense-mcp/commit/17a8f0ee2203edef50cab1f542e6ee1f9effed7b))
+* **mcp:** MCP 2026-07-28 — confirmations MRTR signées et extension Tasks ([ba07459](https://github.com/FiveElements/opnsense-mcp/commit/ba074591e1983d82bcbdf13966f0fae683dc3beb))
+* **mcp:** progression, journal MCP et abonnements aux resources ([8a35a3c](https://github.com/FiveElements/opnsense-mcp/commit/8a35a3cc08853673beb91785d0f8e77eda388406))
+* serveur MCP OPNsense en Rust (rmcp 3.16) ([49377e9](https://github.com/FiveElements/opnsense-mcp/commit/49377e94b11a3f1bb59ed1307eac2770233f7407))
+
+
+### Bug Fixes
+
+* **app:** sûreté des écritures (P0/P1 de l'audit homelab) ([f58c1c8](https://github.com/FiveElements/opnsense-mcp/commit/f58c1c8addc2778875ea08179643a0b7d8018eff))
+* arrêt propre, transport HTTP, journaux, client OPNsense et sauvegardes (audit final) ([c115fb2](https://github.com/FiveElements/opnsense-mcp/commit/c115fb2cb21fb8472cfacc2687c3c3a14773eafb))
+* **changeset:** corrections des audits sur service, changeset, confirmations et anti-verrouillage ([c35994d](https://github.com/FiveElements/opnsense-mcp/commit/c35994d5277837a80f799e0cbb1a40c4e907ec32))
+* corrections des tests réels en lecture seule (26.7.11) ([5c2ccf1](https://github.com/FiveElements/opnsense-mcp/commit/5c2ccf17da100149ee2e4b1306a2f6c19eb91c22))
+* **domaine:** exécution de commandes, secrets, bascules et niveaux de risque du registre ([b15e02d](https://github.com/FiveElements/opnsense-mcp/commit/b15e02d3bff2ad0ea05133d16e0689df35300ca6))
+* masquage des webhooks et URL à jeton, alertes IDS bornées, vue réduite du firmware ([d71eda8](https://github.com/FiveElements/opnsense-mcp/commit/d71eda874fcb9cb693203dea5b1a4a5b76fa042b))
+* **search:** charger les recherches par pages serveur de 50 lignes ([deed3d0](https://github.com/FiveElements/opnsense-mcp/commit/deed3d043ef7618e680b28ff92c267e106e2fefd))
+* **securite:** durcir TLS, transport HTTP et arguments des outils MCP ([4fd6f48](https://github.com/FiveElements/opnsense-mcp/commit/4fd6f48069cece676bff3e5c367ec7e510597914))
+* **securite:** renforcer le masquage des secrets et la liste de refus d'api_get ([0e447bb](https://github.com/FiveElements/opnsense-mcp/commit/0e447bb0f3338f1e81fe661eb4a65522bb78585d))
+
+
+### Performance Improvements
+
+* **search:** retirer les libellés « %champ » dupliqués hors full ([b8196b3](https://github.com/FiveElements/opnsense-mcp/commit/b8196b3a8f2559bcfe633ea406878586891c2362))
+
 ## [0.3.0](https://github.com/FiveElements/opnsense-mcp/releases/tag/v0.3.0) (2026-12-20)
 
 Première version publiée avec un journal : cette section résume tout ce qui a été fait depuis le premier commit.
