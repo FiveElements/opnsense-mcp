@@ -365,7 +365,13 @@ async fn other_pending_targets_are_listed() {
 
 #[tokio::test]
 async fn recent_foreign_revision_and_redacted_diff_are_reported() {
+    // lignes échappées en HTML comme celles d'OPNsense, bloc <revision> avec le jeton d'API du compte qui écrit
     let api = model().diff(&[
+        "@@ -2,4 +2,4 @@",
+        " &lt;revision&gt;",
+        "-  &lt;user_apitoken&gt;APITOKENSECRET1&lt;/user_apitoken&gt;",
+        "+  &lt;user_apitoken&gt;APITOKENSECRET2&lt;/user_apitoken&gt;",
+        " &lt;/revision&gt;",
         "@@ -10,3 +10,3 @@",
         "-          <description>old</description>",
         "+          <description>salon</description>",
@@ -393,8 +399,14 @@ async fn recent_foreign_revision_and_redacted_diff_are_reported() {
     assert_eq!(diff.from, revision.id);
     assert!(diff.lines.iter().any(|l| l.contains("salon")));
     let text = serde_json::to_string(&applied).unwrap();
-    assert!(!text.contains("SUPERSECRET"), "{text}");
+    assert!(!text.contains("SUPERSECRET") && !text.contains("APITOKENSECRET"), "{text}");
+    assert!(!text.contains("revision&gt;") && !text.contains("revision>"), "bloc <revision> retiré : {text}");
     assert!(text.contains("<psk><set></psk>"));
+    // diff de l'ancienne révision (---) vers la nouvelle (+++) : OPNsense compare {b} → {a}
+    let newest = applied.report.foreign_revisions[0].id.clone();
+    assert_eq!(diff.to, newest);
+    let wanted = format!("core/backup/diff/this/{newest}/{}", revision.id);
+    assert!(api.calls().iter().any(|c| c.path == wanted), "{wanted}");
 }
 
 // ---------- confirmations ----------

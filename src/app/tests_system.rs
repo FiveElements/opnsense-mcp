@@ -459,7 +459,7 @@ async fn backups_list_and_masked_diff_are_readable_but_not_downloads() {
         )
         .on(
             "core/backup/diff/this/config-1.xml/config-2.xml",
-            json!({"items": ["-  &lt;password&gt;hunter2&lt;/password&gt;", "+  &lt;password&gt;s3cret&lt;/password&gt;", " &lt;hostname&gt;fw&lt;/hostname&gt;"]}),
+            json!({"items": ["-  &lt;password&gt;hunter2&lt;/password&gt;", "+  &lt;password&gt;s3cret&lt;/password&gt;", " &lt;hostname&gt;fw&lt;/hostname&gt;", " &lt;revision&gt;", "-  &lt;user_apitoken&gt;APITOKENSECRET&lt;/user_apitoken&gt;", " &lt;/revision&gt;"]}),
         );
     let (svc, api, _) = service(api);
     let list = svc.api_get("core/backup/backups/this", &Map::new()).await.unwrap();
@@ -470,6 +470,7 @@ async fn backups_list_and_masked_diff_are_readable_but_not_downloads() {
         json!(["-  <password><set></password>", "+  <password><set></password>", " <hostname>fw</hostname>"])
     );
     assert!(!diff.to_string().contains("hunter2") && !diff.to_string().contains("s3cret"));
+    assert!(!diff.to_string().contains("APITOKENSECRET"), "jeton d'API du bloc <revision> retiré");
     for refused in ["core/backup/download/this", "core/backup/delete_backup/config-1.xml"] {
         assert!(svc.api_get(refused, &Map::new()).await.is_err(), "{refused}");
     }

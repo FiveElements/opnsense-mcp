@@ -883,6 +883,16 @@ pub fn module_secret_fields(module: &str) -> &'static [String] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// Champs secrets déclarés par les modèles de tous les kinds (union triée, sans doublon). Sert au masquage des diffs
+/// de config.xml, qui couvrent tous les modules : masquer un champ de même nom ailleurs ne fait que cacher davantage.
+pub fn all_secret_fields() -> &'static [String] {
+    static ALL: OnceLock<Vec<String>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let all: BTreeSet<String> = KindId::all().flat_map(|k| k.spec().secret_fields.iter().cloned()).collect();
+        all.into_iter().collect()
+    })
+}
+
 /// Le contrôleur porte un kind à champs secrets : sa recherche OPNsense (`searchBase` sans liste de champs) cherche
 /// la phrase dans **tous** les champs du modèle, secrets compris, et un `total` non nul suffirait à reconstruire un
 /// secret par sous-chaînes. La phrase n'y est donc jamais transmise : elle est appliquée localement après masquage.
