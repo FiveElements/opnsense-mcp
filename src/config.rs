@@ -471,8 +471,8 @@ mod tests {
         let key = creds.path().join("apikey");
         std::fs::write(&key, "key=a\nsecret=b\n").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o440)).unwrap();
-        let bare = bare();
-        assert_eq!(bare.credentials_in(Some(creds.path())).unwrap().1.expose(), "b");
+        let plain = bare();
+        assert_eq!(plain.credentials_in(Some(creds.path())).unwrap().1.expose(), "b");
         let mut cfg = bare();
         cfg.api_key_file = Some(key.clone());
         assert!(cfg.credentials_in(Some(creds.path())).is_ok(), "%d/apikey explicite");
