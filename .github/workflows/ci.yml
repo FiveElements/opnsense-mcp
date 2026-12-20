@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  # Aussi lancé par release-please.yml (job release-pr-ci) sur la branche de la PR de release, ouverte avec
+  # GITHUB_TOKEN donc sans run pull_request : ses check runs, dont ci-success, portent sur la tête de la PR.
   workflow_dispatch:
 
 permissions:

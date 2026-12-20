@@ -3,6 +3,16 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## Unreleased
+
+### Intégration continue
+
+- **CI sur la PR de release sans secret** : la PR de release-please, ouverte avec `GITHUB_TOKEN`, ne déclenchait pas
+  la CI (run `pull_request` en `action_required`) et le check requis `ci-success` n'était jamais rapporté. Le job
+  `release-pr-ci` de `release-please.yml` lance désormais `ci.yml` par `workflow_dispatch` sur la branche de la PR
+  dès qu'elle est créée ou mise à jour (droit `actions: write` seul, sans checkout) ; `RELEASE_PLEASE_TOKEN` reste
+  facultatif et, s'il existe, ce lancement est omis.
+
 ## [0.3.0](https://github.com/FiveElements/opnsense-mcp/releases/tag/v0.3.0) (2026-12-20)
 
 Première version publiée avec un journal : cette section résume tout ce qui a été fait depuis le premier commit.

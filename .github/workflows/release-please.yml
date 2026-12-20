@@ -20,17 +20,50 @@ jobs:
     outputs:
       release_created: ${{ steps.rp.outputs.release_created }}
       tag_name: ${{ steps.rp.outputs.tag_name }}
+      # Vrai seulement si la PR de release a été créée ou mise à jour pendant cette exécution (rien si inchangée).
+      prs_created: ${{ steps.rp.outputs.prs_created }}
+      prs: ${{ steps.rp.outputs.prs }}
     steps:
       - id: rp
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
-          # Une PR ouverte avec GITHUB_TOKEN ne déclenche aucun workflow : « ci-success » (check requis) ne tournerait
-          # jamais sur la PR de release. Fournir RELEASE_PLEASE_TOKEN (jeton d'une GitHub App dédiée, ou PAT à grain
-          # fin limité à ce dépôt : contents et pull-requests en écriture) ; à défaut, repli sur GITHUB_TOKEN et
-          # relance manuelle de la CI sur la PR (voir README, CI/CD).
+          # Une PR ouverte ou mise à jour avec GITHUB_TOKEN ne déclenche pas la CI (run pull_request laissé en
+          # « action_required ») : le job release-pr-ci ci-dessous lance alors ci.yml par workflow_dispatch, seule
+          # exception à cette règle. RELEASE_PLEASE_TOKEN (GitHub App ou PAT à grain fin) reste facultatif : s'il
+          # existe, la PR déclenche la CI normalement et release-pr-ci ne fait rien (voir README, CI/CD).
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  # La CI d'une PR de release ouverte par GITHUB_TOKEN : workflow_dispatch est l'exception documentée (« workflow_dispatch
+  # and repository_dispatch events always create workflow runs »). Le run part sur le dernier commit de la branche de la
+  # PR, ses jobs créent leurs check runs sur ce SHA, dont « ci-success », check requis par la protection de main.
+  # Pas de checkout ni de code de la PR exécuté ici ; seul droit : actions: write. Pas de boucle : ci.yml ne déclenche
+  # rien. Pas de doublon : rien n'est lancé si la PR est inchangée (prs_created faux) ou si RELEASE_PLEASE_TOKEN existe.
+  release-pr-ci:
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      HAS_RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+    steps:
+      - name: Lancer ci.yml sur la branche de la PR de release
+        if: env.HAS_RELEASE_PLEASE_TOKEN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRS: ${{ needs.release-please.outputs.prs }}
+        run: |
+          jq -r '.[].headBranchName' <<<"$PRS" | while IFS= read -r branch; do
+            case "$branch" in
+              release-please--*) ;;
+              *) echo "::error::branche de PR inattendue : $branch"; exit 1 ;;
+            esac
+            echo "workflow_dispatch de ci.yml sur $branch"
+            gh workflow run ci.yml --ref "$branch"
+          done
 
   binaries:
     needs: release-please
