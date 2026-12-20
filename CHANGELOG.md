@@ -3,6 +3,34 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## Unreleased
+
+### Corrections
+
+- **Anti-lockout : modification GUI non appliquée détectée au moment du contrôle.** Les révisions de `config.xml`
+  d'un autre compte depuis le dernier rechargement de pf fait par le MCP (à défaut des dernières 24 h) sont lues
+  avant tout rechargement (apply, action, `service_control`) ; s'il y en a (ou si l'historique est illisible), un
+  blocage certain déjà enregistré hors du chemin du MCP est refusé par prudence au lieu d'être présenté comme
+  « n'aggravant pas ». `accept_drift=true` (après vérification) l'applique avec une confirmation qui dit que le
+  blocage serait chargé. Le message d'un blocage déjà présent est exact (supposé chargé, chargé sinon).
+- **Anti-lockout : refus prudent explicite.** Il cite la cause (dérive, écriture incertaine comme une suppression
+  de règle à la réponse perdue, écriture de groupe en attente, révision d'un autre compte) et la marche à suivre
+  (vérifier par `get`, `rollback_pending=true`, `accept_drift=true`).
+- **Rechargements de pf oubliés.** `interfaces/settings/reconfigure` et `tayga/service/reconfigure` (apply
+  critique, contrôle anti-lockout, écritures pare-feu chargées annoncées), `tayga/service/start|restart` (action
+  critique) ; `service_control` start/restart de WireGuard, Tayga et OpenVPN passe par le même contrôle que
+  l'action équivalente (refus si des écritures pare-feu sont en attente, anti-lockout, confirmation critique même
+  pour `start`, sauvegarde, sonde de l'API).
+- **Anti-lockout en IPv6.** Le filtre d'états envoyé à `query_states` est l'adresse seule (`[v6]:port` n'était
+  pas lu comme une adresse par `states.py` et ne retenait aucun état) ; les faux OPNsense appliquent désormais ce
+  filtre comme `states.py`.
+- **Chemin du MCP derrière un NAT.** États pf lus sans état TCP établi de la source du MCP (ou sur plusieurs
+  interfaces) : chemin indéterminé, signalé, au lieu du réseau d'interface qui contient l'adresse locale ; seuls
+  les états entrants TCP `ESTABLISHED:ESTABLISHED` comptent.
+- **Rechargements asynchrones signalés.** Signature ACME : la confirmation et le compte rendu disent que le
+  rechargement de pf viendra plus tard, hors de la sonde ; une écriture pare-feu laissée en attente est signalée
+  comme chargeable à tout moment par OPNsense (DHCP/PPPoE du WAN, passerelles, cron des règles planifiées, ACME).
+
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 
 ### Corrections

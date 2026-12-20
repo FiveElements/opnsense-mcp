@@ -117,7 +117,9 @@ pub const DENIED_MODULES: &[&str] = &["auth"];
 /// d'OPNsense 26.7.11 : `invokeFirewallReload()` vrai (dnsmasq, portail captif, IPsec : `filter reload skip_alias`),
 /// `filter reload` explicite (alias, groupes, affectations d'interfaces), Tor (`reconfigure` → `start` → reload),
 /// WireGuard (rechargement si une instance est recréée), routes et passerelles (`rc.routing_configure` →
-/// `filter_configure_sync`). Le proxy n'en fait pas partie (`invokeFirewallReload` non surchargé).
+/// `filter_configure_sync`), réglages globaux des interfaces (`interface settings configure` → `pluginctl -c
+/// networking_reload` → `filter_configure`), Tayga (`reconfigure` = `stop` puis `start` →
+/// `rc.routing_configure`). Le proxy n'en fait pas partie (`invokeFirewallReload` non surchargé).
 pub const RELOADS_FILTER_APPLY: &[&str] = &[
     "firewall/alias/reconfigure",
     "firewall/group/reconfigure",
@@ -130,14 +132,17 @@ pub const RELOADS_FILTER_APPLY: &[&str] = &[
     "routes/routes/reconfigure",
     "routing/settings/reconfigure",
     "routing/group_settings/reconfigure",
+    "interfaces/settings/reconfigure",
+    "tayga/service/reconfigure",
 ];
 
 /// Actions (outil `action`, hors apply des kinds) qui rechargent aussi le filtre pf, vérifiées dans le source
 /// d'OPNsense 26.7.11 : Tor `start`/`restart` (`configdRun('filter reload')`), FTP proxy `reload` (`callBackend('reload')`
 /// → `filter reload`), signature ACME (validations HTTP et TLS-ALPN : `pfctl -f` d'une ancre puis `filter reload` au
 /// nettoyage), CrowdSec `reconfigure` (`reconfigure.sh` → `configctl filter reload`), WireGuard `start`/`restart`
-/// (`wg-service-control.php` : rechargement si une instance est recréée). Les écritures pare-feu en attente y seraient
-/// chargées sans contrôle : action critique, refusée tant qu'elles existent, contrôle anti-lockout et sonde de l'API.
+/// (`wg-service-control.php` : rechargement si une instance est recréée), Tayga `start`/`restart`
+/// (`rc.routing_configure` → `filter_configure_sync`). Les écritures pare-feu en attente y seraient chargées sans
+/// contrôle : action critique, refusée tant qu'elles existent, contrôle anti-lockout et sonde de l'API.
 pub const RELOADS_FILTER_ACTIONS: &[&str] = &[
     "tor/service/start",
     "tor/service/restart",
@@ -147,7 +152,16 @@ pub const RELOADS_FILTER_ACTIONS: &[&str] = &[
     "crowdsec/service/reconfigure",
     "wireguard/service/start",
     "wireguard/service/restart",
+    "tayga/service/start",
+    "tayga/service/restart",
 ];
+
+/// Services dont `start` et `restart` par `service_control` (`core/service/{start,restart}/{nom}`, commandes
+/// `configd` déclarées par `*_services()`) rechargent aussi le filtre pf, vérifiés dans le source d'OPNsense
+/// 26.7.11 : WireGuard (`wireguard start|restart` → `wg-service-control.php` → `filter reload` quand l'instance est
+/// recréée), Tayga (`tayga start|restart` → `rc.routing_configure` → `filter_configure_sync`), OpenVPN (instances
+/// historiques : `openvpn_configure_single` → `filter reload`). Contrôlés comme les actions qui rechargent pf.
+pub const RELOADS_FILTER_SERVICES: &[&str] = &["wireguard", "tayga", "openvpn"];
 
 /// Kinds générés retirés du registre.
 pub const DENIED_KINDS: &[&str] = &[

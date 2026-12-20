@@ -21,8 +21,8 @@
 //! renforcée.
 //!
 //! Chemin évalué : quand l'adresse source du MCP est connue, seule l'interface par laquelle il joint l'API (états pf
-//! de cette source, à défaut interface dont le réseau la contient, [`mcp_arrival`]) ; sinon toutes les interfaces
-//! d'arrivée observées, comme avant.
+//! TCP établis de cette source ; états illisibles : interface dont le réseau la contient, [`mcp_arrival`]) ; sinon
+//! (NAT, proxy…) toutes les interfaces d'arrivée observées, comme avant.
 use std::net::IpAddr;
 
 use serde::Serialize;
@@ -669,9 +669,19 @@ pub fn assess(target: &ApiTarget, before: Option<&Ruleset<'_>>, after: &Ruleset<
     out
 }
 
-/// Interfaces par lesquelles le MCP lui-même joint l'API, d'après son adresse source `source` : interfaces d'arrivée
-/// des états pf de cette source (`states`, si lus), à défaut interfaces dont le réseau contient `source`. Vide :
-/// indéterminable (NAT, proxy, réseau inconnu…).
+/// État pf entrant d'une connexion TCP établie dans les deux sens (`ESTABLISHED:ESTABLISHED`) : un SYN usurpé ou
+/// une connexion en cours d'ouverture ou de fermeture n'en est pas un.
+fn established_inbound(s: &Value) -> bool {
+    !text(s, "direction").eq_ignore_ascii_case("out")
+        && text(s, "proto").eq_ignore_ascii_case("tcp")
+        && text(s, "state").eq_ignore_ascii_case("ESTABLISHED:ESTABLISHED")
+}
+
+/// Interfaces par lesquelles le MCP lui-même joint l'API, d'après son adresse source `source`. États pf lus
+/// (`states`) : interface d'arrivée des états entrants TCP établis de cette source (la propre connexion du MCP y
+/// figure, les lectures passant par elle) ; aucun (adresse traduite : NAT d'un conteneur, d'un routeur ou d'un
+/// tunnel) ou plusieurs interfaces (état usurpé ?) : indéterminable, sans repli sur les réseaux d'interface (une
+/// coïncidence d'adressage). États illisibles : interfaces dont le réseau contient `source`. Vide : indéterminable.
 pub fn mcp_arrival(
     states: Option<&[Value]>,
     interfaces: &[Value],
@@ -680,12 +690,13 @@ pub fn mcp_arrival(
     source: IpAddr,
 ) -> Vec<String> {
     if let Some(states) = states {
-        let own: Vec<Value> =
-            states.iter().filter(|s| text(s, "src_addr").parse::<IpAddr>().ok() == Some(source)).cloned().collect();
+        let own: Vec<Value> = states
+            .iter()
+            .filter(|s| text(s, "src_addr").parse::<IpAddr>().ok() == Some(source) && established_inbound(s))
+            .cloned()
+            .collect();
         let (arrival, _) = admin_flows(&own, interfaces, ip, port);
-        if !arrival.is_empty() {
-            return arrival;
-        }
+        return if arrival.len() == 1 { arrival } else { Vec::new() };
     }
     let mut out: Vec<String> = Vec::new();
     for (id, net, bits) in networks_of(interfaces) {
@@ -1181,17 +1192,37 @@ mod tests {
             json!({"identifier": "opt4", "device": "wg1", "addr4": "10.8.0.1/24"}),
         ];
         let api: IpAddr = "192.168.1.1".parse().unwrap();
-        let states = vec![
-            json!({"iface": "wg1", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1", "dst_port": "443"}),
-            json!({"iface": "igb1", "direction": "in", "src_addr": "192.168.1.20", "dst_addr": "192.168.1.1", "dst_port": "443"}),
-        ];
+        let state = |iface: &str, src: &str, state: &str| {
+            json!({"iface": iface, "proto": "tcp", "direction": "in", "src_addr": src, "dst_addr": "192.168.1.1",
+                "dst_port": "443", "state": state})
+        };
+        let est = "ESTABLISHED:ESTABLISHED";
+        let states = vec![state("wg1", "10.8.0.2", est), state("igb1", "192.168.1.20", est)];
         let at = |s: &str, st: Option<&[Value]>| mcp_arrival(st, &ifaces, api, 443, s.parse().unwrap());
         assert_eq!(at("10.8.0.2", Some(&states)), ["opt4"]);
         assert_eq!(at("192.168.1.20", Some(&states)), ["lan"]);
-        // aucun état de cette source (ou états illisibles) : réseau d'interface contenant l'adresse
-        assert_eq!(at("192.168.1.30", Some(&states)), ["lan"]);
+        // M2 : états lus sans état de cette source (adresse traduite par un NAT) : indéterminable, pas de repli
+        // sur le réseau d'interface qui contient l'adresse locale (coïncidence)
+        assert!(at("192.168.1.30", Some(&states)).is_empty());
+        // états illisibles : réseau d'interface contenant l'adresse
         assert_eq!(at("10.8.0.9", None), ["opt4"]);
+        assert_eq!(at("192.168.1.30", None), ["lan"]);
         // hors de tout réseau connu (NAT, routé) : indéterminable
-        assert!(at("172.16.5.5", Some(&states)).is_empty());
+        assert!(at("172.16.5.5", None).is_empty());
+        // B1 : état non établi (SYN usurpé), sortant ou UDP : ignoré
+        for s in [
+            state("wg1", "192.168.1.20", "SYN_SENT:CLOSED"),
+            json!({"iface": "wg1", "proto": "tcp", "direction": "out", "src_addr": "192.168.1.20",
+                "dst_addr": "192.168.1.1", "dst_port": "443", "state": est}),
+            json!({"iface": "wg1", "proto": "udp", "direction": "in", "src_addr": "192.168.1.20",
+                "dst_addr": "192.168.1.1", "dst_port": "443", "state": "MULTIPLE:MULTIPLE"}),
+        ] {
+            let mut with = states.clone();
+            with.push(s);
+            assert_eq!(at("192.168.1.20", Some(&with)), ["lan"]);
+        }
+        // B1 : la source du MCP établie sur deux interfaces : chemin indéterminé plutôt que cumulé
+        let two = vec![state("igb1", "192.168.1.20", est), state("wg1", "192.168.1.20", est)];
+        assert!(at("192.168.1.20", Some(&two)).is_empty());
     }
 }

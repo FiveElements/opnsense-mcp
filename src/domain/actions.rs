@@ -278,6 +278,13 @@ pub fn reloads_filter(path: &ApiPath) -> bool {
     overrides::RELOADS_FILTER_ACTIONS.iter().any(|p| matches(p, path))
 }
 
+/// `service_control` qui recharge aussi le filtre pf ([`overrides::RELOADS_FILTER_SERVICES`], `start` ou `restart`) :
+/// confirmation critique (même pour `start`), refus tant que des écritures pare-feu sont en attente, contrôle
+/// anti-lockout et sonde de l'API.
+pub fn service_reloads_filter(name: &str, start_or_restart: bool) -> bool {
+    start_or_restart && overrides::RELOADS_FILTER_SERVICES.contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// Classe une action ; `Err` = l'outil `action` n'est pas le bon (message explicatif pour l'agent). Une action qui
 /// recharge pf ([`reloads_filter`]) est au moins critique.
 pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
@@ -620,6 +627,8 @@ mod tests {
             "acmeclient/service/signallcerts",
             "crowdsec/service/reconfigure",
             "wireguard/service/restart",
+            "tayga/service/start",
+            "tayga/service/restart",
         ] {
             let policy = class(p).unwrap();
             assert_eq!(policy.risk, ActionRisk::Critical, "{p}");
@@ -628,6 +637,12 @@ mod tests {
         assert!(class("tor/service/start").unwrap().reason.contains("filtre pf"));
         assert!(!reloads_filter(&ApiPath::parse("tor/service/stop").unwrap()));
         assert_eq!(class("tor/service/stop").unwrap().risk, ActionRisk::Confirm);
+        // service_control : start/restart des services qui rechargent pf, pas stop
+        for s in ["wireguard", "Tayga", "openvpn"] {
+            assert!(service_reloads_filter(s, true), "{s}");
+            assert!(!service_reloads_filter(s, false), "{s}");
+        }
+        assert!(!service_reloads_filter("unbound", true));
     }
 
     /// M1 : un set global ne peut pas écrire une collection couverte par un kind (renvoi vers le kind).

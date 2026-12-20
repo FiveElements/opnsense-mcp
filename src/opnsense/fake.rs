@@ -137,7 +137,7 @@ impl FakeApi {
         match self.responses.lock().unwrap().get(&key) {
             Some(Ok(v)) => {
                 outcome::check(v)?;
-                Ok(v.clone())
+                Ok(query_states(&key, v.clone(), body))
             }
             Some(Err(f)) => Err(f.error()),
             None => Err(ApiError::Http { status: 404, message: format!("pas de réponse programmée pour {key}") }),
@@ -380,8 +380,100 @@ impl ModelApi {
             return Err(f.error());
         }
         outcome::check(&value)?;
-        Ok(value)
+        Ok(query_states(&key, value, body))
     }
+}
+
+/// `diagnostics/firewall/query_states` : états programmés filtrés par `searchPhrase` comme le fait OPNsense 26.7.11
+/// (`scripts/filter/lib/states.py`). `split_filter_clauses` : chaque mot `[a]:port`, `a:port` ou `a` dont
+/// l'adresse se lit comme un réseau (`ip_network`, le crochet ouvrant de `[a]` est **gardé**) devient une clause
+/// réseau, sinon une clause texte. `query_states` : chaque clause réseau doit correspondre à l'une des adresses
+/// `src_addr`, `dst_addr`, `nat_addr`, `gateway` (et à son port s'il est donné), chaque clause texte doit figurer
+/// dans les valeurs de l'état mises bout à bout. Les autres chemins sont rendus tels quels.
+fn query_states(key: &str, response: Value, body: Option<&Value>) -> Value {
+    let phrase = body.and_then(|b| b.get("searchPhrase")).and_then(Value::as_str).unwrap_or_default();
+    if key != "diagnostics/firewall/query_states" || phrase.trim().is_empty() {
+        return response;
+    }
+    let (nets, texts) = split_filter_clauses(phrase);
+    let field = |s: &Value, f: &str| s.get(f).and_then(Value::as_str).unwrap_or_default().to_owned();
+    let keep = |s: &Value| {
+        let net_ok = nets.iter().all(|(net, port)| {
+            [("src_addr", "src_port"), ("dst_addr", "dst_port"), ("nat_addr", "nat_port"), ("gateway", "")].iter().any(
+                |(a, p)| {
+                    field(s, a).parse::<std::net::IpAddr>().is_ok_and(|ip| ip == *net)
+                        && port.as_ref().is_none_or(|port| !p.is_empty() && field(s, p) == *port)
+                },
+            )
+        });
+        let line: Vec<String> = s
+            .as_object()
+            .map(|o| {
+                o.values()
+                    .filter_map(|v| match v {
+                        Value::String(t) if !t.is_empty() => Some(t.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let line = line.join(" ");
+        net_ok && texts.iter().all(|t| line.contains(t.as_str()))
+    };
+    let rows: Vec<Value> = response
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|r| r.iter().filter(|s| keep(s)).cloned().collect())
+        .unwrap_or_default();
+    let mut out = response;
+    out["total"] = json!(rows.len());
+    out["rows"] = Value::Array(rows);
+    out
+}
+
+#[test]
+fn split_filter_clauses_reads_like_states_py() {
+    // résultats de states.py (OPNsense 26.7.11) sous Python : « [v6]:port » garde « [ » et devient un filtre texte
+    let (nets, texts) = split_filter_clauses("[2001:db8::1]:8443");
+    assert!(nets.is_empty() && texts == ["[2001:db8::1]:8443"]);
+    let (nets, texts) = split_filter_clauses("192.0.2.1:443 2001:db8::1");
+    assert!(texts.is_empty());
+    assert_eq!(nets[0], ("192.0.2.1".parse().unwrap(), Some("443".to_owned())));
+    assert_eq!(nets[1], ("2001:db8::1".parse().unwrap(), None));
+    let states = json!({"rows": [
+        {"src_addr": "192.0.2.9", "src_port": "5000", "dst_addr": "192.0.2.1", "dst_port": "443"},
+        {"src_addr": "192.0.2.9", "src_port": "5001", "dst_addr": "192.0.2.1", "dst_port": "53"}
+    ], "total": 2});
+    let path = "diagnostics/firewall/query_states";
+    let kept = query_states(path, states.clone(), Some(&json!({"searchPhrase": "192.0.2.1:443"})));
+    assert_eq!(kept["total"], 1);
+    let none = query_states(path, states.clone(), Some(&json!({"searchPhrase": "[2001:db8::1]:443"})));
+    assert_eq!(none["total"], 0);
+    assert_eq!(query_states("autre", states.clone(), Some(&json!({"searchPhrase": "x"}))), states);
+}
+
+/// `states.py::split_filter_clauses` (adresses hôtes seulement : les tests n'utilisent pas de réseau CIDR).
+fn split_filter_clauses(phrase: &str) -> (Vec<(std::net::IpAddr, Option<String>)>, Vec<String>) {
+    let mut nets = Vec::new();
+    let mut texts = Vec::new();
+    for clause in phrase.split_whitespace() {
+        let (addr, port) = if clause.starts_with('[') && clause.matches(']').count() == 1 {
+            let (a, rest) = clause.split_once(']').unwrap_or_default();
+            let port = (rest.matches(':').count() == 1).then(|| rest.split(':').nth(1).unwrap_or_default().to_owned());
+            (a, port)
+        } else if clause.matches(':').count() == 1 {
+            let (a, p) = clause.split_once(':').unwrap_or_default();
+            (a, Some(p.to_owned()))
+        } else {
+            (clause, None)
+        };
+        match addr.parse::<std::net::IpAddr>() {
+            Ok(ip) => nets.push((ip, port)),
+            Err(_) => texts.push(clause.to_owned()),
+        }
+    }
+    (nets, texts)
 }
 
 fn find<'a>(collections: &'a mut [Collection], spec: &KindSpec) -> &'a mut Collection {

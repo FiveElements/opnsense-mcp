@@ -8,17 +8,20 @@
 //! L'adresse source locale du MCP vers l'API ([`OpnsenseApi::source_address`]) restreint l'évaluation au chemin du MCP.
 //! L'état de départ (avant les écritures en attente) est reconstitué en défaisant nos mutations en attente sur les
 //! règles relues ; il est inconnu (contrôle prudent : tout refus certain refuse) si une mutation ne se défait pas avec
-//! certitude ou si la configuration a changé hors du MCP (dérive, révision d'un autre compte).
-use std::time::Duration;
+//! certitude ou si la configuration a changé hors du MCP (dérive, révision d'un autre compte depuis le dernier
+//! rechargement de pf connu du MCP, lue au moment du contrôle : une règle enregistrée dans la GUI sans être appliquée
+//! y est, et le rechargement la chargerait). Le refus prudent dit pourquoi et comment le lever.
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-use super::{MAX_ROWS, OpnsenseService, sanitize};
+use super::{MAX_ROWS, OpnsenseService, RECENT_REVISION_SECS, sanitize};
 use crate::{
     app::{
         ServiceError,
-        changeset::{ApplyReport, Mutation, Preimage, WriteAction},
+        changeset::{ApplyReport, Mutation, Preimage, WriteAction, revisions},
     },
+    backup::ConfigRevision,
     domain::{
         item,
         kinds::KindId,
@@ -53,45 +56,88 @@ fn preimage_row(pre: &Preimage, uuid: &str, current: Option<&Value>) -> Value {
     Value::Object(row)
 }
 
+/// Mutation citée dans un refus prudent : « delete de firewall.filter.rule <uuid> ».
+fn named(m: &Mutation) -> String {
+    format!("{} de {} {}", m.action.as_str(), m.spec.id, sanitize(m.uuid.as_deref().unwrap_or("(uuid inconnu)")))
+}
+
 /// Lignes d'un type avant nos écritures en attente : `rows` relues, mutations de `kind` défaites en ordre inverse.
-/// `None` si l'une ne se défait pas avec certitude (issue indéterminée, uuid ou pre-image absente, ligne introuvable).
-fn undo(rows: &[Value], kind: &str, mutations: &[Mutation]) -> Option<Vec<Value>> {
+/// `Err(raison)` si l'une ne se défait pas avec certitude (issue indéterminée, uuid ou pre-image absente, ligne
+/// introuvable).
+fn undo(rows: &[Value], kind: &str, mutations: &[Mutation]) -> Result<Vec<Value>, String> {
     let mut rows = rows.to_vec();
     for m in mutations.iter().rev().filter(|m| m.spec.id.as_str() == kind) {
+        let fail = |why: &str| format!("{} : {why}", named(m));
         if !m.certain {
-            return None;
+            return Err(fail("issue incertaine (réponse perdue)"));
         }
-        let uuid = m.uuid.as_deref()?;
+        let Some(uuid) = m.uuid.as_deref() else { return Err(fail("uuid inconnu")) };
         let pos = rows.iter().position(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid));
+        let pre = || m.preimage.as_ref().ok_or_else(|| fail("état d'avant non conservé"));
         match m.action {
             WriteAction::Create => {
-                rows.remove(pos?);
+                rows.remove(pos.ok_or_else(|| fail("objet introuvable dans les règles relues"))?);
             }
             WriteAction::Delete => {
                 if pos.is_some() || m.recreated.is_some() {
-                    return None;
+                    return Err(fail("objet encore présent ou recréé"));
                 }
-                rows.push(preimage_row(m.preimage.as_ref()?, uuid, None));
+                rows.push(preimage_row(pre()?, uuid, None));
             }
             WriteAction::Update | WriteAction::Toggle => {
-                let p = pos?;
-                rows[p] = preimage_row(m.preimage.as_ref()?, uuid, Some(&rows[p]));
+                let p = pos.ok_or_else(|| fail("objet introuvable dans les règles relues"))?;
+                rows[p] = preimage_row(pre()?, uuid, Some(&rows[p]));
             }
         }
     }
-    Some(rows)
+    Ok(rows)
 }
 
-/// Règles (filtrage, port-forwards, NAT 1:1) d'avant les écritures en attente `mutations`.
-fn rules_before(view: &LockoutView, mutations: &[Mutation]) -> Option<[Vec<Value>; 3]> {
-    if mutations.iter().any(|m| UNDOABLE_NOT.contains(&m.spec.id.as_str())) {
-        return None;
+/// Règles (filtrage, port-forwards, NAT 1:1) d'avant les écritures en attente `mutations` ; `Err(raison)` : état de
+/// départ inconnu.
+fn rules_before(view: &LockoutView, mutations: &[Mutation]) -> Result<[Vec<Value>; 3], String> {
+    if let Some(m) = mutations.iter().find(|m| UNDOABLE_NOT.contains(&m.spec.id.as_str())) {
+        return Err(format!("{} : appartenance aux groupes d'interfaces non simulée", named(m)));
     }
-    Some([
+    Ok([
         undo(&view.filter, SIMULATED[0], mutations)?,
         undo(&view.d_nat, SIMULATED[1], mutations)?,
         undo(&view.one_to_one, SIMULATED[2], mutations)?,
     ])
+}
+
+/// Révisions citées au plus dans un message.
+const MAX_REVISIONS: usize = 5;
+
+fn revisions_text(revs: &[ConfigRevision]) -> String {
+    let mut text: Vec<String> = revs
+        .iter()
+        .take(MAX_REVISIONS)
+        .map(|r| {
+            let when = if r.time_iso.is_empty() { &r.time } else { &r.time_iso };
+            let who = if r.username.is_empty() { "(compte inconnu)" } else { r.username.as_str() };
+            format!("{} ({}, « {} »)", sanitize_line(who), sanitize_line(when), sanitize_line(&r.description))
+        })
+        .collect();
+    if revs.len() > MAX_REVISIONS {
+        text.push(format!("… et {} autre(s)", revs.len() - MAX_REVISIONS));
+    }
+    text.join(", ")
+}
+
+/// Rechargement de pf contrôlé par [`OpnsenseService::lockout_guard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reload {
+    /// `apply` ; `true` : `accept_drift` (révisions d'un autre compte acceptées après vérification).
+    Apply { accept_foreign: bool },
+    /// Action ou `service_control` qui recharge pf (pas d'option pour accepter des révisions étrangères).
+    Action,
+}
+
+/// État de départ inconnu : pourquoi, et comment lever le refus prudent.
+struct Unknown {
+    why: String,
+    unblock: String,
 }
 
 /// Règles citées au plus dans un message (confirmation ou refus).
@@ -103,14 +149,16 @@ const MAX_LINE: usize = 200;
 /// États pf lus au plus pour les connexions d'administration.
 const MAX_ADMIN_STATES: u64 = 500;
 
-/// Filtre `searchPhrase` de `diagnostics/firewall/query_states` sur l'adresse **et** le port de l'API
-/// (`states.py::split_filter_clauses` : `ip:port`, `[v6]:port`). Une adresse seule retient tous les états où elle
-/// apparaît (DNS, NTP, DHCP vers le pare-feu…), dans un ordre quelconque : la connexion d'administration pouvait
-/// manquer dans les lignes lues.
+/// Filtre `searchPhrase` de `diagnostics/firewall/query_states` (`states.py::split_filter_clauses` d'OPNsense
+/// 26.7.11). IPv4 : adresse **et** port (`ip:port`) ; une adresse seule retient tous les états où elle apparaît
+/// (DNS, NTP, DHCP vers le pare-feu…) et la connexion d'administration pouvait manquer dans les lignes lues. IPv6 :
+/// adresse seule, la forme `[v6]:port` gardant le crochet ouvrant (`addr.split(']')[0]`) n'est pas une adresse
+/// pour `ip_network` et devient un filtre texte qui ne retient aucun état ; le port est filtré localement
+/// ([`lockout::admin_flows`]).
 fn state_filter(ip: std::net::IpAddr, port: u16) -> String {
     match ip {
         std::net::IpAddr::V4(a) => format!("{a}:{port}"),
-        std::net::IpAddr::V6(a) => format!("[{a}]:{port}"),
+        std::net::IpAddr::V6(a) => a.to_string(),
     }
 }
 
@@ -136,6 +184,8 @@ pub(super) struct LockoutView {
     pub d_nat: Vec<Value>,
     pub one_to_one: Vec<Value>,
     pub gaps: Vec<&'static str>,
+    /// Remarques montrées avec le contrôle (chemin du MCP indéterminé malgré son adresse source connue…).
+    pub notes: Vec<&'static str>,
 }
 
 impl OpnsenseService {
@@ -159,6 +209,7 @@ impl OpnsenseService {
         let (host, port) = self.api.endpoint()?;
         let mut target = ApiTarget::new(&host, port);
         let mut gaps: Vec<&'static str> = Vec::new();
+        let mut notes: Vec<&'static str> = Vec::new();
         if target.address.is_none() {
             let name = target.host.clone();
             let lookup = tokio::task::spawn_blocking(move || {
@@ -212,6 +263,11 @@ impl OpnsenseService {
                 target.clients = vec![s];
                 target.observed = true;
             } else {
+                if source.is_some() && states.is_some() {
+                    notes.push(
+                        "chemin du MCP indéterminé : son adresse source n'a pas d'état TCP établi vers l'API sur une seule interface (adresse traduite par un NAT ?) ; toutes les interfaces d'arrivée observées sont évaluées",
+                    );
+                }
                 match states {
                     Some(states) => {
                         let (arrival, clients) = lockout::admin_flows(&states, &interfaces, ip, port);
@@ -240,19 +296,59 @@ impl OpnsenseService {
         let filter = read(filter, "règles de filtrage");
         let d_nat = read(d_nat, "port-forwards");
         let one_to_one = read(one_to_one, "NAT 1:1");
-        Some(LockoutView { target, filter, d_nat, one_to_one, gaps })
+        Some(LockoutView { target, filter, d_nat, one_to_one, gaps, notes })
+    }
+
+    /// Révisions de `config.xml` qu'un rechargement de pf chargerait sans que le MCP les connaisse : enregistrées par
+    /// un autre compte que le sien (tout compte tant que le sien est inconnu) depuis le dernier rechargement de pf
+    /// réussi du MCP, à défaut depuis [`RECENT_REVISION_SECS`]. Retient la plus récente révision lue, marquée chargée
+    /// si le rechargement réussit ([`Self::mark_filter_loaded`]). `Err` : historique illisible.
+    async fn unloaded_foreign_revisions(&self) -> Result<(Vec<ConfigRevision>, bool), String> {
+        let lock = |m: &std::sync::Mutex<Option<f64>>| *m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let revs =
+            revisions::fetch_revisions(&*self.api).await.map_err(|e| self.redactor.redact_error(e).to_string())?;
+        *self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            revs.iter().filter_map(ConfigRevision::epoch).reduce(f64::max);
+        let loaded = lock(&self.filter_loaded);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let since = loaded.unwrap_or(now - RECENT_REVISION_SECS);
+        let user = self.mcp_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let foreign = revs
+            .into_iter()
+            .filter(|r| r.epoch().is_some_and(|t| t > since) && user.as_deref() != Some(r.username.as_str()))
+            .collect();
+        Ok((foreign, loaded.is_some()))
+    }
+
+    /// Après un rechargement de pf réussi (apply, action ou service contrôlés) : les révisions lues par le contrôle
+    /// anti-lockout qui l'a précédé sont chargées.
+    pub(super) fn mark_filter_loaded(&self) {
+        let seen = self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(t) = seen {
+            let mut loaded = self.filter_loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *loaded = Some(loaded.map_or(t, |l| l.max(t)));
+        }
     }
 
     /// Avertissement à ajouter à la confirmation d'un apply (ou d'une action) qui recharge pf (vide si rien n'est
     /// suspect) ; `what` : opération nommée dans un refus (« apply de firewall.filter.rule »).
-    /// `Err(LockoutRefused)` si les écritures en attente couperaient **certainement** l'accès à l'API (ou si l'état de
-    /// départ est inconnu) : rien n'est demandé ni appliqué. Un blocage déjà présent avant elles, hors du chemin du
-    /// MCP, n'est qu'un avertissement.
-    pub(super) async fn lockout_guard(&self, what: &str, report: &ApplyReport) -> Result<String, ServiceError> {
+    /// `Err(LockoutRefused)` si les écritures en attente couperaient **certainement** l'accès à l'API, ou si un blocage
+    /// certain est trouvé alors que l'état de départ est inconnu (dérive, mutation incertaine, groupe en attente,
+    /// révision d'un autre compte non chargée par le MCP, historique illisible) : rien n'est demandé ni appliqué, le
+    /// refus dit comment le lever. Un blocage déjà présent avant elles, hors du chemin du MCP, sans révision étrangère,
+    /// n'est qu'un avertissement (il est supposé chargé ; le message dit qu'il serait chargé sinon).
+    pub(super) async fn lockout_guard(
+        &self,
+        what: &str,
+        report: &ApplyReport,
+        reload: Reload,
+    ) -> Result<String, ServiceError> {
+        // Aucune révision lue (pas de contrôle) : rien ne sera marqué chargé par ce rechargement.
+        *self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let Some(view) = self.lockout_view().await else { return Ok(String::new()) };
+        let revisions = self.unloaded_foreign_revisions().await;
         let target = &view.target;
-        // Configuration changée hors du MCP depuis sa première écriture : état de départ inconnu.
-        let foreign = !report.drift.is_empty() || !report.foreign_revisions.is_empty();
         let mutations: Vec<Mutation> = self.changesets(|m| {
             m.values()
                 .flat_map(|c| c.mutations.iter())
@@ -260,22 +356,84 @@ impl OpnsenseService {
                 .cloned()
                 .collect()
         });
-        let before = if foreign { None } else { rules_before(&view, &mutations) };
-        let assessment = lockout::assess(
-            target,
-            before.as_ref().map(|[f, d, o]| Ruleset { filter: f, d_nat: d, one_to_one: o }).as_ref(),
-            &Ruleset { filter: &view.filter, d_nat: &view.d_nat, one_to_one: &view.one_to_one },
-        );
+        let rollback = "défaire les écritures en attente de la cible avec apply(kind=…, rollback_pending=true) (toutes celles de la cible), puis les refaire";
+        // Configuration changée hors du MCP depuis sa première écriture, ou mutation qui ne se défait pas : état de
+        // départ inconnu.
+        let mut unknown = if report.drift.is_empty() {
+            None
+        } else {
+            Some(Unknown {
+                why: format!("{} objet(s) modifié(s) hors du MCP (dérive)", report.drift.len()),
+                unblock: format!("vérifier la dérive (search/get) et la défaire dans la GUI, ou {rollback}"),
+            })
+        };
+        let mut before = None;
+        if unknown.is_none() {
+            match rules_before(&view, &mutations) {
+                Ok(b) => before = Some(b),
+                Err(why) => {
+                    unknown = Some(Unknown {
+                        why,
+                        unblock: format!("vérifier l'objet (get) : s'il est dans l'état voulu, {rollback}"),
+                    });
+                }
+            }
+        }
+        let after = Ruleset { filter: &view.filter, d_nat: &view.d_nat, one_to_one: &view.one_to_one };
+        fn ruleset(b: &[Vec<Value>; 3]) -> Ruleset<'_> {
+            Ruleset { filter: &b[0], d_nat: &b[1], one_to_one: &b[2] }
+        }
+        let mut assessment = lockout::assess(target, before.as_ref().map(ruleset).as_ref(), &after);
+        // Blocage déjà présent hors du chemin du MCP : supposé chargé seulement si aucune révision d'un autre compte
+        // n'a pu l'enregistrer sans l'appliquer depuis le dernier rechargement connu.
+        let mut accepted: Vec<ConfigRevision> = Vec::new();
+        let mut known_reload = false;
+        if !assessment.preexisting.is_empty() {
+            let accept = matches!(reload, Reload::Apply { accept_foreign: true });
+            let why = match revisions {
+                Err(e) => Some(format!(
+                    "historique des révisions illisible ({e}) : modification non appliquée faite hors du MCP impossible à exclure"
+                )),
+                Ok((foreign, _)) if !foreign.is_empty() && !accept => Some(format!(
+                    "{} révision(s) d'un autre compte non chargée(s) par le MCP : {} ; une règle enregistrée sans être appliquée y serait, et ce rechargement la chargerait",
+                    foreign.len(),
+                    revisions_text(&foreign)
+                )),
+                Ok((foreign, loaded)) => {
+                    accepted = foreign;
+                    known_reload = loaded;
+                    None
+                }
+            };
+            if let Some(why) = why {
+                let unblock = match reload {
+                    Reload::Apply { .. } => {
+                        "vérifier ces modifications dans la GUI (aucune application en attente) ; si elles sont appliquées ou voulues, relancer apply avec accept_drift=true (le blocage sera montré dans la confirmation)"
+                    }
+                    Reload::Action => {
+                        "vérifier ces modifications dans la GUI (aucune application en attente) ; si elles sont appliquées ou voulues, appliquer d'abord le pare-feu avec apply(kind=\"firewall.rule\", accept_drift=true), qui les marque comme chargées, puis relancer"
+                    }
+                };
+                unknown = Some(Unknown { why, unblock: unblock.into() });
+                before = None;
+                assessment = lockout::assess(target, None, &after);
+            }
+        }
         let api = sanitize(&format!("{}:{}", target.host, target.port));
         if !assessment.refused.is_empty() {
             let refused: Vec<&Finding> = assessment.refused.iter().collect();
-            let origin = if before.is_none() {
-                " (état d'avant les écritures en attente inconnu : contrôle prudent)"
-            } else {
-                ""
+            let (origin, unblock) = match (&unknown, &before) {
+                (Some(u), None) => (
+                    format!(
+                        " (état d'avant les écritures en attente inconnu : {} ; contrôle prudent, tout blocage certain est refusé)",
+                        sanitize_line(&u.why)
+                    ),
+                    format!("{} ; ou ", u.unblock),
+                ),
+                _ => (String::new(), String::new()),
             };
             return Err(ServiceError::LockoutRefused(format!(
-                "{what} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}){origin} : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
+                "{what} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}){origin} : {}. Rien n'a été appliqué : {unblock}corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
                 listed(&refused)
             )));
         }
@@ -283,8 +441,19 @@ impl OpnsenseService {
         let mut warning = String::new();
         if !assessment.preexisting.is_empty() {
             let pre: Vec<&Finding> = assessment.preexisting.iter().collect();
+            let state = if accepted.is_empty() {
+                format!(
+                    "Aucune révision d'un autre compte depuis {} : il est supposé déjà chargé par pf ; s'il ne l'est pas (modification plus ancienne non appliquée), ce rechargement le chargera.",
+                    if known_reload { "le dernier rechargement de pf fait par le MCP" } else { "24 h" }
+                )
+            } else {
+                format!(
+                    "Révision(s) d'un autre compte acceptée(s) (accept_drift) : {}. S'il n'est pas encore appliqué, CE RECHARGEMENT LE CHARGERA ET COUPERA CET ACCÈS.",
+                    revisions_text(&accepted)
+                )
+            };
             warning.push_str(&format!(
-                " Accès à l'API {api} déjà bloqué avant ces modifications, qui ne l'aggravent pas : {}.",
+                " Blocage de l'accès à l'API {api} déjà présent dans la configuration enregistrée avant ces modifications, hors du chemin du MCP : {}. {state}",
                 listed(&pre)
             ));
         }
@@ -306,6 +475,9 @@ impl OpnsenseService {
                 " Contrôle anti-lockout incomplet (lecture impossible : {}).",
                 view.gaps.join(", ")
             ));
+        }
+        for note in &view.notes {
+            warning.push_str(&format!(" Contrôle anti-lockout : {note}."));
         }
         Ok(warning)
     }
@@ -351,7 +523,8 @@ mod tests {
     #[test]
     fn admin_states_filter_on_address_and_port() {
         assert_eq!(state_filter("192.0.2.1".parse().unwrap(), 443), "192.0.2.1:443");
-        assert_eq!(state_filter("2001:db8::1".parse().unwrap(), 8443), "[2001:db8::1]:8443");
+        // IPv6 : adresse seule (states.py garde « [ » dans « [v6]:port », qui devient un filtre texte sans résultat)
+        assert_eq!(state_filter("2001:db8::1".parse().unwrap(), 8443), "2001:db8::1");
     }
 
     #[test]
@@ -400,12 +573,24 @@ mod tests {
             mutation(rule, WriteAction::Update, Some("a"), None),
             mutation(rule, WriteAction::Delete, Some("a"), Some(json!({}))),
         ] {
-            assert!(undo(&rows, rule, std::slice::from_ref(&m)).is_none(), "{m:?}");
+            assert!(undo(&rows, rule, std::slice::from_ref(&m)).is_err(), "{m:?}");
         }
-        let view =
-            LockoutView { target: ApiTarget::default(), filter: rows, d_nat: vec![], one_to_one: vec![], gaps: vec![] };
-        assert!(rules_before(&view, &[]).is_some());
+        // M4 : la raison cite la mutation (action, type, uuid) pour que l'humain sache quoi vérifier
+        let mut lost = mutation(rule, WriteAction::Delete, Some("gone"), Some(json!({})));
+        lost.certain = false;
+        let why = undo(&rows, rule, &[lost]).unwrap_err();
+        assert!(why.contains("firewall.filter.rule gone") && why.contains("incertaine"), "{why}");
+        let view = LockoutView {
+            target: ApiTarget::default(),
+            filter: rows,
+            d_nat: vec![],
+            one_to_one: vec![],
+            gaps: vec![],
+            notes: vec![],
+        };
+        assert!(rules_before(&view, &[]).is_ok());
         let group = mutation("firewall.group.item", WriteAction::Update, Some("g"), Some(json!({})));
-        assert!(rules_before(&view, &[group]).is_none(), "appartenance aux groupes changée");
+        let why = rules_before(&view, &[group]).unwrap_err();
+        assert!(why.contains("firewall.group.item g"), "appartenance aux groupes changée : {why}");
     }
 }

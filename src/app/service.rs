@@ -307,6 +307,20 @@ fn check_filters(filters: &Map<String, Value>) -> Result<(), ServiceError> {
 }
 
 const MAX_ROWS: u64 = 500;
+/// Écriture laissée en attente qu'un rechargement de pf chargera : OPNsense recharge aussi pf de lui-même, de façon
+/// asynchrone (vérifié dans le source d'OPNsense 26.7.11 : `dhclient-script`/`ppp-linkup.sh` → `rc.newwanip`,
+/// alarme `dpinger` → `rc.routing_configure`, `pf.inc` : cron toutes les 15 min dès qu'une règle a une
+/// planification, nettoyage d'une signature ACME).
+const PENDING_FILTER_NOTE: &str = " ATTENTION : tant qu'elle est en attente, OPNsense peut la charger à tout moment sans contrôle anti-lockout (renouvellement DHCP/PPPoE du WAN ou alarme de passerelle, cron des règles planifiées toutes les 15 min, fin d'une signature ACME) : appliquer sans tarder, ou la défaire (apply avec rollback_pending=true).";
+/// Signature ACME (`[sign-cert]`/`[sign-all-certs]` = `/usr/sbin/daemon -f … lecert.php`) : l'API répond tout de suite,
+/// le `filter reload` de fin de validation vient plus tard, hors de la sonde.
+const DEFERRED_RELOAD_NOTE: &str = " ATTENTION : la signature ACME tourne en arrière-plan (démon) : la sonde de l'API suit l'appel, pas le rechargement de pf de fin de validation (HTTP/TLS-ALPN), qui chargera ce qui sera alors enregistré ; ne laisser aucune écriture pare-feu en attente avant la fin de la signature (quelques secondes à quelques minutes), puis vérifier l'accès (system_status).";
+
+/// Action dont le rechargement de pf est différé (démon) : la sonde immédiate ne le couvre pas.
+fn is_deferred_reload(path: &ApiPath) -> bool {
+    path.module() == "acmeclient"
+}
+
 /// Âge maximal d'une révision de départ signalée si elle vient d'un autre compte que le MCP.
 const RECENT_REVISION_SECS: f64 = 24.0 * 3600.0;
 /// Colonnes de recherche sans intérêt pour un agent (tri, compteurs), retirées hors `full`.
@@ -505,6 +519,13 @@ pub struct OpnsenseService {
     changesets: std::sync::Mutex<HashMap<String, Changeset>>,
     /// Compte OPNsense des écritures de ce processus, appris de la révision créée par sa première écriture.
     mcp_user: std::sync::Mutex<Option<String>>,
+    /// Plus récente révision de `config.xml` (époque OPNsense) connue chargée par pf : lue par le contrôle
+    /// anti-lockout avant le dernier rechargement de pf réussi du MCP ; les révisions d'un autre compte plus récentes
+    /// peuvent contenir des règles enregistrées sans être appliquées.
+    filter_loaded: std::sync::Mutex<Option<f64>>,
+    /// Plus récente révision lue par le dernier contrôle anti-lockout (devient `filter_loaded` si le rechargement
+    /// qu'il précède réussit).
+    reload_seen: std::sync::Mutex<Option<f64>>,
     /// Protections `.keep` orphelines (processus précédent arrêté avec des écritures non appliquées) déjà traitées.
     orphans_checked: std::sync::atomic::AtomicBool,
 }
@@ -519,6 +540,8 @@ impl OpnsenseService {
             write_lock: Mutex::new(()),
             changesets: std::sync::Mutex::new(HashMap::new()),
             mcp_user: std::sync::Mutex::new(None),
+            filter_loaded: std::sync::Mutex::new(None),
+            reload_seen: std::sync::Mutex::new(None),
             orphans_checked: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -903,6 +926,9 @@ impl OpnsenseService {
         let mut lockout_note = String::new();
         if reloads_filter {
             lockout_note = self.filter_reload_guard(&path).await?;
+            if is_deferred_reload(&path) {
+                lockout_note.push_str(DEFERRED_RELOAD_NOTE);
+            }
         }
         if let Some(a) = &alias {
             let (note, admin) = self.alias_lockout(a).await;
@@ -992,8 +1018,14 @@ impl OpnsenseService {
             self.redactor.redact(&resp)
         };
         let response = if is_firmware(&path) { cap_response(response, MAX_RESPONSE_BYTES) } else { response };
+        if reloads_filter && unreachable.is_none() {
+            self.mark_filter_loaded();
+        }
         let next_step = match &unreachable {
             Some(u) => format!("ATTENTION : {}", restore(u)),
+            None if reloads_filter && is_deferred_reload(&path) => format!(
+                "action lancée en arrière-plan par OPNsense ; API joignable juste après l'appel, mais le rechargement de pf viendra plus tard.{DEFERRED_RELOAD_NOTE}"
+            ),
             None if reloads_filter => "action exécutée ; filtre pf rechargé, API toujours joignable".into(),
             None => "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
         };
@@ -1023,7 +1055,7 @@ impl OpnsenseService {
                 loaded.join(", ")
             )));
         }
-        self.lockout_guard(&format!("action {path}"), &ApplyReport::default()).await
+        self.lockout_guard(&format!("action {path}"), &ApplyReport::default(), lockout::Reload::Action).await
     }
 
     pub async fn system_status(&self) -> Result<Value, ServiceError> {
@@ -1411,11 +1443,15 @@ impl OpnsenseService {
     fn next_step(spec: &KindSpec) -> String {
         match spec.apply {
             Apply::None => "aucune application nécessaire".into(),
+            Apply::Reconfigure(_) if spec.reloads_filter() => format!(
+                "modification enregistrée mais pas encore active : appeler apply(kind=\"{}\") (recharge aussi le filtre pf).{PENDING_FILTER_NOTE}",
+                spec.id
+            ),
             Apply::Reconfigure(_) => {
                 format!("modification enregistrée mais pas encore active : appeler apply(kind=\"{}\")", spec.id)
             }
             Apply::FirewallReload => format!(
-                "modification enregistrée mais pas encore active : appeler apply(kind=\"{}\") (recharge tout le pare-feu : règles, NAT et autres modifications en attente)",
+                "modification enregistrée mais pas encore active : appeler apply(kind=\"{}\") (recharge tout le pare-feu : règles, NAT et autres modifications en attente).{PENDING_FILTER_NOTE}",
                 spec.id
             ),
         }
@@ -2030,7 +2066,7 @@ impl OpnsenseService {
             return Err(ServiceError::Stale { kind: spec.id.as_str(), report: Box::new(report) });
         }
         report.drift = drift;
-        self.apply_locked(spec, confirmer, &loaded, report, progress).await
+        self.apply_locked(spec, confirmer, &loaded, report, opts.accept_drift, progress).await
     }
 
     /// Autres cibles dont les écritures en attente sont chargées par l'apply de `spec` : celle du pare-feu (règles,
@@ -2532,6 +2568,7 @@ impl OpnsenseService {
         confirmer: &dyn Confirmer,
         loaded: &[String],
         mut report: ApplyReport,
+        accept_drift: bool,
         progress: &dyn ProgressSink,
     ) -> Result<ApplyOutcome, ServiceError> {
         let label = spec.apply_label();
@@ -2545,8 +2582,12 @@ impl OpnsenseService {
         let mut steps = Steps::new(progress, 3 + if probe { PROBE_ATTEMPTS } else { 0 });
         let reference = self.reference(spec);
         // Avant toute question : refus si pf couperait certainement l'accès à l'API, avertissement s'il le peut.
-        let lockout =
-            if filter { self.lockout_guard(&format!("apply de {}", spec.id), &report).await? } else { String::new() };
+        let lockout = if filter {
+            let reload = lockout::Reload::Apply { accept_foreign: accept_drift };
+            self.lockout_guard(&format!("apply de {}", spec.id), &report, reload).await?
+        } else {
+            String::new()
+        };
         if spec.apply_needs_confirmation {
             let message = self.apply_message(spec, loaded, &report, &lockout);
             self.require_confirmation(confirmer, &message).await?;
@@ -2619,6 +2660,9 @@ impl OpnsenseService {
         }
         match problem {
             None => {
+                if filter {
+                    self.mark_filter_loaded();
+                }
                 steps.finish(&format!("{label} appliqué")).await;
                 steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
                 let detail = if spec.apply == Apply::FirewallReload {
@@ -2773,23 +2817,58 @@ impl OpnsenseService {
             )));
         }
         let _guard = self.lock_writes().await?;
-        if action != ServiceAction::Start {
+        // WireGuard, Tayga, OpenVPN (start/restart) rechargent aussi pf : contrôlés comme l'action équivalente
+        // (refus si des écritures pare-feu sont en attente, anti-lockout, confirmation critique même pour start,
+        // sauvegarde, sonde de l'API).
+        let reloads = crate::domain::actions::service_reloads_filter(name, action != ServiceAction::Stop);
+        let lockout_note = if reloads { self.filter_reload_guard(&path).await? } else { String::new() };
+        if action != ServiceAction::Start || reloads {
             let warning = if crate::domain::actions::is_critical_service(name) {
                 " ATTENTION : service réseau critique (DNS/DHCP/VPN/proxy/passerelles), coupure pour les clients."
             } else {
                 ""
             };
+            let (level, reload) = if reloads {
+                (
+                    "ACTION CRITIQUE. ",
+                    " Recharge aussi le filtre pf (règles, NAT et alias enregistrés chargés, perte d'accès possible).",
+                )
+            } else {
+                ("", "")
+            };
             self.require_confirmation(
                 confirmer,
-                &format!("{} le service {} ?{warning}", action.as_str(), sanitize(&path.args().join("/"))),
+                &format!(
+                    "{level}{} le service {} ?{warning}{reload}{lockout_note}",
+                    action.as_str(),
+                    sanitize(&path.args().join("/"))
+                ),
             )
             .await?;
         }
-        let resp = self
+        let backup = if reloads { Some(self.backup().await?) } else { None };
+        let sent = self
             .api
             .post(&path, None)
             .await
-            .map_err(|e| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) })?;
+            .map_err(|e| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) });
+        if !reloads {
+            return Ok(self.redactor.redact(&sent?));
+        }
+        // pf a pu être rechargé même si l'appel a échoué : sonde de l'API dans tous les cas.
+        let mut steps = Steps::new(&NoProgress, PROBE_ATTEMPTS);
+        if let Err(u) = self.probe_api(&mut steps).await {
+            let restore = format!(
+                "API injoignable après {path}, qui recharge pf ({u}) : restaurer si besoin la sauvegarde {} via la console ou la GUI",
+                backup.as_ref().map_or("(aucune)", |b| b.file.as_str())
+            );
+            return Err(ServiceError::Unexpected(match sent {
+                Ok(_) => format!("service {} exécuté ; {restore}", action.as_str()),
+                Err(e) => format!("{e} ; {restore}"),
+            }));
+        }
+        let resp = sent?;
+        self.mark_filter_loaded();
         Ok(self.redactor.redact(&resp))
     }
 }

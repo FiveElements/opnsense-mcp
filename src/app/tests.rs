@@ -507,16 +507,16 @@ async fn search_compacts_and_scopes_firewall_rules() {
 #[tokio::test]
 async fn service_control_variants() {
     let api = FakeApi::new()
-        .on("core/service/start/openvpn/1", json!({"result": "ok"}))
+        .on("core/service/start/dhcrelay/1", json!({"result": "ok"}))
         .on("core/service/restart/unbound", json!({"result": "ok"}));
     let (svc, api, _) = service(api, true);
     let never = ScriptedConfirmer::new(Confirmation::Declined);
-    // start : pas de confirmation ; « name/instance » découpé
-    svc.service_control("openvpn/1", None, ServiceAction::Start, &never).await.unwrap();
+    // start (service qui ne recharge pas pf) : pas de confirmation ; « name/instance » découpé
+    svc.service_control("dhcrelay/1", None, ServiceAction::Start, &never).await.unwrap();
     assert!(never.asked.lock().unwrap().is_empty());
     let yes = ScriptedConfirmer::new(Confirmation::Approved);
     svc.service_control("unbound", None, ServiceAction::Restart, &yes).await.unwrap();
-    assert_eq!(api.paths(), vec!["POST core/service/start/openvpn/1", "POST core/service/restart/unbound"]);
+    assert_eq!(api.paths(), vec!["POST core/service/start/dhcrelay/1", "POST core/service/restart/unbound"]);
     assert!(svc.service_control("a/../b", None, ServiceAction::Start, &yes).await.is_err());
     let (ro, _, _) = service(FakeApi::new(), false);
     assert!(matches!(

@@ -366,9 +366,16 @@ fn lockout_api(filter: Vec<Value>, d_nat: Vec<Value>) -> FakeApi {
         .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
         .on("firewall/d_nat/search_rule", json!({"rows": d_nat, "total": d_nat.len()}))
         .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
-        .on("diagnostics/firewall/query_states", json!({"rows": [], "total": 0}))
+        // propre connexion du MCP (TCP établie, entrante sur lan) : chemin observé
+        .on("diagnostics/firewall/query_states", json!({"rows": [own_state("lan", "192.168.1.20")], "total": 1}))
         .on("firewall/filter/apply", json!({"status": "OK"}))
         .on("firewall/alias/reconfigure", json!({"status": "ok"}))
+}
+
+/// État pf de la connexion d'un client vers l'API 192.168.1.1:443, entrant sur `interface` (TCP établi).
+fn own_state(interface: &str, src: &str) -> Value {
+    json!({"interface": interface, "proto": "tcp", "direction": "in", "src_addr": src, "src_port": "50000",
+        "dst_addr": "192.168.1.1", "dst_port": "443", "state": "ESTABLISHED:ESTABLISHED"})
 }
 
 fn block_admin(interface: &str, destination: &str) -> Value {
@@ -726,16 +733,17 @@ fn wireguard_blocked_api(source: Option<&str>) -> FakeApi {
         .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
         .on("firewall/d_nat/search_rule", json!({"rows": [], "total": 0}))
         .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
-        .on(
-            "diagnostics/firewall/query_states",
-            json!({"rows": [{"iface": "wg1", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1",
-                "dst_port": "443"}], "total": 1}),
-        )
         .on("firewall/alias/reconfigure", json!({"status": "ok"}))
-        .on("core/system/status", json!({"status": "ok"}));
+        .on("core/system/status", json!({"status": "ok"}))
+        .on("core/backup/backups/this", json!({"items": []}));
+    let peer = json!({"iface": "wg1", "proto": "tcp", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1",
+        "dst_port": "443", "state": "ESTABLISHED:ESTABLISHED"});
     match source {
-        Some(s) => api.from_source(s),
-        None => api,
+        // propre connexion du MCP, entrante sur lan
+        Some(s) => api
+            .on("diagnostics/firewall/query_states", json!({"rows": [peer, own_state("lan", s)], "total": 2}))
+            .from_source(s),
+        None => api.on("diagnostics/firewall/query_states", json!({"rows": [peer], "total": 1})),
     }
 }
 
@@ -748,7 +756,10 @@ async fn preexisting_block_on_another_interface_no_longer_refuses_the_apply() {
     let out = svc.apply(KindId::of("firewall.alias"), &human).await.unwrap();
     assert_eq!(out.status, "applied");
     let asked = &human.asked()[0];
-    assert!(asked.contains("déjà bloqué avant ces modifications") && asked.contains("opt4"), "{asked}");
+    assert!(asked.contains("déjà présent dans la configuration enregistrée") && asked.contains("opt4"), "{asked}");
+    // M3 : message exact, plus de « n'aggrave pas » : supposé chargé faute de révision d'un autre compte, chargé sinon
+    assert!(asked.contains("supposé déjà chargé") && asked.contains("ce rechargement le chargera"), "{asked}");
+    assert!(!asked.contains("aggrav"), "{asked}");
     assert!(api.paths().contains(&"POST firewall/alias/reconfigure".to_owned()));
 }
 
@@ -759,7 +770,7 @@ async fn only_the_interface_used_by_the_mcp_is_evaluated() {
     let human = yes();
     svc.apply(KindId::of("firewall.alias"), &human).await.unwrap();
     let asked = &human.asked()[0];
-    assert!(!asked.contains("opt4") && !asked.contains("déjà bloqué"), "{asked}");
+    assert!(!asked.contains("opt4") && !asked.contains("déjà présent"), "{asked}");
 }
 
 /// Pare-feu à état, MCP sur le LAN : une nouvelle règle qui ne bloque qu'une autre interface est appliquée ; une
@@ -884,4 +895,302 @@ async fn filter_reloading_action_reports_an_unreachable_api() {
     let out = svc.action("tor/service/start", None, false, &yes()).await.unwrap();
     assert!(out.next_step.contains("API injoignable") && out.next_step.contains("sauvegarde"), "{}", out.next_step);
     assert!(out.backup.is_some());
+}
+
+// ---------- anti-lockout : état de départ inconnu, révisions d'un autre compte (audit 0.3.2) ----------
+
+/// Révision `config.xml` récente d'un autre compte (GUI), il y a `ago` secondes.
+fn gui_revision(ago: u64) -> Value {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    json!({"id": format!("config-{}.xml", now - ago), "time": format!("{}.00", now - ago), "time_iso": "",
+        "username": "root@192.0.2.10", "description": "/api/firewall/filter/set_rule made changes"})
+}
+
+/// H1/M3 (architecture, sécurité) : blocage déjà enregistré hors du chemin du MCP et révision récente d'un autre compte
+/// (règle GUI peut-être non appliquée) : refus prudent, avec la marche à suivre, pour un apply comme pour une action ;
+/// accept_drift : appliqué après une confirmation qui dit que le blocage serait chargé ; ensuite les révisions sont
+/// connues chargées et l'action passe.
+#[tokio::test]
+async fn foreign_revision_makes_a_preexisting_block_a_prudent_refusal() {
+    let (svc, api, _) = service(
+        wireguard_blocked_api(None)
+            .on("core/backup/backups/this", json!({"items": [gui_revision(600)]}))
+            .on("core/backup/download/this", json!(XML))
+            .on("tor/service/restart", json!({"response": "OK"})),
+    );
+    let human = yes();
+    let err = svc.apply(KindId::of("firewall.alias"), &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("contrôle prudent") && text.contains("root@192.0.2.10") && text.contains("opt4"), "{text}");
+    assert!(text.contains("accept_drift=true"), "{text}");
+    assert!(human.asked().is_empty() && !api.paths().iter().any(|p| p.contains("reconfigure")));
+    // action qui recharge pf : même refus, issue par un apply contrôlé du pare-feu
+    let err = svc.action("tor/service/restart", None, false, &human).await.unwrap_err();
+    assert!(err.to_string().contains("contrôle prudent"), "{err}");
+    assert!(err.to_string().contains("apply(kind=\"firewall.rule\", accept_drift=true)"), "{err}");
+    assert!(!api.paths().iter().any(|p| p.contains("tor/service")));
+    // accept_drift : la confirmation dit que le blocage serait chargé et couperait l'accès
+    let opts = ApplyOptions { accept_drift: true, ..Default::default() };
+    let out = svc.apply_with(KindId::of("firewall.alias"), opts, &human, &NoProgress).await.unwrap();
+    assert_eq!(out.status, "applied");
+    let asked = &human.asked()[0];
+    assert!(asked.contains("acceptée(s) (accept_drift)") && asked.contains("COUPERA CET ACCÈS"), "{asked}");
+    // rechargement réussi : la révision est connue chargée, l'action passe avec l'avertissement ordinaire
+    let human = yes();
+    svc.action("tor/service/restart", None, false, &human).await.unwrap();
+    let asked = &human.asked()[0];
+    assert!(asked.contains("dernier rechargement de pf fait par le MCP"), "{asked}");
+}
+
+/// Historique des révisions illisible : une modification GUI non appliquée ne peut être exclue, refus prudent.
+#[tokio::test]
+async fn unreadable_revisions_make_a_preexisting_block_a_prudent_refusal() {
+    let (svc, _, _) = service(wireguard_blocked_api(None).on_error("core/backup/backups/this", "boom"));
+    let err = svc.apply(KindId::of("firewall.alias"), &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains("historique des révisions illisible"), "{err}");
+}
+
+/// OPNsense « à état » : API sur lan (192.168.1.1:443), WebGUI volontairement bloquée sur opt4 (refus par défaut),
+/// un pair WireGuard connecté par opt4, source du MCP inconnue (chemin non observé).
+fn wireguard_model() -> (OpnsenseService, Arc<ModelApi>) {
+    let rule = KindId::of("firewall.rule").spec();
+    let api = ModelApi::new()
+        .at("192.168.1.1", 443)
+        .collection(rule)
+        .collection(KindId::of("firewall.group.item").spec())
+        .collection(KindId::of("firewall.d_nat").spec())
+        .collection(KindId::of("firewall.one_to_one").spec())
+        .row(
+            rule,
+            "allow-lan",
+            json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+                "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "sequence": "1000"}),
+        )
+        .row(
+            rule,
+            "auto-deny",
+            json!({"is_automatic": true, "action": "block", "quick": "0", "interface": "", "direction": "in",
+                "description": "Default deny / state violation rule"}),
+        )
+        .on(
+            "interfaces/overview/interfaces_info",
+            json!({"rows": [
+                {"identifier": "lan", "device": "igb1", "addr4": "192.168.1.1/24"},
+                {"identifier": "opt4", "device": "wg1", "addr4": "10.8.0.1/24"}
+            ], "total": 2}),
+        )
+        .on(
+            "diagnostics/firewall/query_states",
+            json!({"rows": [{"iface": "wg1", "proto": "tcp", "direction": "in", "src_addr": "10.8.0.2",
+                "dst_addr": "192.168.1.1", "dst_port": "443", "state": "ESTABLISHED:ESTABLISHED"}], "total": 1}),
+        )
+        .on("core/system/status", json!({"status": "ok"}))
+        .on("firewall/filter/apply", json!({"status": "OK"}))
+        .on("firewall/group/reconfigure", json!({"status": "ok"}));
+    let api = Arc::new(api);
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    (svc, api)
+}
+
+fn lan_pass() -> Map<String, Value> {
+    obj(json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+        "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "description": "autorise lan"}))
+}
+
+/// M2 (tests/CI) : refus prudent au niveau du service quand la configuration a dérivé hors du MCP (accept_drift ne
+/// lève pas le contrôle anti-lockout).
+#[tokio::test]
+async fn drift_makes_a_preexisting_block_a_prudent_refusal() {
+    let (svc, api) = wireguard_model();
+    let rule = KindId::of("firewall.rule").spec();
+    let out = svc.create(KindId::of("firewall.rule"), lan_pass(), false, &yes()).await.unwrap();
+    // M1 (opnsense) : l'écriture pare-feu en attente peut être chargée par OPNsense lui-même
+    assert!(out.next_step.contains("à tout moment") && out.next_step.contains("rollback_pending"), "{}", out.next_step);
+    api.external_set(rule, "allow-lan", "description", "modifiée dans la GUI", "root@192.0.2.10");
+    let opts = ApplyOptions { accept_drift: true, ..Default::default() };
+    let human = yes();
+    let err = svc.apply_with(KindId::of("firewall.rule"), opts, &human, &NoProgress).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains("dérive") && err.to_string().contains("contrôle prudent"), "{err}");
+    assert!(human.asked().is_empty() && !api.posts().iter().any(|p| p == "firewall/filter/apply"));
+}
+
+/// M2 (tests/CI) : écriture de groupe d'interfaces en attente (appartenance non simulée) : refus prudent qui cite
+/// l'écriture et la marche à suivre (rollback_pending).
+#[tokio::test]
+async fn pending_group_write_makes_the_start_state_unknown() {
+    let (svc, api) = wireguard_model();
+    let group = obj(json!({"ifname": "ADMINS", "members": "lan", "descr": "groupe"}));
+    svc.create(KindId::of("firewall.group.item"), group, false, &yes()).await.unwrap();
+    let human = yes();
+    let err = svc.apply(KindId::of("firewall.group.item"), &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("firewall.group.item") && text.contains("rollback_pending=true"), "{text}");
+    assert!(human.asked().is_empty() && !api.posts().iter().any(|p| p == "firewall/group/reconfigure"));
+}
+
+/// M4 (architecture) : suppression de règle à l'issue incertaine : le refus prudent cite la suppression et dit
+/// comment débloquer (vérifier, puis rollback_pending).
+#[tokio::test]
+async fn uncertain_rule_deletion_refusal_says_how_to_unblock() {
+    let (svc, api) = wireguard_model();
+    let rule = KindId::of("firewall.rule").spec();
+    let created = svc.create(KindId::of("firewall.rule"), lan_pass(), false, &yes()).await.unwrap();
+    let uuid = created.uuid.unwrap();
+    api.fail(&format!("firewall/filter/del_rule/{uuid}"), crate::opnsense::fake::Fault::Interrupted);
+    let _ = svc.delete(KindId::of("firewall.rule"), &uuid, &yes()).await;
+    assert!(api.rows(rule).contains_key(&uuid), "suppression non faite, issue inconnue");
+    let err = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains(&format!("delete de firewall.filter.rule {uuid}")), "{text}");
+    assert!(text.contains("get") && text.contains("rollback_pending=true"), "{text}");
+}
+
+/// M1 (tests/CI) : API en IPv6 ; le filtre d'états envoyé est l'adresse seule (states.py lit « [v6]:port » comme un
+/// filtre texte qui ne retient rien) et le faux applique ce filtrage : la connexion du MCP, arrivée par opt4, est
+/// retrouvée et une règle qui bloque opt4 fait refuser l'apply.
+#[tokio::test]
+async fn ipv6_api_states_are_found_with_the_real_filter() {
+    let filter = vec![
+        json!({"uuid": UUID, "enabled": "1", "action": "block", "quick": "1", "interface": "opt4", "direction": "in",
+            "ipprotocol": "inet6", "protocol": "TCP", "source_net": "any", "destination_net": "(self)",
+            "destination_port": "8443", "sequence": "5", "description": "bloque opt4"}),
+        json!({"uuid": "allow-lan", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan",
+            "direction": "in", "ipprotocol": "inet6", "source_net": "any", "destination_net": "any", "sequence": "1000"}),
+        json!({"uuid": "auto-deny", "is_automatic": true, "action": "block", "quick": "0", "interface": "",
+            "direction": "in", "description": "Default deny / state violation rule"}),
+    ];
+    let (svc, api, _) = service(
+        FakeApi::new()
+            .at("2001:db8::1", 8443)
+            .from_source("fd00::2")
+            .on(
+                "interfaces/overview/interfaces_info",
+                json!({"rows": [
+                    {"identifier": "lan", "device": "igb1", "addr6": "2001:db8::1/64"},
+                    {"identifier": "opt4", "device": "wg1", "addr6": "fd00::1/64"}
+                ], "total": 2}),
+            )
+            .on("firewall/group/search_item", json!({"rows": [], "total": 0}))
+            .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
+            .on("firewall/d_nat/search_rule", json!({"rows": [], "total": 0}))
+            .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
+            .on(
+                "diagnostics/firewall/query_states",
+                json!({"rows": [
+                    {"iface": "wg1", "proto": "tcp", "direction": "in", "src_addr": "fd00::2", "src_port": "50000",
+                        "dst_addr": "2001:db8::1", "dst_port": "8443", "state": "ESTABLISHED:ESTABLISHED"},
+                    {"iface": "igb1", "proto": "udp", "direction": "in", "src_addr": "2001:db8::5", "src_port": "5353",
+                        "dst_addr": "2001:db8::1", "dst_port": "53", "state": "MULTIPLE:MULTIPLE"}
+                ], "total": 2}),
+            )
+            .on("core/backup/backups/this", json!({"items": []}))
+            .on("firewall/alias/reconfigure", json!({"status": "ok"})),
+    );
+    let err = svc.apply(KindId::of("firewall.alias"), &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains(UUID), "{err}");
+    let phrase = api
+        .calls()
+        .into_iter()
+        .find(|c| c.path == "diagnostics/firewall/query_states")
+        .and_then(|c| c.body)
+        .and_then(|b| b.get("searchPhrase").cloned());
+    assert_eq!(phrase, Some(json!("2001:db8::1")));
+}
+
+/// H1/H2 (opnsense) et H1 (sécurité) : service_control de WireGuard/Tayga recharge pf : refusé tant qu'une écriture
+/// pare-feu est en attente ; start confirmé comme une action critique ; sonde de l'API après l'appel.
+#[tokio::test]
+async fn filter_reloading_service_control_is_guarded() {
+    let (svc2, api2) = {
+        let rule = KindId::of("firewall.rule").spec();
+        let api = Arc::new(
+            ModelApi::new()
+                .at("192.168.1.1", 443)
+                .collection(rule)
+                .collection(KindId::of("firewall.group.item").spec())
+                .collection(KindId::of("firewall.d_nat").spec())
+                .collection(KindId::of("firewall.one_to_one").spec())
+                .on(
+                    "interfaces/overview/interfaces_info",
+                    json!({"rows": [{"identifier": "lan", "addr4": "192.168.1.1/24"}], "total": 1}),
+                )
+                .on("diagnostics/firewall/query_states", json!({"rows": [], "total": 0}))
+                .on("core/service/restart/wireguard/w1", json!({"result": "ok"}))
+                .on("core/service/start/tayga", json!({"result": "ok"}))
+                .on("core/system/status", json!({"status": "ok"}))
+                .on("firewall/filter/apply", json!({"status": "OK"})),
+        );
+        let svc = OpnsenseService::new(
+            api.clone(),
+            Arc::new(MemoryBackupStore::default()),
+            ServicePolicy { allow_writes: true, redact_pubkeys: false },
+        );
+        (svc, api)
+    };
+    svc2.create(KindId::of("firewall.rule"), lan_pass(), false, &yes()).await.unwrap();
+    let human = yes();
+    let err = svc2.service_control("wireguard", Some("w1"), ServiceAction::Restart, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains("firewall/filter/apply"), "{err}");
+    assert!(human.asked().is_empty() && !api2.posts().iter().any(|p| p.starts_with("core/service")));
+    svc2.apply(KindId::of("firewall.rule"), &yes()).await.unwrap();
+    // start de Tayga : confirmé (critique) ; refusé par l'humain, rien n'est envoyé
+    let no = Scripted::new(Confirmation::Declined);
+    assert!(svc2.service_control("tayga", None, ServiceAction::Start, &no).await.is_err());
+    assert!(no.asked()[0].starts_with("ACTION CRITIQUE") && no.asked()[0].contains("filtre pf"), "{:?}", no.asked());
+    assert!(!api2.posts().iter().any(|p| p == "core/service/start/tayga"));
+    svc2.service_control("tayga", None, ServiceAction::Start, &yes()).await.unwrap();
+    let calls = api2.calls();
+    let at = calls.iter().rposition(|c| c.path == "core/service/start/tayga").unwrap();
+    assert!(calls[at + 1..].iter().any(|c| c.path == "core/system/status"), "sonde après le service");
+}
+
+/// API injoignable après un service qui recharge pf : erreur qui cite la sauvegarde à restaurer.
+#[tokio::test]
+async fn filter_reloading_service_control_reports_an_unreachable_api() {
+    let api = Arc::new(
+        lockout_api(vec![], vec![])
+            .with_defaults()
+            .on("core/backup/download/this", json!(XML))
+            .on("core/service/restart/wireguard/w1", json!({"result": "ok"}))
+            .on_fault("core/system/status", crate::opnsense::fake::Fault::Connect),
+    );
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let err = svc.service_control("wireguard/w1", None, ServiceAction::Restart, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("API injoignable") && err.to_string().contains("sauvegarde"), "{err}");
+}
+
+/// M1 (opnsense) : signature ACME exécutée par un démon : la confirmation et le compte rendu disent que le rechargement
+/// de pf viendra plus tard, hors de la sonde.
+#[tokio::test]
+async fn acme_signature_says_the_filter_reload_is_deferred() {
+    let api = Arc::new(
+        lockout_api(vec![], vec![])
+            .with_defaults()
+            .on("core/backup/download/this", json!(XML))
+            .on("acmeclient/service/signallcerts", json!({"response": "OK"})),
+    );
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let human = yes();
+    let out = svc.action("acmeclient/service/signallcerts", None, false, &human).await.unwrap();
+    assert!(human.asked()[0].contains("arrière-plan"), "{}", human.asked()[0]);
+    assert!(out.next_step.contains("plus tard") && !out.next_step.contains("filtre pf rechargé"), "{}", out.next_step);
 }

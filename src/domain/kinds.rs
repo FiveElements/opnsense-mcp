@@ -1148,6 +1148,13 @@ mod tests {
         for e in overrides::RELOADS_FILTER_APPLY {
             assert!(KindId::all().any(|k| k.spec().apply_label() == *e), "{e} : aucun kind n'a cet apply");
         }
+        // H1 (audit 0.3.2) : réglages globaux des interfaces et Tayga rechargent pf (networking_reload,
+        // rc.routing_configure) : contrôle anti-lockout et apply critique.
+        for id in ["interfaces.settings.settings", "tayga.mapping.staticmapping"] {
+            let s = KindId::of(id).spec();
+            assert!(s.reloads_filter(), "{id}");
+            assert_eq!(s.apply_risk, Risk::Critical, "{id}");
+        }
     }
 
     // ---------- exécution de commandes (P0) ----------
