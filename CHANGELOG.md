@@ -125,6 +125,21 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   de l'environnement vérifiés sur le `MainPID` du service (échec si le processus est absent ou `/proc` illisible),
   au lieu de `ps -C`/`pgrep` qui passaient à vide sans processus.
 
+## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **batch,delete,client:** lot sans faux concurrent_modification, rollback rejouable, suppressions indéterminées suivies ([aad909f](https://github.com/FiveElements/opnsense-mcp/commit/aad909ff6d9d2b646016b344e6ee656e565a4925))
+* **changeset:** types sans apply, empreinte après rollback partiel, suppression incertaine, revérification après confirmation ([8d9f167](https://github.com/FiveElements/opnsense-mcp/commit/8d9f16737700d9d812947e977969d89d94bba26c))
+* **ci,release,tests:** couverture des chemins transactionnels, release sans abort ni doublon ([08d1a1c](https://github.com/FiveElements/opnsense-mcp/commit/08d1a1c7a8763ad5bdacbc28441fbefab332f962))
+* **lockout:** refuser seulement si les écritures en attente coupent l'accès du MCP ([5c16c2e](https://github.com/FiveElements/opnsense-mcp/commit/5c16c2e6ed354260a42b95a55dad3ff299e161ac))
+* **mcp:** structuredContent objet, code dans toutes les erreurs, prompt block-domain, élicitation formulaire, délai de confirmation ([f6c5ad6](https://github.com/FiveElements/opnsense-mcp/commit/f6c5ad650381b65438d1c32d3759f4655dbb09fe))
+* **nix:** test VM, absence de secret vérifiée par le code de sortie de grep ([cc4940d](https://github.com/FiveElements/opnsense-mcp/commit/cc4940df84a6eb56ca14f5378dd0e2c44926be34))
+* **nix:** test VM, code de grep lu par execute() ([0f0a27c](https://github.com/FiveElements/opnsense-mcp/commit/0f0a27c349f249afb7da931943c3dbc5999ca368))
+* **pagination,actions,lockout:** pages réduites sur réponse &gt; 64 Ko, actions qui rechargent pf contrôlées, set globaux bornés ([7b81c60](https://github.com/FiveElements/opnsense-mcp/commit/7b81c6056711b798385e98640d9e15bb118b3e6c))
+* **securite:** phrase de recherche sans oracle sur les secrets, secrets des modèles masqués dans api_get/api_search ([23c210f](https://github.com/FiveElements/opnsense-mcp/commit/23c210fd933497c7ef90ea2e4761f37b7a9f27b9))
+
 ## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
 
 ### Fonctionnalités
