@@ -2753,6 +2753,12 @@ impl OpnsenseService {
                 steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
                 let detail = if spec.apply == Apply::FirewallReload {
                     "règles rechargées (OK) ; API toujours joignable. Les alias modifiés s'appliquent séparément : apply(kind=\"firewall.alias\").".into()
+                } else if filter {
+                    // alias/reconfigure, group/reconfigure, invokeFirewallReload… = `filter reload` (source 26.7.11) :
+                    // tout le filtre est rechargé depuis la configuration enregistrée, règles et NAT compris.
+                    format!(
+                        "{detail} ; filtre pf entier rechargé : règles et NAT enregistrés chargés aussi (écritures en attente du pare-feu comprises : loaded_targets), aucun apply(firewall.rule) à faire ensuite ; API toujours joignable"
+                    )
                 } else if probe {
                     format!("{detail} ; API toujours joignable")
                 } else {

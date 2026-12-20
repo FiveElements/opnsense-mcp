@@ -7,6 +7,16 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ### Corrections
 
+- **Écritures sur une connexion neuve.** Les POST d'écriture (apply et `reconfigure` compris) ne réutilisent plus
+  une connexion keep-alive du pool : une connexion que lighttpd fermait au moment de sa réutilisation faisait
+  échouer l'envoi (`error sending request`, issue `indeterminate`, sans nouvel essai possible), par exemple sur
+  l'apply de `kea/service/reconfigure`. Le pool reste réservé aux lectures. Les erreurs d'envoi citent leur cause
+  (connexion fermée, délai dépassé) ; un délai dépassé indique le délai configuré et `OPNSENSE_TIMEOUT_SECS`.
+- **Apply des alias : rechargement complet annoncé.** `firewall/alias/reconfigure` exécute `filter reload` dans
+  OPNsense 26.7.11 : règles et NAT sont chargés aussi (et leurs écritures en attente, déjà reportées dans
+  `loaded_targets` et fermées). Le compte rendu le dit désormais explicitement (pas d'`apply(firewall.rule)`
+  ensuite) ; le skill `firewall-change` recommande `apply(firewall.alias)` pour un lot qui touche des alias,
+  `apply(firewall.rule)` ne rechargeant pas les tables d'alias.
 - **Anti-lockout : modification GUI non appliquée détectée au moment du contrôle.** Les révisions de `config.xml`
   d'un autre compte depuis le dernier rechargement de pf fait par le MCP (à défaut des dernières 24 h) sont lues
   avant tout rechargement (apply, action, `service_control`) ; s'il y en a (ou si l'historique est illisible), un

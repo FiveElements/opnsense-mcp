@@ -17,8 +17,10 @@ firewall.group. Flux CRUD détaillé : instructions du serveur et list_kinds.
    règle pass avant de retirer ou de durcir l'ancienne.
 3. **Regrouper** : dry_run de chaque écriture, puis un seul `batch` (une confirmation pour tout le lot, rollback du
    lot si une écriture échoue). Aucun apply entre deux écritures.
-4. **Un seul apply** : apply(kind) recharge tout pf (règles, NAT et alias en attente : loaded_targets). Lire la
-   question : écritures chargées, dérive éventuelle, verdict anti-lockout.
+4. **Un seul apply** : lot avec des alias → apply(firewall.alias), qui recharge tout pf (règles, NAT et tables
+   d'alias) et charge aussi les règles et NAT en attente (loaded_targets) : pas d'apply(firewall.rule) ensuite.
+   Sans alias → apply(firewall.rule) (règles et NAT ; il ne recharge pas les tables d'alias). Lire la question :
+   écritures chargées, dérive éventuelle, verdict anti-lockout.
 5. **Vérifier** : relire les objets (search/get), quelques lignes de api_get diagnostics/firewall/log,
    api_search diagnostics/firewall/query_states sur l'hôte concerné ; demander à l'utilisateur si l'accès répond.
 
