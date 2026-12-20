@@ -219,8 +219,9 @@ impl Config {
 }
 
 /// Lit un fichier secret. Sous Unix, refuse un fichier lisible par d'autres comptes que son propriétaire, sauf dans le
-/// répertoire des credentials systemd (privé au service, ACL de lecture qui apparaît en mode 0440). Les erreurs ne
-/// citent jamais le contenu.
+/// répertoire des credentials systemd (privé au service, ACL de lecture qui apparaît en mode 0440). Sous Windows, l'ACL
+/// n'est pas vérifiée (il faudrait du code `unsafe` ou une dépendance Win32) : un avertissement le rappelle à chaque
+/// lecture. Les erreurs ne citent jamais le contenu.
 fn read_private(path: &Path, creds: Option<&Path>) -> Result<String, String> {
     let shown = path.display();
     #[cfg(unix)]
@@ -237,8 +238,23 @@ fn read_private(path: &Path, creds: Option<&Path>) -> Result<String, String> {
         }
     }
     #[cfg(not(unix))]
-    let _ = creds;
+    {
+        let _ = creds;
+        tracing::warn!("{}", unverified_access_warning(path));
+    }
     std::fs::read_to_string(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))
+}
+
+/// Avertissement des plateformes sans contrôle des droits d'un fichier secret (Windows) : la commande proposée réserve
+/// le fichier au compte courant, sans héritage.
+#[cfg(not(unix))]
+fn unverified_access_warning(path: &Path) -> String {
+    format!(
+        "{} : droits d'accès non vérifiés sous cette plateforme ; réserver ce fichier secret au compte du service \
+         (icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:R\")",
+        path.display(),
+        path.display()
+    )
 }
 
 /// Lit le fichier du jeton HTTP (une ligne ; espaces et fin de ligne ignorés).
@@ -477,6 +493,19 @@ mod tests {
         cfg.api_key_file = Some(key.clone());
         assert!(cfg.credentials_in(Some(creds.path())).is_ok(), "%d/apikey explicite");
         assert!(cfg.credentials_in(None).unwrap_err().contains("chmod 600"), "hors credentials : refusé");
+    }
+
+    /// Sans contrôle d'ACL possible, la lecture d'un fichier secret avertit et propose la commande qui le protège.
+    #[cfg(not(unix))]
+    #[test]
+    fn secret_files_warn_that_access_is_not_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token.txt");
+        std::fs::write(&token, "x".repeat(40)).unwrap();
+        let text = unverified_access_warning(&token);
+        assert!(text.contains("non vérifiés") && text.contains("icacls") && text.contains("/inheritance:r"), "{text}");
+        assert!(text.contains(&token.display().to_string()));
+        assert_eq!(read_token_file(&token, None).unwrap().expose(), "x".repeat(40), "lecture maintenue");
     }
 
     #[test]

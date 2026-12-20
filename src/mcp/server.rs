@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     events,
-    lifecycle::{InFlight, TaskOwners, session_of},
+    lifecycle::{InFlight, TaskOwners, session_of, task_owner},
     metadata,
     mrtr::{ConfirmationLedger, Gate, ToolRound, tool_result},
     prompts, resources, skills, tasks,
@@ -313,7 +313,7 @@ pub struct OpnsenseMcp {
     skip_confirmation: bool,
     /// Clé de signature des confirmations MRTR (tirée au démarrage) et accords consommés, communs à toutes les sessions.
     ledger: Arc<ConfirmationLedger>,
-    /// Tâches SEP-2663 en cours, communes à toutes les sessions (HTTP sans session en 2026-07-28 compris).
+    /// Tâches SEP-2663 en cours, communes à toutes les sessions (chacune rattachée à sa créatrice, voir `task_owners`).
     tasks: TaskManager,
     /// Session HTTP créatrice de chaque tâche : seule elle peut la lire, y répondre ou l'annuler.
     task_owners: TaskOwners,
@@ -393,7 +393,7 @@ impl OpnsenseMcp {
     }
 
     /// Exécute l'opération en tâche SEP-2663 si le client déclare l'extension (opérations longues). La tâche est
-    /// rattachée à la session qui l'a créée.
+    /// rattachée à la session qui l'a créée ; en HTTP sans session, aucune tâche n'est créée.
     ///
     /// TTL et session : l'opération tourne dans sa propre tâche tokio (`tasks::detached`) et garde une entrée
     /// [`InFlight`] jusqu'à sa fin. Quand la tâche MCP expire (TTL, `sweep_expired`), son rattachement à la session est
@@ -403,6 +403,11 @@ impl OpnsenseMcp {
         if !round.supports_tasks() {
             return None;
         }
+        // HTTP sans session : aucune identité à laquelle lier la tâche, exécution directe (voir `task_owner`).
+        let Some(owner) = task_owner(&round.ctx) else {
+            tracing::debug!(label, "requête HTTP sans session : opération exécutée hors tâche");
+            return None;
+        };
         let can_elicit = round.supports_elicitation();
         let skip = self.skip_confirmation;
         let inflight = self.inflight.clone();
@@ -416,7 +421,7 @@ impl OpnsenseMcp {
         });
         let created = tasks::spawn(&self.tasks, round.ctx.peer.clone(), skip, can_elicit, label, op);
         let tasks = self.tasks.clone();
-        self.task_owners.record(&created.task.task_id, session_of(&round.ctx), |id| tasks.get_task(id).is_ok());
+        self.task_owners.record(&created.task.task_id, owner, |id| tasks.get_task(id).is_ok());
         Some(created.into())
     }
 

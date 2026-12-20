@@ -43,6 +43,35 @@ let
     (cfg.certSha256 != null)
   ];
 
+  # Variables posées par le module ou secrètes : extraEnvironment ne peut pas les surcharger. Il passerait outre les
+  # gardes (confirmations, TLS, écoute en boucle locale, origines) ou mettrait un secret dans l'environnement et le store.
+  protectedVariables = [
+    "OPNSENSE_URL"
+    "OPNSENSE_API_KEY"
+    "OPNSENSE_API_SECRET"
+    "OPNSENSE_API_KEY_FILE"
+    "OPNSENSE_CA_CERT"
+    "OPNSENSE_CERT_SHA256"
+    "OPNSENSE_INSECURE"
+    "OPNSENSE_ALLOW_WRITES"
+    "OPNSENSE_SKIP_CONFIRMATION"
+    "OPNSENSE_REDACT_PUBKEYS"
+    "OPNSENSE_BACKUP_DIR"
+    "OPNSENSE_BACKUP_KEEP"
+    "OPNSENSE_TIMEOUT_SECS"
+    "OPNSENSE_SHUTDOWN_SECS"
+    "OPNSENSE_POLL_SECS"
+    "OPNSENSE_MCP_LOG"
+    "MCP_TRANSPORT"
+    "MCP_BIND"
+    "MCP_HTTP_TOKEN"
+    "MCP_HTTP_TOKEN_FILE"
+    "MCP_HTTP_UNIX_SOCKET"
+    "MCP_ALLOWED_ORIGINS"
+    "CREDENTIALS_DIRECTORY"
+  ];
+  overriddenVariables = lib.filter (n: lib.elem n protectedVariables) (lib.attrNames cfg.extraEnvironment);
+
   # Groupe du processus : celui du socket (accès des clients), sinon celui du compte nommé, sinon dynamique.
   group =
     if useSocket then
@@ -212,7 +241,11 @@ in
     extraEnvironment = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      description = "Variables d'environnement supplémentaires (non secrètes).";
+      description = ''
+        Variables d'environnement supplémentaires (non secrètes). Les variables posées par le module ou secrètes
+        (OPNSENSE_SKIP_CONFIRMATION, OPNSENSE_INSECURE, MCP_BIND, OPNSENSE_API_SECRET, MCP_HTTP_TOKEN…) sont refusées :
+        utiliser l'option correspondante (skipConfirmation, insecure, http.*, apiKeyFile, http.tokenFile…).
+      '';
     };
   };
 
@@ -221,6 +254,10 @@ in
       {
         assertion = lib.length tlsModes <= 1;
         message = "services.opnsense-mcp : insecure, caCertFile et certSha256 sont mutuellement exclusifs.";
+      }
+      {
+        assertion = overriddenVariables == [ ];
+        message = "services.opnsense-mcp.extraEnvironment ne peut pas définir ${lib.concatStringsSep ", " overriddenVariables} : utiliser les options du module (skipConfirmation, insecure, caCertFile, certSha256, http.*, apiKeyFile, http.tokenFile…), qui gardent les secrets hors de l'environnement et les gardes visibles.";
       }
     ];
 

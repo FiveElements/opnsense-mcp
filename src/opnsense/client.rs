@@ -307,7 +307,8 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
 }
 
 /// HTTPS obligatoire : la clé et le secret partent en Basic à chaque requête.
-/// HTTP n'est toléré que vers la boucle locale (tests, tunnels SSH).
+/// HTTP n'est toléré que vers une IP de boucle locale littérale (tests, tunnels SSH) : le nom `localhost` est refusé,
+/// sa résolution dépend du système (fichier hosts, résolveur) et pourrait sortir de la machine.
 fn validate_base_url(raw: &str) -> Result<(), ApiError> {
     let url =
         reqwest::Url::parse(raw).map_err(|e| ApiError::Transport(format!("OPNSENSE_URL invalide ({raw}): {e}")))?;
@@ -318,16 +319,16 @@ fn validate_base_url(raw: &str) -> Result<(), ApiError> {
         ));
     }
     let loopback = match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
+        Some(url::Host::Domain(_)) | None => false,
     };
     match url.scheme() {
         "https" => Ok(()),
         "http" if loopback => Ok(()),
         other => Err(ApiError::Transport(format!(
-            "OPNSENSE_URL doit utiliser https (reçu {other}://) : les identifiants partiraient en clair"
+            "OPNSENSE_URL doit utiliser https (reçu {other}://) : les identifiants partiraient en clair ; http n'est \
+             accepté que vers une IP de boucle locale littérale (127.0.0.1, [::1]), pas vers un nom (localhost compris)"
         ))),
     }
 }
@@ -605,7 +606,14 @@ mod tests {
     fn base_url_requires_https_except_loopback() {
         assert!(validate_base_url("https://192.168.1.1").is_ok());
         assert!(validate_base_url("http://127.0.0.1:8080").is_ok());
-        assert!(validate_base_url("http://localhost").is_ok());
+        assert!(validate_base_url("http://127.0.0.2/").is_ok(), "127.0.0.0/8");
+        assert!(validate_base_url("http://[::1]:8443").is_ok());
+        assert!(validate_base_url("https://localhost").is_ok());
+        // Nom : résolution hors du contrôle du MCP (fichier hosts, résolveur), refusé en clair.
+        for name in ["http://localhost", "http://LOCALHOST:8080", "http://localhost.", "http://fw.localhost"] {
+            let err = validate_base_url(name).unwrap_err().to_string();
+            assert!(err.contains("IP de boucle locale littérale"), "{name} : {err}");
+        }
         assert!(validate_base_url("http://192.168.1.1").is_err());
         assert!(validate_base_url("192.168.1.1").is_err());
         assert!(validate_base_url("ftp://fw").is_err());

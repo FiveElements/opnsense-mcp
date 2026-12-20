@@ -70,25 +70,39 @@ pub fn session_of(ctx: &RequestContext<RoleServer>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Session qui a créé chaque tâche : `tasks/get`, `tasks/update` (réponse à la confirmation) et `tasks/cancel`
-/// ne sont acceptés que depuis cette session. Une tâche créée hors session reste accessible à tout porteur du jeton.
+/// Propriétaire d'une nouvelle tâche, ou `None` si la requête ne peut pas en créer : en HTTP sans session
+/// (2026-07-28), rien ne distingue deux clients porteurs du même jeton, et une tâche (confirmation comprise) serait
+/// pilotable par chacun d'eux. L'opération s'exécute alors directement (confirmation MRTR dans la même requête).
+/// `Some(None)` : transport sans HTTP (stdio), un seul pair ; `Some(Some(id))` : session HTTP créatrice.
+pub fn task_owner(ctx: &RequestContext<RoleServer>) -> Option<Option<String>> {
+    owner_from(ctx.extensions.get::<axum::http::request::Parts>())
+}
+
+fn owner_from(parts: Option<&axum::http::request::Parts>) -> Option<Option<String>> {
+    match parts {
+        None => Some(None),
+        Some(p) => p.headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(|s| Some(s.to_owned())),
+    }
+}
+
+/// Propriétaire de chaque tâche (voir [`task_owner`]) : `tasks/get`, `tasks/update` (réponse à la confirmation)
+/// et `tasks/cancel` ne sont acceptés que depuis la session qui l'a créée (sans session : depuis le seul pair stdio).
 #[derive(Debug, Default, Clone)]
-pub struct TaskOwners(Arc<Mutex<HashMap<String, String>>>);
+pub struct TaskOwners(Arc<Mutex<HashMap<String, Option<String>>>>);
 
 impl TaskOwners {
-    /// Enregistre la session créatrice ; `alive` élague les tâches que le gestionnaire ne connaît plus.
-    pub fn record(&self, task_id: &str, session: Option<String>, alive: impl Fn(&str) -> bool) {
+    /// Enregistre le propriétaire ; `alive` élague les tâches que le gestionnaire ne connaît plus.
+    pub fn record(&self, task_id: &str, owner: Option<String>, alive: impl Fn(&str) -> bool) {
         let mut owners = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         owners.retain(|id, _| alive(id));
-        if let Some(s) = session {
-            owners.insert(task_id.to_owned(), s);
-        }
+        owners.insert(task_id.to_owned(), owner);
     }
 
-    /// La session `requester` peut-elle agir sur la tâche ?
+    /// La session `requester` peut-elle agir sur la tâche ? Une tâche sans entrée est inconnue du gestionnaire, qui
+    /// le dira lui-même.
     pub fn allows(&self, task_id: &str, requester: Option<&str>) -> bool {
         let owners = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        owners.get(task_id).is_none_or(|owner| requester == Some(owner.as_str()))
+        owners.get(task_id).is_none_or(|owner| owner.as_deref() == requester)
     }
 }
 
@@ -115,6 +129,21 @@ mod tests {
         assert_eq!(inflight.count(), 0);
     }
 
+    fn parts(session: Option<&str>) -> axum::http::request::Parts {
+        let mut req = axum::http::Request::builder().uri("/mcp");
+        if let Some(s) = session {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        req.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn task_owner_depends_on_the_transport() {
+        assert_eq!(owner_from(None), Some(None), "stdio : un seul pair");
+        assert_eq!(owner_from(Some(&parts(Some("A")))), Some(Some("A".into())), "session HTTP");
+        assert_eq!(owner_from(Some(&parts(None))), None, "HTTP sans session : pas de tâche");
+    }
+
     #[test]
     fn tasks_are_bound_to_their_session() {
         let owners = TaskOwners::default();
@@ -123,7 +152,9 @@ mod tests {
         assert!(owners.allows("t1", Some("A")));
         assert!(!owners.allows("t1", Some("B")), "autre session");
         assert!(!owners.allows("t1", None), "requête hors session");
-        assert!(owners.allows("t2", Some("B")), "tâche créée hors session");
+        assert!(owners.allows("t2", None), "pair stdio");
+        assert!(!owners.allows("t2", Some("B")), "tâche du pair stdio refusée à une session");
+        assert!(owners.allows("t9", Some("B")), "inconnue : le gestionnaire répond");
         // Tâche oubliée par le gestionnaire : l'entrée est élaguée.
         owners.record("t3", Some("C".into()), |id| id != "t1");
         assert!(owners.allows("t1", Some("B")));
