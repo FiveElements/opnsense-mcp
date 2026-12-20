@@ -48,23 +48,40 @@ pub(crate) fn plan(mutations: &[Mutation]) -> Vec<Vec<usize>> {
     groups
 }
 
-/// Issue du rollback d'un groupe : un pas (reporté sur chacune de ses mutations) et les mutations qui restent à
-/// défaire (vide si tout est défait).
+/// Issue du rollback d'un groupe : un pas (reporté sur chacune de ses mutations), les mutations qui restent à
+/// défaire (vide si tout est défait) et les objets recréés sous un nouvel uuid.
 pub(crate) struct Undo {
     pub step: RollbackStep,
     pub residual: Vec<Mutation>,
+    pub renamed: Vec<Renamed>,
+}
+
+/// Objet supprimé puis recréé par le rollback (parent ou objet rattaché) : OPNsense lui a donné un nouvel uuid.
+#[derive(Debug, Clone)]
+pub(crate) struct Renamed {
+    pub spec: &'static KindSpec,
+    pub old: String,
+    pub new: String,
 }
 
 fn ok(detail: Option<String>, new_uuid: Option<String>) -> Undo {
-    Undo { step: RollbackStep { status: RollbackStatus::RolledBack, detail, new_uuid }, residual: vec![] }
+    Undo {
+        step: RollbackStep { status: RollbackStatus::RolledBack, detail, new_uuid },
+        residual: vec![],
+        renamed: vec![],
+    }
 }
 
 fn failed(detail: String, residual: Vec<Mutation>) -> Undo {
     Undo {
         step: RollbackStep { status: RollbackStatus::RollbackFailed, detail: Some(detail), new_uuid: None },
         residual,
+        renamed: vec![],
     }
 }
+
+/// Suppression d'issue inconnue dont la relecture échoue : présence de l'objet inconnue.
+const UNKNOWN_DELETE_UNREADABLE: &str = "suppression d'issue inconnue, objet impossible à relire : non recréé (doublon possible s'il existe encore) ; relancer le rollback";
 
 fn path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ApiError> {
     spec.crud_path(verb).ok_or_else(|| ApiError::InvalidPath(format!("{} est en lecture seule", spec.id)))
@@ -165,7 +182,16 @@ pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group
             };
             if last.action == WriteAction::Delete {
                 // Supprimé (avec certitude, ou encore absent) : recréé depuis l'état d'avant la première modification.
-                let still_there = !last.certain && matches!(fetch_raw(api, spec, &uuid).await, Ok(Some(_)));
+                // Suppression d'issue inconnue et relecture en échec : l'objet est peut-être encore là, rien n'est
+                // recréé (doublon) ; la mutation reste à défaire.
+                let still_there = if last.certain {
+                    false
+                } else {
+                    match fetch_raw(api, spec, &uuid).await {
+                        Ok(found) => found.is_some(),
+                        Err(e) => return err(UNKNOWN_DELETE_UNREADABLE, e, keep()),
+                    }
+                };
                 if !still_there {
                     return recreate(api, redactor, spec, &uuid, &pre, last, keep()).await;
                 }
@@ -185,8 +211,13 @@ pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group
             let Some(pre) = first.preimage.as_ref().map(|p| p.value().clone()) else {
                 return failed("pre-image absente : rien à rejouer".into(), keep());
             };
-            if first.recreated.is_none() && !first.certain && matches!(fetch_raw(api, spec, &uuid).await, Ok(Some(_))) {
-                return ok(Some("objet jamais supprimé".into()), None);
+            if first.recreated.is_none() && !first.certain {
+                match fetch_raw(api, spec, &uuid).await {
+                    Ok(Some(_)) => return ok(Some("objet jamais supprimé".into()), None),
+                    Ok(None) => {}
+                    // Présence inconnue : recréer pourrait dupliquer l'objet ; la mutation reste à défaire.
+                    Err(e) => return err(UNKNOWN_DELETE_UNREADABLE, e, keep()),
+                }
             }
             recreate(api, redactor, spec, &uuid, &pre, first, keep()).await
         }
@@ -266,9 +297,12 @@ async fn recreate(
             }
         }
     };
-    let (failures, remaining) = readd_children(api, redactor, &delete.cascade, &new_uuid).await;
+    let (failures, remaining, mut renamed) = readd_children(api, redactor, &delete.cascade, &new_uuid).await;
+    renamed.insert(0, Renamed { spec, old: old_uuid.to_owned(), new: new_uuid.clone() });
     if failures.is_empty() {
-        return ok(Some(format!("recréé avec un nouvel uuid (ancien : {old_uuid})")), Some(new_uuid));
+        let mut done = ok(Some(format!("recréé avec un nouvel uuid (ancien : {old_uuid})")), Some(new_uuid));
+        done.renamed = renamed;
+        return done;
     }
     let mut residual = delete.clone();
     residual.action = WriteAction::Delete;
@@ -284,29 +318,38 @@ async fn recreate(
             new_uuid: Some(new_uuid),
         },
         residual: vec![residual],
+        renamed,
     }
 }
 
-/// Recrée les objets rattachés ; renvoie les échecs et les objets restant à recréer.
+/// Recrée les objets rattachés ; renvoie les échecs, les objets restant à recréer et les nouveaux uuid connus.
 async fn readd_children(
     api: &dyn OpnsenseApi,
     redactor: &Redactor,
     children: &[CascadeChild],
     parent: &str,
-) -> (Vec<String>, Vec<CascadeChild>) {
+) -> (Vec<String>, Vec<CascadeChild>, Vec<Renamed>) {
     let mut failures = Vec::new();
     let mut remaining = Vec::new();
+    let mut renamed = Vec::new();
     for c in children {
         let result = match path(c.spec, CrudVerb::Add) {
             Ok(p) => api.post(&p, Some(&write_body(c.spec, c.preimage.value(), &[(c.parent_field, parent)]))).await,
             Err(e) => Err(e),
         };
-        if let Err(e) = result {
-            failures.push(format!("{} {} non recréé ({})", c.spec.id, c.uuid, redactor.redact_error(e)));
-            remaining.push(c.clone());
+        match result {
+            Ok(resp) => {
+                if let Some(u) = resp.get("uuid").and_then(Value::as_str) {
+                    renamed.push(Renamed { spec: c.spec, old: c.uuid.clone(), new: u.to_owned() });
+                }
+            }
+            Err(e) => {
+                failures.push(format!("{} {} non recréé ({})", c.spec.id, c.uuid, redactor.redact_error(e)));
+                remaining.push(c.clone());
+            }
         }
     }
-    (failures, remaining)
+    (failures, remaining, renamed)
 }
 
 #[cfg(test)]

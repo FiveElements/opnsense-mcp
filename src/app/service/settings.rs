@@ -173,6 +173,15 @@ impl OpnsenseService {
             ),
         )
         .await?;
+        // Réglages modifiés pendant la question (GUI, autre session) : le diff montré et la pre-image seraient faux.
+        let (again, _) = split_settings(&self.settings_model(spec).await?, &|f| spec.separator(f));
+        if again != fields {
+            return Err(ServiceError::ConcurrentModification {
+                kind: spec.id.as_str(),
+                uuid: SETTINGS_ROW.into(),
+                detail: "réglages modifiés pendant la confirmation".into(),
+            });
+        }
         // Pre-image : valeurs d'avant des seuls champs envoyés (un rollback ne réécrit rien d'autre).
         let before: Map<String, Value> =
             leaves.iter().filter_map(|(k, _)| fields.get(k.as_str()).map(|v| (k.clone(), v.clone()))).collect();
@@ -190,7 +199,7 @@ impl OpnsenseService {
             shown: format!("modifier {} : {}", spec.id, super::changes_line(&base.changes)),
         };
         let (backup, reference) = self.pre_write(spec).await?;
-        let done = self.commit(op).await?;
+        let done = self.commit_unit(op).await?;
         Ok(WriteOutcome {
             backup: Some(backup),
             reference_backup: Some(reference),

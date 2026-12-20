@@ -828,3 +828,79 @@ async fn cascade_recreation_failing_halfway_is_resumed_by_a_second_rollback() {
     assert!(aliases.values().all(|a| a["host"] == json!(new_host)), "{aliases:?}");
     assert!(backups.pinned.lock().unwrap().is_empty(), "tout est défait : changeset fermé");
 }
+
+/// Type sans apply (écriture effective immédiatement) : aucun changeset ne reste ouvert ; rien n'est annoncé en
+/// attente, ni gardé en mémoire (pre-images), et la sauvegarde de référence retourne dans la rotation.
+#[tokio::test]
+async fn writes_without_apply_leave_nothing_pending() {
+    let cat = KindId::of("firewall.category");
+    assert_eq!(cat.spec().apply, crate::domain::kinds::Apply::None);
+    let (svc, api, backups) = svc(model().collection(cat.spec()));
+    let created = svc.create(cat, obj(json!({"name": "web"})), false, &yes()).await.unwrap();
+    let uuid = created.uuid.unwrap();
+    svc.update(cat, &uuid, obj(json!({"color": "ff0000"})), false, &yes()).await.unwrap();
+    let batch: BatchOp =
+        serde_json::from_value(json!({"op": "create", "kind": "firewall.category", "item": {"name": "lan"}})).unwrap();
+    svc.batch(vec![batch], false, &yes()).await.unwrap();
+    assert!(backups.pinned.lock().unwrap().is_empty(), "aucune sauvegarde de référence épinglée");
+    let err = svc.rollback_pending(cat, &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("aucune écriture non appliquée"), "aucune mutation (ni pre-image) gardée : {err}");
+    assert_eq!(api.rows(cat.spec())[&uuid]["color"], "ff0000", "écriture faite");
+    // L'apply d'un autre module ne les annonce pas en attente ; rien à défaire.
+    svc.update(KindId::of("kea.reservation"), "r1", obj(json!({"description": "x"})), false, &yes()).await.unwrap();
+    let confirm = yes();
+    let out = svc.apply(KindId::of("kea.reservation"), &confirm).await.unwrap();
+    assert!(out.report.pending_targets.is_empty(), "{:?}", out.report.pending_targets);
+    assert!(!confirm.asked.lock().unwrap()[0].contains("aucune ("), "{:?}", confirm.asked.lock().unwrap());
+    assert!(svc.rollback_pending(cat, &yes()).await.is_err());
+    svc.delete(cat, &uuid, &yes()).await.unwrap();
+    assert!(backups.pinned.lock().unwrap().is_empty());
+}
+
+/// Rollback d'une suppression d'issue inconnue dont la relecture échoue : la présence de l'objet est inconnue, rien
+/// n'est recréé (doublon possible) et la suppression reste à défaire ; le nouvel essai constate l'objet présent.
+#[tokio::test]
+async fn uncertain_delete_with_unreadable_object_is_never_recreated() {
+    let (svc, api, backups) = svc(model());
+    let k = KindId::of("kea.reservation");
+    api.fail("kea/dhcpv4/del_reservation/r2", Fault::Interrupted);
+    let err = svc.delete(k, "r2", &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+    let get = res().crud_path(crate::domain::kinds::CrudVerb::Get).unwrap().arg("r2").unwrap().to_string();
+    api.fail(&get, Fault::Http(502));
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(out.status, "partial_rollback_failed", "{out:?}");
+    let detail = out.report.mutations[0].rollback.as_ref().unwrap().detail.clone().unwrap();
+    assert!(detail.contains("non recréé"), "{detail}");
+    assert_eq!(hostnames(&api), vec!["nas", "tv"], "aucun doublon");
+    assert!(!api.posts().iter().any(|p| p.contains("add_reservation")));
+    let again = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(again.status, "not_loaded", "{again:?}");
+    assert_eq!(hostnames(&api), vec!["nas", "tv"]);
+    assert!(backups.pinned.lock().unwrap().is_empty(), "tout est défait : changeset fermé");
+}
+
+/// Bascule confirmée : l'objet modifié pendant la question (GUI) n'est pas basculé (pre-image et résumé périmés).
+#[tokio::test]
+async fn toggle_rechecks_the_object_after_the_question() {
+    let rule = KindId::of("firewall.rule");
+    let api = model().collection(rule.spec()).row(
+        rule.spec(),
+        "f1",
+        json!({"enabled": "1", "action": "pass", "description": "ssh"}),
+    );
+    let (svc, api, backups) = svc(api);
+    struct Meddler(Arc<ModelApi>);
+    #[async_trait]
+    impl Confirmer for Meddler {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            self.0.external_set(KindId::of("firewall.rule").spec(), "f1", "description", "ssh-gui", GUI_USER);
+            Confirmation::Approved
+        }
+    }
+    let err = svc.toggle(rule, "f1", Some(false), &Meddler(api.clone())).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
+    assert_eq!(api.rows(rule.spec())["f1"]["enabled"], "1", "rien n'est basculé");
+    assert!(!api.posts().iter().any(|p| p.contains("toggle")));
+    assert!(backups.stored.lock().unwrap().is_empty());
+}

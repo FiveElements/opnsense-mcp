@@ -525,3 +525,26 @@ async fn a_batch_write_that_did_not_happen_fails_and_undoes_the_batch() {
     assert_eq!(rows.len(), 3, "création du lot défaite, r3 jamais supprimé");
     assert_eq!(rows["r2"]["description"], "old");
 }
+
+/// Lot en échec alors que d'autres écritures restent en attente : l'objet supprimé par le lot est recréé sous un
+/// nouvel uuid et l'empreinte de départ le suit ; l'apply suivant n'y voit aucune dérive (pas de refused_stale).
+#[tokio::test]
+async fn object_recreated_by_a_batch_rollback_is_not_drift() {
+    let (svc, api, _) = svc(model());
+    let yes = Recorder::new(Confirmation::Approved);
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "avant"})), false, &yes).await.unwrap();
+    api.fail("kea/dhcpv4/set_reservation/r2", Fault::Rejected("validation"));
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r3"})),
+        op(json!({"op": "update", "kind": "kea.reservation", "uuid": "r2", "item": {"description": "salon"}})),
+    ];
+    let err = svc.batch(ops, false, &yes).await.unwrap_err();
+    let ServiceError::BatchFailed { state, report, .. } = &err else { panic!("{err}") };
+    assert_eq!(*state, ChangesetState::Partial);
+    let readded = report.mutations[0].rollback.as_ref().unwrap().new_uuid.clone().unwrap();
+    assert_eq!(api.rows(res())[&readded]["hostname"], "cam");
+    let out = svc.apply(k, &yes).await.unwrap();
+    assert_eq!(out.status, "applied");
+    assert!(out.report.drift.is_empty(), "{:?}", out.report.drift);
+}

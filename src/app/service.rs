@@ -1287,6 +1287,53 @@ impl OpnsenseService {
         }
     }
 
+    /// Écriture unitaire ([`Self::commit`]) : un type sans apply (écriture effective immédiatement : trust.cert,
+    /// firewall.category…) ne laisse rien en attente.
+    async fn commit_unit(&self, op: WriteOp) -> Result<Committed, ServiceError> {
+        let spec = op.spec;
+        let target = Self::target(spec);
+        let before = self.changesets(|m| m.get(&target).map_or(0, |c| c.mutations.len()));
+        let done = self.commit(op).await;
+        self.settle_immediate(spec, before).await;
+        done
+    }
+
+    /// Type sans apply : ses écritures sont déjà actives, aucun apply ne les chargera ni ne fermera leur changeset.
+    /// Celles faites depuis la `keep`-ième sont oubliées (pre-images comprises) et le changeset fermé s'il ne reste
+    /// rien (sauvegarde de référence rendue à la rotation) ; seuls des résidus d'un rollback inachevé sont gardés,
+    /// pour être défaits plus tard (`rollback_pending`).
+    async fn settle_immediate(&self, spec: &KindSpec, keep: usize) {
+        if spec.apply != Apply::None {
+            return;
+        }
+        let target = Self::target(spec);
+        self.changesets(|m| {
+            if let Some(c) = m.get_mut(&target) {
+                c.mutations.truncate(keep);
+            }
+        });
+        self.close_if_empty(&target).await;
+    }
+
+    /// Après la confirmation : l'objet doit être celui lu avant la question (diff montré, champs réinjectés,
+    /// pre-image), sinon rien n'est écrit (`concurrent_modification`, nouvel essai possible).
+    async fn recheck_confirmed(
+        &self,
+        spec: &'static KindSpec,
+        uuid: &str,
+        current: &Value,
+    ) -> Result<(), ServiceError> {
+        let again = self.fetch(spec, uuid).await?;
+        if batch::stored(&again) != batch::stored(current) {
+            return Err(ServiceError::ConcurrentModification {
+                kind: spec.id.as_str(),
+                uuid: sanitize(uuid),
+                detail: "objet modifié pendant la confirmation".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn require_confirmation(&self, confirmer: &dyn Confirmer, message: &str) -> Result<(), ServiceError> {
         match confirmer.confirm(message).await {
             // Annulée pendant la question : rien n'est fait, même avec un accord.
@@ -1545,7 +1592,7 @@ impl OpnsenseService {
             op.shown = format!("créer {} : {}", spec.id, changes_line(&changes));
         }
         let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
-        let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
+        let done = self.commit_unit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             kind: spec.id.as_str(),
             action: "create",
@@ -1624,6 +1671,7 @@ impl OpnsenseService {
                 ) + &keygen_warning(keygen)),
             )
             .await?;
+            self.recheck_confirmed(spec, uuid, &current).await?;
         }
         let mut patch = patch;
         let mut base = base;
@@ -1635,7 +1683,7 @@ impl OpnsenseService {
         let mut op = Self::prepare_update(kind, uuid, patch, &current)?;
         op.shown = format!("modifier {} {} : {}", spec.id, sanitize(uuid), changes_line(&base.changes));
         let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
-        let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
+        let done = self.commit_unit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
             backup: Some(backup),
             reference_backup: Some(reference),
@@ -1749,7 +1797,7 @@ impl OpnsenseService {
             cascade,
             shown,
         };
-        let done = self.commit(op).await?;
+        let done = self.commit_unit(op).await?;
         steps.step("objet supprimé (actif après apply)").await;
         steps.event(EventLevel::Notice, &format!("{} {uuid} supprimé ; actif après apply", spec.id)).await;
         Ok(WriteOutcome {
@@ -1826,6 +1874,7 @@ impl OpnsenseService {
                 ),
             )
             .await?;
+            self.recheck_confirmed(spec, uuid, &current).await?;
         }
         let (backup, reference) = self.pre_write(spec).await?;
         let shown = format!(
@@ -1847,7 +1896,7 @@ impl OpnsenseService {
             cascade: vec![],
             shown,
         };
-        let done = self.commit(op).await?;
+        let done = self.commit_unit(op).await?;
         Ok(WriteOutcome {
             kind: spec.id.as_str(),
             action: "toggle",
@@ -2165,6 +2214,8 @@ impl OpnsenseService {
         let mut all = Vec::new();
         let mut done = BTreeSet::new();
         let mut residuals: Vec<Mutation> = Vec::new();
+        // Objets restaurés (uuid inchangé) ou recréés (ancien → nouvel uuid) : l'empreinte de départ les suivra.
+        let mut refresh: Vec<(&'static KindSpec, Option<String>, String)> = Vec::new();
         for group in plan(&mutations) {
             let members: Vec<&Mutation> = group.iter().map(|&i| &mutations[i]).collect();
             let undo = undo_group(&*self.api, &self.redactor, &members).await;
@@ -2172,6 +2223,16 @@ impl OpnsenseService {
                 steps[i] = Some(undo.step.clone());
                 done.insert(i);
             }
+            if let (Some(first), Some(last)) = (members.first(), members.last())
+                && undo.step.status == changeset::RollbackStatus::RolledBack
+                && matches!(first.action, WriteAction::Update | WriteAction::Toggle)
+                && last.action != WriteAction::Delete
+                && !first.spec.singleton
+                && let Some(u) = &first.uuid
+            {
+                refresh.push((first.spec, None, u.clone()));
+            }
+            refresh.extend(undo.renamed.iter().map(|r| (r.spec, Some(r.old.clone()), r.new.clone())));
             all.push(undo.step);
             residuals.extend(undo.residual);
             let remaining: Vec<Mutation> = kept
@@ -2202,8 +2263,52 @@ impl OpnsenseService {
         let state = changeset::state_after_rollback(&all, ok);
         if self.changesets(|m| m.get(target).is_some_and(|c| c.mutations.is_empty())) {
             self.close_changeset(target).await;
+        } else if !refresh.is_empty() {
+            self.refresh_baselines(target, &refresh, report).await;
         }
         state
+    }
+
+    /// Changeset resté ouvert après un rollback (lot en échec avec des écritures antérieures en attente, rollback
+    /// incomplet) : l'empreinte de départ suit les objets restaurés et ceux recréés sous un nouvel uuid, sinon
+    /// l'apply suivant y verrait une dérive (removed/added) causée par le MCP lui-même. Collection illisible ou objet
+    /// introuvable : empreinte inchangée (la dérive sera signalée, côté refus).
+    async fn refresh_baselines(
+        &self,
+        target: &str,
+        refresh: &[(&'static KindSpec, Option<String>, String)],
+        report: &mut ApplyReport,
+    ) {
+        let mut specs: Vec<&'static KindSpec> = Vec::new();
+        for (s, _, _) in refresh {
+            if !specs.iter().any(|x| x.id == s.id) {
+                specs.push(s);
+            }
+        }
+        for spec in specs {
+            if !self.changesets(|m| m.get(target).is_some_and(|c| c.baselines.contains_key(spec.id.as_str()))) {
+                continue;
+            }
+            let Ok(rows) = fingerprint::fetch_collection(&*self.api, spec).await else {
+                report.warnings.push(format!(
+                    "{} illisible après le rollback : empreinte de départ non mise à jour, l'apply signalera les objets restaurés ou recréés comme une dérive (accept_drift après vérification)",
+                    spec.id
+                ));
+                continue;
+            };
+            let now = Snapshot::of(&rows);
+            self.changesets(|m| {
+                let Some((_, base)) = m.get_mut(target).and_then(|c| c.baselines.get_mut(spec.id.as_str())) else {
+                    return;
+                };
+                for (_, old, new) in refresh.iter().filter(|(s, _, _)| s.id == spec.id) {
+                    let known = base.rows.contains_key(old.as_deref().unwrap_or(new));
+                    if let (true, Some(h)) = (known, now.rows.get(new)) {
+                        base.replace_row(old.as_deref(), new, h.clone());
+                    }
+                }
+            });
+        }
     }
 
     /// Révisions d'autres comptes depuis la référence et diff masqué référence → configuration actuelle.

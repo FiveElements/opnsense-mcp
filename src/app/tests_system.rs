@@ -404,6 +404,50 @@ async fn settings_update_is_journaled_and_can_be_restored() {
     assert!(matches!(err, ServiceError::Stale { .. }), "{err}");
 }
 
+/// Confirmation pendant laquelle un tiers modifie l'objet lu (réponse de `get` remplacée).
+struct Meanwhile(Arc<FakeApi>, String, Value);
+
+#[async_trait]
+impl Confirmer for Meanwhile {
+    async fn confirm(&self, _message: &str) -> Confirmation {
+        self.0.set(&self.1, self.2.clone());
+        Confirmation::Approved
+    }
+}
+
+/// Modification et réglages confirmés : l'objet relu après la question doit être celui montré, sinon rien n'est
+/// écrit (champs réinjectés et pre-image périmés).
+#[tokio::test]
+async fn confirmed_update_and_settings_recheck_after_the_question() {
+    let get = format!("cron/settings/get_job/{UUID}");
+    let api = FakeApi::new()
+        .on(&get, json!({"job": {"origin": "", "command": "x", "parameters": "a", "description": "job"}}))
+        .on(&format!("cron/settings/set_job/{UUID}"), json!({"result": "saved"}));
+    let (svc, api, _) = service(api);
+    let gui = Meanwhile(
+        api.clone(),
+        get,
+        json!({"job": {"origin": "", "command": "x", "parameters": "b", "description": "job"}}),
+    );
+    let err = svc.update(KindId::of("cron.job"), UUID, obj(json!({"hours": "3"})), false, &gui).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
+    assert!(posts(&api).iter().all(|p| !p.contains("set_job")), "rien n'est écrit");
+
+    let k = KindId::of("syslog.settings");
+    let s = k.spec();
+    let key = s.crud.as_ref().unwrap().body_key.clone();
+    let (svc, api, backups) = service(settings_api(k));
+    let gui = Meanwhile(
+        api.clone(),
+        format!("{}/{}/get", s.module, s.controller),
+        json!({ key.as_str(): {"general": {"enabled": "1", "password": "hunter2", "mode": "b"}} }),
+    );
+    let err = svc.update(k, "", obj(json!({"general.enabled": "0"})), false, &gui).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
+    assert!(posts(&api).iter().all(|p| !p.ends_with("/set")), "rien n'est écrit");
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
 // ---------- sauvegardes, firmware, diagnostics, trust ----------
 
 #[tokio::test]
