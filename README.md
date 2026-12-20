@@ -34,8 +34,8 @@ binaire sans compiler (`[package.metadata.binstall]`). binstall ne vérifie pas 
 `cargo install --git` n'applique pas `rust-toolchain.toml` : il faut Rust ≥ 1.100 déjà installé. `aws-lc-rs` (TLS)
 compile du C : un compilateur C est nécessaire (cmake et clang seulement sur les cibles peu courantes).
 
-**NixOS** : le binaire `gnu` tourne avec `programs.nix-ld.enable = true` ; sinon passer par la compilation, ou par le
-flake du dépôt quand il sera disponible.
+**NixOS** : le binaire `gnu` tourne avec `programs.nix-ld.enable = true` ; sinon utiliser le flake du dépôt (section
+« NixOS »).
 
 ## Outils
 
