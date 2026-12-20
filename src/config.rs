@@ -1,10 +1,17 @@
 //! Configuration (arguments CLI ou variables d'environnement). Les secrets ne sont jamais affichés.
-use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{
+    fmt,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use clap::{
     ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum, builder::BoolishValueParser,
     parser::ValueSource,
 };
+
+use crate::systemd;
 
 /// Chaîne sensible : son `Debug`/`Display` ne révèle jamais la valeur.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,19 +55,20 @@ pub struct Config {
     #[arg(long, env = "OPNSENSE_URL")]
     pub url: String,
     /// Clé API (nom d'utilisateur HTTP Basic). Préférer la variable d'environnement ou --api-key-file.
-    #[arg(long, env = "OPNSENSE_API_KEY", hide_env_values = true, required_unless_present = "api_key_file")]
+    #[arg(long, env = "OPNSENSE_API_KEY", hide_env_values = true)]
     pub api_key: Option<SecretString>,
     /// Secret API (mot de passe HTTP Basic). Déprécié en argument (visible dans la liste des processus) :
     /// utiliser OPNSENSE_API_SECRET ou --api-key-file.
-    #[arg(long, env = "OPNSENSE_API_SECRET", hide_env_values = true, required_unless_present = "api_key_file")]
+    #[arg(long, env = "OPNSENSE_API_SECRET", hide_env_values = true)]
     pub api_secret: Option<SecretString>,
     /// Fichier de clé API tel que téléchargé depuis OPNsense (lignes `key=…` et `secret=…`), lisible par son seul
     /// propriétaire : garde la clé hors de la configuration du client MCP (`.mcp.json`). Prioritaire sur la clé et
-    /// le secret en variables.
+    /// le secret en variables. Sans clé ni fichier, le credential systemd `apikey` (`$CREDENTIALS_DIRECTORY/apikey`,
+    /// `LoadCredential=`) est utilisé s'il existe.
     #[arg(long, env = "OPNSENSE_API_KEY_FILE")]
     pub api_key_file: Option<PathBuf>,
     /// Certificat d'autorité (PEM) pour valider le certificat d'OPNsense : seul ce CA est alors accepté
-    /// (pas de repli sur les racines publiques). Incompatible avec --insecure.
+    /// (pas de repli sur les racines publiques). Incompatible avec --insecure. À défaut, credential systemd `ca.pem`.
     #[arg(long, env = "OPNSENSE_CA_CERT")]
     pub ca_cert: Option<PathBuf>,
     /// Empreinte SHA-256 du certificat d'OPNsense (64 chiffres hexadécimaux, « : » et espaces tolérés, ex. sortie de
@@ -110,9 +118,18 @@ pub struct Config {
     /// (visible dans la liste des processus) : utiliser MCP_HTTP_TOKEN.
     #[arg(long, env = "MCP_HTTP_TOKEN", hide_env_values = true)]
     pub http_token: Option<SecretString>,
+    /// Fichier contenant le jeton du mode HTTP (espaces et fin de ligne ignorés), lisible par son seul propriétaire :
+    /// garde le jeton hors de l'environnement du processus. Prioritaire sur MCP_HTTP_TOKEN. Sans l'un ni l'autre, le
+    /// credential systemd `http-token` (`$CREDENTIALS_DIRECTORY/http-token`) est utilisé s'il existe.
+    #[arg(long, env = "MCP_HTTP_TOKEN_FILE")]
+    pub http_token_file: Option<PathBuf>,
     /// Adresse d'écoute en mode HTTP (boucle locale obligatoire).
     #[arg(long, env = "MCP_BIND", default_value = "127.0.0.1:8765")]
     pub bind: SocketAddr,
+    /// Socket Unix d'écoute en mode HTTP, à la place de --bind (chemin absolu, Unix seulement) : mode 0660, seuls le
+    /// propriétaire et le groupe du socket peuvent s'y connecter ; le jeton reste exigé.
+    #[arg(long, env = "MCP_HTTP_UNIX_SOCKET")]
+    pub unix_socket: Option<PathBuf>,
     /// Origines navigateur autorisées en mode HTTP (séparées par des virgules, ex. http://localhost:6274).
     /// Par défaut aucune : toute requête portant un en-tête Origin est refusée (protection DNS rebinding / CSRF).
     #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
@@ -151,14 +168,48 @@ impl Config {
         (cfg, cli_secret_warnings(&matches))
     }
 
-    /// Clé et secret API : variables (ou arguments), sinon fichier `OPNSENSE_API_KEY_FILE`. Les messages d'erreur
-    /// ne citent jamais le contenu du fichier.
+    /// Clé et secret API : fichier `OPNSENSE_API_KEY_FILE`, sinon variables (ou arguments), sinon credential systemd
+    /// `apikey`. Les messages d'erreur ne citent jamais le contenu du fichier.
     pub fn credentials(&self) -> Result<(SecretString, SecretString), String> {
+        self.credentials_in(systemd::credentials_dir().as_deref())
+    }
+
+    fn credentials_in(&self, creds: Option<&Path>) -> Result<(SecretString, SecretString), String> {
         match (&self.api_key_file, &self.api_key, &self.api_secret) {
-            (Some(path), _, _) => read_key_file(path),
+            (Some(path), _, _) => read_key_file(path, creds),
             (None, Some(k), Some(s)) => Ok((k.clone(), s.clone())),
-            _ => Err("OPNSENSE_API_KEY et OPNSENSE_API_SECRET (ou OPNSENSE_API_KEY_FILE) sont requis".into()),
+            _ => match systemd::credential(creds, systemd::CREDENTIAL_API_KEY) {
+                Some(path) => read_key_file(&path, creds),
+                None => Err("OPNSENSE_API_KEY et OPNSENSE_API_SECRET (ou OPNSENSE_API_KEY_FILE, ou le credential \
+                             systemd apikey) sont requis"
+                    .into()),
+            },
         }
+    }
+
+    /// Jeton du mode HTTP : fichier `MCP_HTTP_TOKEN_FILE`, sinon `MCP_HTTP_TOKEN`, sinon credential systemd
+    /// `http-token`. Sa robustesse est vérifiée par [`crate::mcp::http::validate_token`].
+    pub fn http_token(&self) -> Result<Option<SecretString>, String> {
+        self.http_token_in(systemd::credentials_dir().as_deref())
+    }
+
+    fn http_token_in(&self, creds: Option<&Path>) -> Result<Option<SecretString>, String> {
+        if let Some(path) = &self.http_token_file {
+            return read_token_file(path, creds).map(Some);
+        }
+        if let Some(token) = &self.http_token {
+            return Ok(Some(token.clone()));
+        }
+        systemd::credential(creds, systemd::CREDENTIAL_HTTP_TOKEN).map(|path| read_token_file(&path, creds)).transpose()
+    }
+
+    /// CA d'OPNsense : `OPNSENSE_CA_CERT`, sinon credential systemd `ca.pem` (public : pas de contrôle de mode).
+    pub fn ca_cert(&self) -> Option<PathBuf> {
+        self.ca_cert_in(systemd::credentials_dir().as_deref())
+    }
+
+    fn ca_cert_in(&self, creds: Option<&Path>) -> Option<PathBuf> {
+        self.ca_cert.clone().or_else(|| systemd::credential(creds, systemd::CREDENTIAL_CA_CERT))
     }
 
     /// Répertoire de sauvegarde effectif : toujours absolu, jamais relatif au répertoire courant du client.
@@ -167,20 +218,38 @@ impl Config {
     }
 }
 
-/// Lit un fichier de clé API OPNsense (`key=…`, `secret=…`). Sous Unix, refuse un fichier lisible par d'autres
-/// comptes que son propriétaire.
-fn read_key_file(path: &std::path::Path) -> Result<(SecretString, SecretString), String> {
+/// Lit un fichier secret. Sous Unix, refuse un fichier lisible par d'autres comptes que son propriétaire, sauf dans le
+/// répertoire des credentials systemd (privé au service, ACL de lecture qui apparaît en mode 0440). Les erreurs ne
+/// citent jamais le contenu.
+fn read_private(path: &Path, creds: Option<&Path>) -> Result<String, String> {
     let shown = path.display();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode =
-            std::fs::metadata(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))?.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(format!("{shown} est lisible par d'autres comptes (mode {:o}) : chmod 600", mode & 0o777));
+        if !systemd::is_in_credentials_dir(path, creds) {
+            let mode = std::fs::metadata(path)
+                .map_err(|e| format!("lecture de {shown} impossible : {e}"))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!("{shown} est lisible par d'autres comptes (mode {:o}) : chmod 600", mode & 0o777));
+            }
         }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))?;
+    #[cfg(not(unix))]
+    let _ = creds;
+    std::fs::read_to_string(path).map_err(|e| format!("lecture de {shown} impossible : {e}"))
+}
+
+/// Lit le fichier du jeton HTTP (une ligne ; espaces et fin de ligne ignorés).
+fn read_token_file(path: &Path, creds: Option<&Path>) -> Result<SecretString, String> {
+    read_private(path, creds).map(|text| SecretString::new(text.trim()))
+}
+
+/// Lit un fichier de clé API OPNsense (`key=…`, `secret=…`), protégé comme [`read_private`].
+fn read_key_file(path: &Path, creds: Option<&Path>) -> Result<(SecretString, SecretString), String> {
+    let shown = path.display();
+    let text = read_private(path, creds)?;
     let field = |name: &str| {
         text.lines()
             .filter_map(|l| l.trim().split_once('='))
@@ -311,6 +380,113 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(cfg.credentials().unwrap_err().contains("chmod 600"));
         }
+    }
+
+    /// Écrit un fichier secret en 0600 (Unix).
+    fn write_private(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Configuration sans aucun secret, indépendante des variables d'environnement de la machine de test.
+    fn bare() -> Config {
+        let mut cfg = Config::try_parse_from(["opnsense-mcp", "--url", "https://fw"]).unwrap();
+        (cfg.api_key, cfg.api_secret, cfg.api_key_file) = (None, None, None);
+        (cfg.http_token, cfg.http_token_file, cfg.ca_cert) = (None, None, None);
+        cfg
+    }
+
+    #[test]
+    fn http_token_file_keeps_the_token_out_of_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        write_private(&path, &format!("  {TOKEN}\n"));
+        let file = path.to_str().unwrap();
+        let mut args = BASE.to_vec();
+        args.extend(["--http-token-file", file]);
+        let cfg = Config::try_parse_from(args).unwrap();
+        assert_eq!(cfg.http_token_in(None).unwrap().unwrap().expose(), TOKEN, "espaces et fin de ligne retirés");
+        assert!(!format!("{cfg:?}").contains(TOKEN));
+        // Prioritaire sur MCP_HTTP_TOKEN, et sur le credential systemd.
+        let mut both = BASE.to_vec();
+        both.extend(["--http-token", "autre-jeton", "--http-token-file", file]);
+        let cfg = Config::try_parse_from(both).unwrap();
+        assert_eq!(cfg.http_token_in(Some(dir.path())).unwrap().unwrap().expose(), TOKEN);
+        // Sans jeton nulle part : None (le mode HTTP le refusera).
+        assert_eq!(bare().http_token_in(None).unwrap(), None);
+        let missing = dir.path().join("absent");
+        let mut absent = BASE.to_vec();
+        absent.extend(["--http-token-file", missing.to_str().unwrap()]);
+        assert!(Config::try_parse_from(absent).unwrap().http_token_in(None).unwrap_err().contains("absent"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let mut args = BASE.to_vec();
+            args.extend(["--http-token-file", file]);
+            let err = Config::try_parse_from(args).unwrap().http_token_in(None).unwrap_err();
+            assert!(err.contains("chmod 600") && !err.contains(TOKEN), "{err}");
+        }
+    }
+
+    #[test]
+    fn systemd_credentials_are_the_last_resort() {
+        let creds = tempfile::tempdir().unwrap();
+        write_private(&creds.path().join("apikey"), "key=CREDKEY\nsecret=CREDSECRET\n");
+        write_private(&creds.path().join("http-token"), &format!("{TOKEN}\n"));
+        std::fs::write(creds.path().join("ca.pem"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+        let bare = bare();
+        let (k, s) = bare.credentials_in(Some(creds.path())).unwrap();
+        assert_eq!((k.expose(), s.expose()), ("CREDKEY", "CREDSECRET"));
+        assert_eq!(bare.http_token_in(Some(creds.path())).unwrap().unwrap().expose(), TOKEN);
+        assert_eq!(bare.ca_cert_in(Some(creds.path())), Some(creds.path().join("ca.pem")));
+        // Sans credentials ni variables : erreur explicite, plus d'échec de clap au démarrage.
+        let err = bare.credentials_in(None).unwrap_err();
+        assert!(err.contains("OPNSENSE_API_KEY") && err.contains("apikey"), "{err}");
+        assert_eq!(bare.ca_cert_in(None), None);
+        // Les valeurs explicites restent prioritaires.
+        let explicit = Config::try_parse_from(BASE).unwrap();
+        assert_eq!(explicit.credentials_in(Some(creds.path())).unwrap().0.expose(), "KEY123");
+        let mut with_ca = BASE.to_vec();
+        with_ca.extend(["--ca-cert", "/etc/ssl/opnsense.pem"]);
+        assert_eq!(
+            Config::try_parse_from(with_ca).unwrap().ca_cert_in(Some(creds.path())),
+            Some(PathBuf::from("/etc/ssl/opnsense.pem"))
+        );
+    }
+
+    /// systemd pose une ACL de lecture pour le compte du service : le mode affiché devient 0440. Accepté dans le
+    /// répertoire des credentials, refusé ailleurs.
+    #[cfg(unix)]
+    #[test]
+    fn credentials_directory_files_skip_the_mode_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let creds = tempfile::tempdir().unwrap();
+        let key = creds.path().join("apikey");
+        std::fs::write(&key, "key=a\nsecret=b\n").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o440)).unwrap();
+        let bare = bare();
+        assert_eq!(bare.credentials_in(Some(creds.path())).unwrap().1.expose(), "b");
+        let mut cfg = bare();
+        cfg.api_key_file = Some(key.clone());
+        assert!(cfg.credentials_in(Some(creds.path())).is_ok(), "%d/apikey explicite");
+        assert!(cfg.credentials_in(None).unwrap_err().contains("chmod 600"), "hors credentials : refusé");
+    }
+
+    #[test]
+    fn unix_socket_is_optional() {
+        assert_eq!(Config::try_parse_from(BASE).unwrap().unix_socket, None);
+        let mut args = BASE.to_vec();
+        args.extend(["--unix-socket", "/run/opnsense-mcp/mcp.sock"]);
+        let cfg = Config::try_parse_from(args).unwrap();
+        assert_eq!(cfg.unix_socket, Some(PathBuf::from("/run/opnsense-mcp/mcp.sock")));
+        assert_eq!(cfg.bind, "127.0.0.1:8765".parse().unwrap(), "comportement TCP par défaut inchangé");
     }
 
     #[test]
