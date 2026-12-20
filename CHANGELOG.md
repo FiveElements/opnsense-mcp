@@ -77,6 +77,24 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   dès qu'elle est créée ou mise à jour (droit `actions: write` seul, sans checkout) ; `RELEASE_PLEASE_TOKEN` reste
   facultatif et, s'il existe, ce lancement est omis.
 
+## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
+
+
+### Features
+
+* installation par cargo-binstall et section Installation du README ([853a192](https://github.com/FiveElements/opnsense-mcp/commit/853a19217da0fac846d74b69893434d02f638b62))
+* jeton HTTP par fichier, écoute sur socket Unix et intégration systemd ([68c3c07](https://github.com/FiveElements/opnsense-mcp/commit/68c3c073d08fe5825148909ed170869b3fea4c74))
+* lecture masquée du module auth, lectures firmware, export du certificat public et lectures sans confirmation ([693f505](https://github.com/FiveElements/opnsense-mcp/commit/693f505074e73c2c4582ff5022c3f405c07ba4f1)), refs [#2](https://github.com/FiveElements/opnsense-mcp/issues/2) [#3](https://github.com/FiveElements/opnsense-mcp/issues/3) [#4](https://github.com/FiveElements/opnsense-mcp/issues/4) [#5](https://github.com/FiveElements/opnsense-mcp/issues/5)
+* **nix:** flake, paquet et module NixOS services.opnsense-mcp ([c2e50c2](https://github.com/FiveElements/opnsense-mcp/commit/c2e50c288036421e3741a0d318630349175d24bb))
+* outil batch à confirmation unique et skills MCP ([4480ff1](https://github.com/FiveElements/opnsense-mcp/commit/4480ff13d244799a3b331efd2ee9f864e7a4381b))
+
+
+### Bug Fixes
+
+* **ci:** LF forcé (.gitattributes), clippy unix, aws-lc vendorisé sous Nix ([5b2389c](https://github.com/FiveElements/opnsense-mcp/commit/5b2389ca8c3a84fdc89efda2a971cc77ee471d54))
+* **confirm:** question de confirmation sans champ, Accepter vaut approbation ([b74f7fb](https://github.com/FiveElements/opnsense-mcp/commit/b74f7fb1ea2b2d7e41899f9725fe70f1b4483235))
+* test unix (variable masquant bare()) et build Nix (AWS_LC_SYS_USE_SYSTEM=0) ([3ebc743](https://github.com/FiveElements/opnsense-mcp/commit/3ebc743a8aa2a56b591ffc555475489492633079))
+
 ## [0.3.0](https://github.com/FiveElements/opnsense-mcp/releases/tag/v0.3.0) (2026-12-20)
 
 Première version publiée avec un journal : cette section résume tout ce qui a été fait depuis le premier commit.
