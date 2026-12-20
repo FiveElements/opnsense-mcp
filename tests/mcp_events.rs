@@ -60,6 +60,7 @@ async fn setup(allow_writes: bool) -> (MockServer, OpnsenseMcp, tempfile::TempDi
         api_key: SecretString::new("k"),
         api_secret: SecretString::new("s"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout: Duration::from_secs(5),
     })
@@ -168,6 +169,19 @@ async fn mount_services(opn: &MockServer, first: Value, n: u64, then: Value) {
 
 async fn service_reads(opn: &MockServer) -> usize {
     opn.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/api/core/service/search").count()
+}
+
+/// La sonde s'arrête : le nombre de lectures finit par ne plus bouger (attente sur l'état, pas sur une durée fixe,
+/// pour ne pas dépendre de la charge des runners).
+async fn assert_polling_stops(opn: &MockServer, msg: &str) {
+    for _ in 0..40 {
+        let before = service_reads(opn).await;
+        tokio::time::sleep(POLL * 6).await;
+        if service_reads(opn).await == before {
+            return;
+        }
+    }
+    panic!("{msg}");
 }
 
 async fn wait_for(mut done: impl FnMut() -> bool) {
@@ -281,10 +295,7 @@ async fn resources_subscribe_notifies_changes_then_stops_polling() {
     assert_eq!(*observer.updates.lock().unwrap(), vec![SERVICES.to_owned()], "une notification par changement");
 
     client.unsubscribe(UnsubscribeRequestParams::new(SERVICES)).await.unwrap();
-    tokio::time::sleep(POLL * 2).await;
-    let reads = service_reads(&opn).await;
-    tokio::time::sleep(POLL * 6).await;
-    assert_eq!(service_reads(&opn).await, reads, "sonde arrêtée après le dernier désabonnement");
+    assert_polling_stops(&opn, "sonde arrêtée après le dernier désabonnement").await;
     client.cancel().await.unwrap();
 }
 
@@ -297,10 +308,7 @@ async fn session_end_stops_polling() {
     tokio::time::sleep(POLL * 3).await;
     assert!(service_reads(&opn).await >= 1);
     client.cancel().await.unwrap();
-    tokio::time::sleep(POLL * 3).await;
-    let reads = service_reads(&opn).await;
-    tokio::time::sleep(POLL * 6).await;
-    assert_eq!(service_reads(&opn).await, reads, "fin de session : plus de sonde");
+    assert_polling_stops(&opn, "fin de session : plus de sonde").await;
 }
 
 #[tokio::test]
@@ -347,10 +355,7 @@ async fn listen_streams_resource_updates(version: ProtocolVersion) {
     assert_eq!(update.params.uri, SERVICES);
 
     subscription.cancel().await.unwrap();
-    tokio::time::sleep(POLL * 3).await;
-    let reads = service_reads(&opn).await;
-    tokio::time::sleep(POLL * 6).await;
-    assert_eq!(service_reads(&opn).await, reads, "annulation de listen : sonde arrêtée");
+    assert_polling_stops(&opn, "annulation de listen : sonde arrêtée").await;
     client.cancel().await.unwrap();
 }
 

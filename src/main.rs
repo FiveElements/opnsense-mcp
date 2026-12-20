@@ -3,27 +3,36 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use opnsense_mcp::{
     app::{OpnsenseService, ServicePolicy},
-    backup::FsBackupStore,
-    config::{Config, Transport},
+    backup::{FsBackupStore, STALE_PIN_AGE},
+    config::{self, Config, Transport},
+    domain::{catalog::Catalog, kinds::Registry},
     mcp::{OpnsenseMcp, http},
     opnsense::{HttpClient, HttpClientOptions},
 };
 use rmcp::{ServiceExt, transport::stdio};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // stdout est réservé au protocole MCP : journaux sur stderr.
-    // rmcp journalise les arguments bruts des requêtes en trace/debug : plafonné à info (secrets).
-    let filter = EnvFilter::try_from_env("OPNSENSE_MCP_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("info"))
-        .add_directive("rmcp=info".parse()?);
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).init();
+    // stdout est réservé au protocole MCP : journaux sur stderr. Les bibliothèques (rmcp, hyper…) journalisent les
+    // arguments bruts des requêtes en trace/debug : plafonnées à info quelle que soit OPNSENSE_MCP_LOG (secrets).
+    let spec = std::env::var("OPNSENSE_MCP_LOG").ok();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_filter(config::log_filter(spec.as_deref())),
+        )
+        .init();
 
     let (cfg, warnings) = Config::load();
     for w in &warnings {
         tracing::warn!("{w}");
     }
+    // Registre et catalogue embarqués chargés tout de suite : une donnée invalide arrête le démarrage, jamais une
+    // opération en cours (panic = "abort").
+    tracing::debug!(kinds = Registry::embedded().len(), endpoints = Catalog::embedded().len(), "données embarquées");
     // Garde-fous avant toute construction (et sans appel réseau : démarrage immédiat).
     let http_token = match cfg.transport {
         Transport::Http => {
@@ -33,48 +42,126 @@ async fn main() -> anyhow::Result<()> {
         Transport::Stdio => None,
     };
     let server = build_server(&cfg)?;
-    tracing::info!(writes = cfg.allow_writes, transport = ?cfg.transport, "démarrage opnsense-mcp");
+    if cfg.skip_confirmation {
+        tracing::warn!(
+            "OPNSENSE_SKIP_CONFIRMATION : confirmations humaines DÉSACTIVÉES (suppressions, apply, actions et \
+             services s'exécutent sans question) ; à réserver aux clients sans élicitation, sur décision de l'utilisateur"
+        );
+    }
+    tracing::info!(
+        writes = cfg.allow_writes,
+        confirmations = !cfg.skip_confirmation,
+        transport = ?cfg.transport,
+        "démarrage opnsense-mcp"
+    );
 
+    let drain = server.clone();
     match http_token {
-        None => {
-            let running = server.serve(stdio()).await.context("initialisation MCP stdio")?;
-            running.waiting().await?;
-        }
+        None => serve_stdio(server).await?,
         Some(token) => serve_http(server, &cfg, token).await?,
     }
+    // Les requêtes en cours tournent dans des tâches détachées que rmcp n'attend pas : les attendre avant que la fin
+    // de main ne détruise le runtime au milieu d'un apply ou d'un rollback.
+    if !drain.drain(Duration::from_secs(cfg.shutdown_secs)).await {
+        tracing::error!(
+            delay_secs = cfg.shutdown_secs,
+            "arrêt : des opérations tournaient encore au terme du délai ; vérifier les écritures en attente sur OPNsense"
+        );
+    }
+    tracing::info!("arrêt opnsense-mcp");
     Ok(())
 }
 
 fn build_server(cfg: &Config) -> anyhow::Result<OpnsenseMcp> {
+    let (api_key, api_secret) = cfg.credentials().map_err(anyhow::Error::msg)?;
     let client = HttpClient::new(HttpClientOptions {
         base_url: cfg.url.clone(),
-        api_key: cfg.api_key.clone(),
-        api_secret: cfg.api_secret.clone(),
+        api_key,
+        api_secret,
         ca_cert: cfg.ca_cert.clone(),
+        cert_sha256: cfg.cert_sha256.clone(),
         insecure: cfg.insecure,
         timeout: Duration::from_secs(cfg.timeout_secs),
     })?;
     let backup_dir = cfg.backup_dir().map_err(anyhow::Error::msg)?;
+    let store = FsBackupStore::new(backup_dir, cfg.backup_keep);
+    report_pins(&store);
     let svc = OpnsenseService::new(
         Arc::new(client),
-        Arc::new(FsBackupStore::new(backup_dir, cfg.backup_keep)),
+        Arc::new(store),
         ServicePolicy { allow_writes: cfg.allow_writes, redact_pubkeys: cfg.redact_pubkeys },
     );
     Ok(OpnsenseMcp::new(Arc::new(svc), cfg.skip_confirmation).with_poll_interval(Duration::from_secs(cfg.poll_secs)))
 }
 
-async fn serve_http(
-    server: OpnsenseMcp,
-    cfg: &Config,
-    token: opnsense_mcp::config::SecretString,
-) -> anyhow::Result<()> {
+/// Signale les sauvegardes de référence restées protégées (écritures non appliquées d'une session précédente ou
+/// d'une autre instance) et rend à la rotation celles dont le marqueur est orphelin.
+fn report_pins(store: &FsBackupStore) {
+    match store.sweep_stale_pins(STALE_PIN_AGE) {
+        Ok(sweep) => {
+            if !sweep.released.is_empty() {
+                tracing::warn!(
+                    backups = ?sweep.released,
+                    "sauvegardes de référence abandonnées (plus de 7 jours ou sans fichier) : protection levée ; \
+                     des écritures jamais appliquées peuvent rester en attente sur OPNsense"
+                );
+            }
+            if !sweep.kept.is_empty() {
+                tracing::warn!(
+                    backups = ?sweep.kept,
+                    "sauvegardes de référence protégées au démarrage : écritures non appliquées d'une autre instance \
+                     ou d'une session précédente (le rollback n'est possible que dans le processus qui les a faites)"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "lecture des marqueurs de sauvegarde impossible"),
+    }
+}
+
+/// Signal d'arrêt : Ctrl-C, et SIGTERM sous Unix.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn serve_stdio(server: OpnsenseMcp) -> anyhow::Result<()> {
+    let running = server.serve(stdio()).await.context("initialisation MCP stdio")?;
+    let ct = running.cancellation_token();
+    tokio::select! {
+        r = running.waiting() => { r?; }
+        () = shutdown_signal() => {
+            tracing::info!("signal d'arrêt reçu");
+            ct.cancel();
+        }
+    }
+    Ok(())
+}
+
+async fn serve_http(server: OpnsenseMcp, cfg: &Config, token: config::SecretString) -> anyhow::Result<()> {
     let ct = tokio_util::sync::CancellationToken::new();
     let router = http::router(server, token, &cfg.allowed_origins, ct.child_token());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(bind = %cfg.bind, "MCP streamable HTTP sur /mcp");
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
+            tracing::info!("signal d'arrêt reçu");
             ct.cancel();
         })
         .await?;

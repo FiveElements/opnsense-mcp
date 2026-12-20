@@ -1,0 +1,131 @@
+//! Cycle de vie du serveur : opérations en cours (arrêt propre) et rattachement des tâches à leur session.
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use rmcp::{RoleServer, service::RequestContext};
+use tokio::sync::Notify;
+
+/// Compteur des appels d'outils qui peuvent écrire (écriture, apply, rollback, action, service) en cours d'exécution.
+///
+/// rmcp exécute chaque requête dans une tâche tokio détachée et ne l'attend pas quand le transport se ferme (fin de
+/// stdin, Ctrl-C en HTTP) : sans ce compteur, la fin de `main` détruirait le runtime au milieu d'un apply ou d'un
+/// rollback. L'arrêt attend qu'il revienne à zéro (voir [`super::OpnsenseMcp::drain`]).
+#[derive(Debug, Default)]
+pub struct InFlight {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+/// Garde d'un appel en cours : décrémente le compteur à sa libération, même en cas de panique ou d'abandon.
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<InFlight>);
+
+impl InFlight {
+    pub fn enter(self: &Arc<Self>) -> InFlightGuard {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        InFlightGuard(self.clone())
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Attend que plus aucun appel ne soit en cours, ou que `timeout` soit écoulé (`false`).
+    pub async fn wait_idle(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.idle.notified();
+                if self.count() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Session (en-tête `Mcp-Session-Id` du transport HTTP) qui porte la requête ; `None` en stdio et en HTTP sans
+/// session (2026-07-28), où le seul principal est le jeton porteur.
+pub fn session_of(ctx: &RequestContext<RoleServer>) -> Option<String> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.headers.get("mcp-session-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Session qui a créé chaque tâche : `tasks/get`, `tasks/update` (réponse à la confirmation) et `tasks/cancel`
+/// ne sont acceptés que depuis cette session. Une tâche créée hors session reste accessible à tout porteur du jeton.
+#[derive(Debug, Default, Clone)]
+pub struct TaskOwners(Arc<Mutex<HashMap<String, String>>>);
+
+impl TaskOwners {
+    /// Enregistre la session créatrice ; `alive` élague les tâches que le gestionnaire ne connaît plus.
+    pub fn record(&self, task_id: &str, session: Option<String>, alive: impl Fn(&str) -> bool) {
+        let mut owners = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        owners.retain(|id, _| alive(id));
+        if let Some(s) = session {
+            owners.insert(task_id.to_owned(), s);
+        }
+    }
+
+    /// La session `requester` peut-elle agir sur la tâche ?
+    pub fn allows(&self, task_id: &str, requester: Option<&str>) -> bool {
+        let owners = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        owners.get(task_id).is_none_or(|owner| requester == Some(owner.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_idle_waits_for_every_guard() {
+        let inflight = Arc::new(InFlight::default());
+        assert!(inflight.wait_idle(Duration::from_millis(10)).await, "rien en cours");
+        let a = inflight.enter();
+        let b = inflight.enter();
+        assert!(!inflight.wait_idle(Duration::from_millis(20)).await, "délai écoulé");
+        drop(a);
+        let waiter = {
+            let inflight = inflight.clone();
+            tokio::spawn(async move { inflight.wait_idle(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "un appel reste en cours");
+        drop(b);
+        assert!(waiter.await.unwrap());
+        assert_eq!(inflight.count(), 0);
+    }
+
+    #[test]
+    fn tasks_are_bound_to_their_session() {
+        let owners = TaskOwners::default();
+        owners.record("t1", Some("A".into()), |_| true);
+        owners.record("t2", None, |_| true);
+        assert!(owners.allows("t1", Some("A")));
+        assert!(!owners.allows("t1", Some("B")), "autre session");
+        assert!(!owners.allows("t1", None), "requête hors session");
+        assert!(owners.allows("t2", Some("B")), "tâche créée hors session");
+        // Tâche oubliée par le gestionnaire : l'entrée est élaguée.
+        owners.record("t3", Some("C".into()), |id| id != "t1");
+        assert!(owners.allows("t1", Some("B")));
+    }
+}

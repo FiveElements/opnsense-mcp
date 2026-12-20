@@ -22,6 +22,7 @@ fn client_for(base_url: String) -> HttpClient {
         api_key: SecretString::new("key"),
         api_secret: SecretString::new("secret"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout: Duration::from_secs(5),
     })
@@ -124,6 +125,7 @@ async fn transport_error_does_not_leak_url_credentials() {
         api_key: SecretString::new("key"),
         api_secret: SecretString::new("secret"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout: Duration::from_millis(500),
     })
@@ -213,6 +215,7 @@ fn client_with_timeout(server: &MockServer, timeout: Duration) -> HttpClient {
         api_key: SecretString::new("key"),
         api_secret: SecretString::new("secret"),
         ca_cert: None,
+        cert_sha256: None,
         insecure: false,
         timeout,
     })
@@ -253,4 +256,42 @@ async fn gateway_errors_are_indeterminate_but_500_is_not() {
         let err = c.post(&ApiPath::new("core", "x", cmd), None).await.unwrap_err();
         assert_eq!(err.is_indeterminate(), indeterminate, "{cmd}: {err:?}");
     }
+}
+
+/// La sonde après rechargement du pare-feu ouvre une nouvelle connexion (`Connection: close`, pas de pool) : une
+/// connexion keep-alive survivrait au rechargement pf et ferait croire l'API joignable.
+#[tokio::test]
+async fn probe_uses_a_fresh_connection() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/core/system/status"))
+        .and(header("connection", "close"))
+        .and(header("authorization", "Basic a2V5OnNlY3JldA=="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let p = ApiPath::new("core", "system", "status");
+    c.probe(&p).await.unwrap();
+    c.probe(&p).await.unwrap();
+}
+
+/// Un corps d'erreur non JSON (trace PHP) n'est pas renvoyé ; un message JSON trop long est tronqué.
+#[tokio::test]
+async fn error_bodies_are_short_and_never_raw() {
+    let server = MockServer::start().await;
+    Mock::given(path("/api/core/a/b"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("Fatal error: password=hunter2 in Config.php"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/core/a/c"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"errorMessage": "x".repeat(5000)})))
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let raw = c.get(&ApiPath::new("core", "a", "b")).await.unwrap_err().to_string();
+    assert!(!raw.contains("hunter2"), "{raw}");
+    let long = c.get(&ApiPath::new("core", "a", "c")).await.unwrap_err().to_string();
+    assert!(long.chars().count() < 300, "{long}");
 }

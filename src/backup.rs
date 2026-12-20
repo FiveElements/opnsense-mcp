@@ -3,10 +3,12 @@
 //! Le contenu (qui contient des secrets) n'est jamais renvoyé à l'agent : seuls le chemin et la taille le sont.
 use std::{
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -71,6 +73,20 @@ pub trait BackupStore: Send + Sync {
 pub struct FsBackupStore {
     dir: PathBuf,
     keep: usize,
+    /// Droits du répertoire déjà restreints au propriétaire par ce processus.
+    secured: Arc<AtomicBool>,
+}
+
+/// Âge au-delà duquel un marqueur `.keep` est jugé orphelin (processus arrêté avant apply ou rollback).
+pub const STALE_PIN_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Bilan du nettoyage des marqueurs `.keep` au démarrage.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PinSweep {
+    /// Sauvegardes dont la protection, plus vieille que [`STALE_PIN_AGE`], a été levée (retour en rotation).
+    pub released: Vec<String>,
+    /// Sauvegardes encore protégées (écritures non appliquées d'une autre instance ou d'une session récente).
+    pub kept: Vec<String>,
 }
 
 const PREFIX: &str = "opnsense-config-";
@@ -80,7 +96,9 @@ const EXTENSION: &str = ".xml";
 const PIN_SUFFIX: &str = ".keep";
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Crée le répertoire en accès propriétaire seul (0700 sous Unix ; sous Windows, %LOCALAPPDATA% est déjà privé).
+/// Crée le répertoire en accès propriétaire seul : 0700 sous Unix ; sous Windows, ACL réduite à l'utilisateur courant
+/// sans héritage (un `OPNSENSE_BACKUP_DIR` comme `C:\backups` hériterait sinon de « Utilisateurs authentifiés :
+/// modification »). Les fichiers créés ensuite héritent de cette seule entrée.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -89,10 +107,73 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dir)?;
+        restrict_to_current_user(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(dir)
     }
+}
+
+/// SID de l'utilisateur courant (`whoami /user`) ; le code est sans `unsafe`, d'où les outils du système.
+#[cfg(windows)]
+fn current_user_sid() -> std::io::Result<String> {
+    let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .rsplit(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"').to_owned())
+        .filter(|s| s.starts_with("S-1-") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .ok_or_else(|| std::io::Error::other("SID de l'utilisateur courant introuvable (whoami /user)"))
+}
+
+/// Remplace l'ACL de `dir` par une seule entrée : contrôle total pour l'utilisateur courant, héritée par les fichiers.
+#[cfg(windows)]
+fn restrict_to_current_user(dir: &Path) -> std::io::Result<()> {
+    let sid = current_user_sid()?;
+    let status = std::process::Command::new("icacls")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), "/q"])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("icacls a échoué ({status}) : droits du répertoire non restreints")));
+    }
+    // Retire les entrées explicites d'autres comptes (répertoire préexistant).
+    let listing = std::process::Command::new("icacls").arg(dir).output()?;
+    let text = String::from_utf8_lossy(&listing.stdout);
+    for principal in acl_principals(&text, dir) {
+        if !principal.eq_ignore_ascii_case(&sid) && !is_current_user_name(&principal) {
+            let _ = std::process::Command::new("icacls")
+                .arg(dir)
+                .args(["/remove:g", &principal, "/q"])
+                .stdout(std::process::Stdio::null())
+                .status();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_current_user_name(principal: &str) -> bool {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    !user.is_empty() && principal.rsplit('\\').next().is_some_and(|p| p.eq_ignore_ascii_case(&user))
+}
+
+/// Comptes cités par la sortie d'`icacls <dir>` (« compte:(droits) », un par ligne, le chemin en tête de la première).
+#[cfg(any(windows, test))]
+fn acl_principals(listing: &str, dir: &Path) -> Vec<String> {
+    let path = dir.display().to_string();
+    listing
+        .lines()
+        .map(|l| l.strip_prefix(path.as_str()).unwrap_or(l).trim())
+        .filter_map(|l| l.split_once(":(").map(|(p, _)| p.trim().to_owned()))
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// Écrit un nouveau fichier en accès propriétaire seul (0600 sous Unix), sans jamais écraser.
@@ -110,7 +191,42 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 impl FsBackupStore {
     pub fn new(dir: impl Into<PathBuf>, keep: usize) -> Self {
-        Self { dir: dir.into(), keep: keep.max(1) }
+        Self { dir: dir.into(), keep: keep.max(1), secured: Arc::default() }
+    }
+
+    /// Au démarrage : lève la protection des sauvegardes de référence dont le marqueur `.keep` a plus de `max_age`
+    /// (processus arrêté avant apply ou rollback : sans cela, un `config.xml` en clair échapperait à la rotation pour
+    /// toujours) et liste celles qui restent protégées. Répertoire absent : rien à faire.
+    pub fn sweep_stale_pins(&self, max_age: Duration) -> std::io::Result<PinSweep> {
+        let mut sweep = PinSweep::default();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sweep),
+            other => other?,
+        };
+        let now = SystemTime::now();
+        let mut markers: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(PIN_SUFFIX)))
+            .collect();
+        markers.sort();
+        for marker in markers {
+            let name = marker.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let backup = name.trim_end_matches(PIN_SUFFIX).to_owned();
+            let age = std::fs::metadata(&marker)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or_default();
+            let orphan = !self.dir.join(&backup).exists();
+            if orphan || age > max_age {
+                std::fs::remove_file(&marker)?;
+                sweep.released.push(backup);
+            } else {
+                sweep.kept.push(backup);
+            }
+        }
+        Ok(sweep)
     }
 
     /// Supprime les sauvegardes les plus anciennes au-delà de `keep`. Les sauvegardes protégées
@@ -169,13 +285,21 @@ impl BackupStore for FsBackupStore {
         let dir = self.dir.clone();
         let keep = self.keep;
         let data = config_xml.to_vec();
+        let secured = self.secured.clone();
         tokio::task::spawn_blocking(move || {
-            create_private_dir(&dir)?;
+            if !secured.load(Ordering::SeqCst) {
+                create_private_dir(&dir)?;
+                secured.store(true, Ordering::SeqCst);
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let name = format!("{PREFIX}{:013}-{:06}-{seq:06}.xml", now.as_millis(), std::process::id());
             write_private(&dir.join(&name), &data)?;
-            Self::rotate(&dir, keep)?;
+            // Rotation au mieux : la sauvegarde est écrite, un fichier ancien verrouillé (antivirus…) ne doit pas
+            // faire échouer l'écriture qu'elle protège.
+            if let Err(e) = Self::rotate(&dir, keep) {
+                tracing::warn!(error = %e, "rotation des sauvegardes incomplète (nouvel essai à la prochaine sauvegarde)");
+            }
             Ok(BackupRecord { file: name, bytes: data.len(), revision: None })
         })
         .await
@@ -346,6 +470,73 @@ mod tests {
             assert!(store.pin(bad).await.is_err(), "{bad}");
         }
         assert!(store.pin("opnsense-config-0000000000001-000001-000001.xml").await.is_err(), "inexistante");
+    }
+
+    /// Un marqueur `.keep` laissé par un processus arrêté avant apply ou rollback est levé au démarrage au-delà de
+    /// l'âge limite ; un marqueur récent (autre instance) est conservé et signalé.
+    #[tokio::test]
+    async fn stale_pins_are_released_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(dir.path(), 1);
+        assert_eq!(store.sweep_stale_pins(STALE_PIN_AGE).unwrap(), PinSweep::default());
+        let old = store.store(XML).await.unwrap().file;
+        store.pin(&old).await.unwrap();
+        let recent = store.store(XML).await.unwrap().file;
+        store.pin(&recent).await.unwrap();
+        let week_ago = SystemTime::now() - STALE_PIN_AGE - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(format!("{old}{PIN_SUFFIX}")))
+            .unwrap()
+            .set_modified(week_ago)
+            .unwrap();
+        // Marqueur sans sauvegarde : levé lui aussi.
+        std::fs::write(dir.path().join(format!("{PREFIX}0000000000001-000001-000001.xml{PIN_SUFFIX}")), b"").unwrap();
+        let sweep = FsBackupStore::new(dir.path(), 1).sweep_stale_pins(STALE_PIN_AGE).unwrap();
+        assert_eq!(sweep.kept, vec![recent.clone()]);
+        assert_eq!(sweep.released.len(), 2);
+        assert!(sweep.released.contains(&old));
+        // La sauvegarde libérée repart en rotation.
+        store.store(XML).await.unwrap();
+        assert!(!dir.path().join(&old).exists());
+        assert!(dir.path().join(&recent).exists());
+    }
+
+    /// Un ancien fichier impossible à supprimer ne fait pas échouer la sauvegarde qui vient d'être écrite.
+    #[tokio::test]
+    async fn rotation_failure_does_not_fail_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(format!("{PREFIX}0000000000000-000000-000000.xml"))).unwrap();
+        let rec = FsBackupStore::new(dir.path(), 1).store(XML).await.unwrap();
+        assert!(dir.path().join(rec.file).exists());
+    }
+
+    #[test]
+    fn icacls_listing_is_parsed() {
+        let dir = Path::new("C:\\bk");
+        let listing = "C:\\bk DOM\\alice:(OI)(CI)(F)\n      BUILTIN\\Users:(I)(RX)\n\nSuccessfully processed 1 files";
+        assert_eq!(acl_principals(listing, dir), ["DOM\\alice", "BUILTIN\\Users"]);
+    }
+
+    /// Sous Windows aussi, le répertoire de sauvegarde n'est accessible qu'à l'utilisateur courant (aucune entrée
+    /// héritée : un répertoire choisi par l'utilisateur hériterait sinon des droits de son parent).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn backup_dir_is_private_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("bk");
+        std::fs::create_dir(&sub).unwrap();
+        let rec = FsBackupStore::new(&sub, 3).store(XML).await.unwrap();
+        for target in [sub.clone(), sub.join(&rec.file)] {
+            let out = std::process::Command::new("icacls").arg(&target).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            let principals = acl_principals(&text, &target);
+            assert_eq!(principals.len(), 1, "une seule entrée attendue : {text}");
+            assert!(is_current_user_name(&principals[0]) || principals[0].starts_with("S-1-"), "{text}");
+            if target == sub {
+                assert!(!text.contains("(I)"), "aucune entrée héritée sur le répertoire : {text}");
+            }
+        }
     }
 
     #[tokio::test]

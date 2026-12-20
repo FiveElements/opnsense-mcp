@@ -2203,7 +2203,7 @@ impl OpnsenseService {
             if attempt > 0 {
                 steps.step(&format!("sonde {attempt}/{PROBE_ATTEMPTS} en échec, nouvel essai")).await;
             }
-            match self.api.get(&ApiPath::new("core", "system", "status")).await {
+            match self.api.probe(&ApiPath::new("core", "system", "status")).await {
                 Ok(_) => return Ok(()),
                 Err(e) => last = e.to_string(),
             }
