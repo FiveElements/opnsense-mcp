@@ -1,4 +1,6 @@
 //! Masquage des secrets côté serveur (P2) : rien de sensible ne sort vers l'agent.
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use crate::opnsense::ApiError;
@@ -34,7 +36,8 @@ const SECRET_FRAGMENTS: &[&str] = &[
 ];
 
 /// Noms exacts considérés comme secrets.
-const SECRET_EXACT: &[&str] = &["cert", "pwd"];
+/// `subscription` : clé d'abonnement de l'édition Business (`core/firmware/get`).
+const SECRET_EXACT: &[&str] = &["cert", "pwd", "subscription"];
 
 /// Tout nom contenant ce fragment est secret (dns_cf_key, auth_key, tsig_key, apikey…), sauf liste blanche.
 const KEY_FRAGMENT: &str = "key";
@@ -98,6 +101,16 @@ const PASS_ALLOWLIST: &[&str] = &["bypass", "compass"];
 
 const PUBLIC_KEY_FRAGMENTS: &[&str] = &["pubkey", "public_key", "public-key", "publickey"];
 
+/// Chemins dont la suite est un secret partagé : identifiant de webhook (`/api/webhook/<id>` de Home Assistant, n8n,
+/// Discord `/api/webhooks/<id>/<jeton>`, Teams `/webhookb2/…`), Slack, jeton de bot Telegram, sujet ntfy.sh.
+/// Comparaison insensible à la casse ; la suite du chemin est remplacée par `<set>` (un `*` final est gardé).
+const WEBHOOK_MARKERS: &[&str] =
+    &["/webhook/", "/webhooks/", "/webhookb2/", "hooks.slack.com/services/", "api.telegram.org/bot", "ntfy.sh/"];
+
+/// Paramètres de requête d'URL secrets en plus des noms reconnus par `is_secret_field` (`token`, `key`, `apikey`,
+/// `secret`, `password`…).
+const SECRET_QUERY_PARAMS: &[&str] = &["auth", "sig", "signature"];
+
 /// Début de « -----BEGIN » encodé en base64 (PEM ré-encodé, ex. certificats OPNsense).
 const PEM_BASE64: &str = "LS0tLS1CRUdJTi";
 
@@ -155,6 +168,10 @@ impl Redactor {
             }
             Value::Array(items) => Value::Array(items.iter().map(|v| self.redact_with(v, extra)).collect()),
             Value::String(s) if looks_like_key_material(s) => Value::String(SET.into()),
+            Value::String(s) => match self.redact_urls(s) {
+                Cow::Owned(masked) => Value::String(masked),
+                Cow::Borrowed(_) => value.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -187,8 +204,70 @@ impl Redactor {
     }
 
     /// Masque le matériel cryptographique reconnaissable dans un texte libre (messages d'erreur OPNsense).
+    /// Masque aussi les secrets portés par des URL ([`Self::redact_urls`]).
     pub fn redact_text(&self, text: &str) -> String {
-        redact_base64_tokens(&redact_pem_blocks(text))
+        let text = redact_base64_tokens(&redact_pem_blocks(text));
+        match self.redact_urls(&text) {
+            Cow::Owned(masked) => masked,
+            Cow::Borrowed(_) => text,
+        }
+    }
+
+    /// Masque les secrets portés par des URL, où qu'elles soient dans le texte (valeur de champ, Caddyfile, message
+    /// d'erreur, ligne de diff) : identifiants `user:pass@` (le mot de passe, ou tout l'userinfo sans « : »), valeur
+    /// des paramètres de requête secrets (`token=`, `key=`, `apikey=`, `secret=`, `password=`, `auth=`…) et suite d'un
+    /// chemin de webhook (`HandlePath` Caddy `/api/webhook/<id>` → `/api/webhook/<set>`). Idempotent ; le reste du texte
+    /// est gardé tel quel.
+    pub fn redact_urls<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out = Cow::Borrowed(text);
+        if let Some(t) = mask_userinfo(&out) {
+            out = Cow::Owned(t);
+        }
+        if let Some(t) = mask_webhook_paths(&out) {
+            out = Cow::Owned(t);
+        }
+        if let Some(t) = self.mask_query_params(&out) {
+            out = Cow::Owned(t);
+        }
+        out
+    }
+
+    /// Valeur des paramètres de requête secrets (`?token=…`, `&key=…`, `&amp;apikey=…` dans du XML).
+    fn mask_query_params(&self, text: &str) -> Option<String> {
+        if !text.contains('=') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut last = 0;
+        let mut pos = 0;
+        while let Some(i) = text[pos..].find(['?', '&']).map(|i| pos + i) {
+            let mut name_start = i + 1;
+            if text[i..].starts_with("&amp;") {
+                name_start = i + "&amp;".len();
+            }
+            pos = name_start;
+            let rest = &text[name_start..];
+            let name_len =
+                rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))).unwrap_or(rest.len());
+            let name = &rest[..name_len];
+            if name.is_empty() || !rest[name_len..].starts_with('=') {
+                continue;
+            }
+            let value_start = name_start + name_len + 1;
+            let value_len = text[value_start..].find(ends_query_value).unwrap_or(text.len() - value_start);
+            let value = &text[value_start..value_start + value_len];
+            pos = value_start + value_len;
+            let secret = self.is_secret_field(name) || SECRET_QUERY_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(name));
+            if secret && !value.is_empty() && value != SET {
+                out.push_str(&text[last..value_start]);
+                out.push_str(SET);
+                last = value_start + value_len;
+            }
+        }
+        (last > 0).then(|| {
+            out.push_str(&text[last..]);
+            out
+        })
     }
 
     /// Réponse d'un diff de config.xml (`core/backup/diff` : `{"items": [lignes]}`, échappées en HTML) : chaque ligne
@@ -277,6 +356,72 @@ impl Redactor {
     pub fn redact_error(&self, err: ApiError) -> ApiError {
         err.map_text(|s| self.redact_text(s))
     }
+}
+
+/// Fin d'une partie d'URL (chemin, autorité) dans un texte libre.
+fn ends_url_part(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '?' | '#' | '"' | '\'' | '<' | '>' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '\\')
+}
+
+/// Fin de la valeur d'un paramètre de requête.
+fn ends_query_value(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | '<' | '>' | '`')
+}
+
+/// Identifiants d'une URL (`scheme://user:pass@hôte` → `scheme://user:<set>@hôte`, `scheme://jeton@hôte` →
+/// `scheme://<set>@hôte`).
+fn mask_userinfo(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(i) = text[pos..].find("://").map(|i| pos + i) {
+        let start = i + 3;
+        let rest = &text[start..];
+        let len = rest.find(|c: char| c == '/' || ends_url_part(c)).unwrap_or(rest.len());
+        pos = start + len;
+        let Some(at) = rest[..len].rfind('@') else { continue };
+        let userinfo = &rest[..at];
+        let masked = match userinfo.split_once(':') {
+            _ if userinfo.is_empty() => continue,
+            Some((user, _)) => format!("{user}:{SET}"),
+            None => SET.to_owned(),
+        };
+        out.push_str(&text[last..start]);
+        out.push_str(&masked);
+        last = start + at;
+    }
+    (last > 0).then(|| {
+        out.push_str(&text[last..]);
+        out
+    })
+}
+
+/// Suite d'un chemin de webhook (`WEBHOOK_MARKERS`) remplacée par `<set>`, `*` final gardé (`HandlePath` Caddy).
+fn mask_webhook_paths(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some((start, len)) =
+        WEBHOOK_MARKERS.iter().filter_map(|m| lower[pos..].find(m).map(|i| (pos + i, m.len()))).min_by_key(|(i, _)| *i)
+    {
+        let seg_start = start + len;
+        let rest = &text[seg_start..];
+        let seg_len = rest.find(ends_url_part).unwrap_or(rest.len());
+        pos = seg_start + seg_len;
+        let secret = rest[..seg_len].trim_end_matches('*');
+        if secret.is_empty() {
+            continue;
+        }
+        out.push_str(&text[last..seg_start]);
+        out.push_str(SET);
+        last = seg_start + secret.len();
+    }
+    (last > 0).then(|| {
+        out.push_str(&text[last..]);
+        out
+    })
 }
 
 fn is_listed(name: &str, extra: &[String]) -> bool {
@@ -774,5 +919,86 @@ mod tests {
         // un vrai certificat reste masqué
         let pem = json!({"cert": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"});
         assert_ne!(r.redact(&pem)["cert"], pem["cert"]);
+    }
+    /// Audit homelab : `HandlePath` Caddy `/api/webhook/<id>` (secret partagé Home Assistant) renvoyé en clair, et
+    /// URL à jeton (monit, dyndns, telegraf, ntfy, gotify, Discord, Slack…). Masqués dans les valeurs, le texte libre,
+    /// les erreurs, les notifications et les diffs de config.xml.
+    #[test]
+    fn url_secrets_and_webhook_ids_are_masked_everywhere() {
+        let r = Redactor::default();
+        let hook = "a1B2c3D4e5F6g7H8-homeassistant";
+        // valeurs JSON (get, search, api_get, api_search, réponses d'action)
+        let out = r.redact(&json!({
+            "HandlePath": format!("/api/webhook/{hook}*"),
+            "path": format!("/api/webhook/{hook}"),
+            "ha": format!("https://ha.lan:8123/api/webhook/{hook}?x=1"),
+            "discord": "https://discord.com/api/webhooks/123456/AbCdEf-token",
+            "slack": "https://hooks.slack.com/services/T000/B000/XXXXSECRET",
+            "teams": "https://x.webhook.office.com/webhookb2/abc@def/IncomingWebhook/123/456",
+            "telegram": "https://api.telegram.org/bot123456:ABC-DEF/sendMessage",
+            "ntfy": "https://ntfy.sh/my-secret-topic",
+            "gotify": "https://gotify.lan/message?token=AbCdEf123",
+            "dyndns": "https://dyn.example/update?hostname=fw&apikey=K3Y&password=P4SS&auth=A",
+            "telegraf": "http://user:hunter2@influx.lan:8086/write?db=x",
+            "git": "https://ghp_tokentoken@github.com/o/r.git",
+            "query": "https://ex.example/hook?sig=s1&signature=s2&secret=s3&key=s4&page=2&keyword=ok"
+        }));
+        assert_eq!(
+            out,
+            json!({
+                "HandlePath": "/api/webhook/<set>*",
+                "path": "/api/webhook/<set>",
+                "ha": "https://ha.lan:8123/api/webhook/<set>?x=1",
+                "discord": "https://discord.com/api/webhooks/<set>",
+                "slack": "https://hooks.slack.com/services/<set>",
+                "teams": "https://x.webhook.office.com/webhookb2/<set>",
+                "telegram": "https://api.telegram.org/bot<set>",
+                "ntfy": "https://ntfy.sh/<set>",
+                "gotify": "https://gotify.lan/message?token=<set>",
+                "dyndns": "https://dyn.example/update?hostname=fw&apikey=<set>&password=<set>&auth=<set>",
+                "telegraf": "http://user:<set>@influx.lan:8086/write?db=x",
+                "git": "https://<set>@github.com/o/r.git",
+                "query": "https://ex.example/hook?sig=<set>&signature=<set>&secret=<set>&key=<set>&page=2&keyword=ok"
+            })
+        );
+        // idempotent (relecture, double passage)
+        assert_eq!(r.redact(&out), out);
+        // texte libre : Caddyfile, erreurs, notifications
+        let caddyfile = format!("handle_path /api/webhook/{hook}* {{\n\treverse_proxy 10.0.0.5:8123\n}}");
+        assert_eq!(r.redact_text(&caddyfile), "handle_path /api/webhook/<set>* {\n\treverse_proxy 10.0.0.5:8123\n}");
+        let err = r.redact_error(ApiError::Rejected {
+            result: "failed".into(),
+            validations: BTreeMap::from([(
+                "handle.HandlePath".to_owned(),
+                format!("/api/webhook/{hook} est déjà utilisé"),
+            )]),
+        });
+        assert!(!err.to_json().to_string().contains(hook), "{}", err.to_json());
+        assert!(
+            !r.redact_error(ApiError::Http { status: 500, message: format!("GET /api/webhook/{hook}") })
+                .to_string()
+                .contains(hook)
+        );
+        let notice = format!("caddy.reverse_proxy.handle mis à jour : /api/webhook/{hook}");
+        assert_eq!(r.redact_text(&notice), "caddy.reverse_proxy.handle mis à jour : /api/webhook/<set>");
+        // diff de config.xml (échappé en HTML, `&amp;` entre paramètres)
+        let diff = r.redact_config_diff(&json!({"items": [
+            format!("+&lt;HandlePath&gt;/api/webhook/{hook}&lt;/HandlePath&gt;"),
+            "-&lt;url&gt;https://x.example/?a=1&amp;amp;token=T0K&lt;/url&gt;",
+        ]}));
+        let text = diff.to_string();
+        assert!(!text.contains(hook) && !text.contains("T0K"), "{text}");
+        // textes anodins intacts
+        for plain in [
+            "/api/status",
+            "https://opnsense.org/download?page=2&sort=asc",
+            "ui/firewall/alias",
+            "http://10.0.0.1:8080/",
+            "contact@example.org",
+            "/usr/local/etc/caddy/caddy.d/*.conf",
+        ] {
+            assert_eq!(r.redact(&json!(plain)), json!(plain), "{plain}");
+            assert_eq!(r.redact_text(plain), plain);
+        }
     }
 }

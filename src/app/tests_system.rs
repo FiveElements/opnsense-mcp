@@ -455,9 +455,8 @@ async fn firmware_reads_are_free_updates_and_reboot_are_critical() {
         .on("core/firmware/check", json!({"status": "ok", "msg_uuid": "m"}))
         .on("core/firmware/status", json!({"status": "none", "updates": []}))
         .on("core/firmware/changelog/26.7.11", json!({"html": "x"}))
-        .on("core/firmware/info", json!({"product": {"product_version": "26.7.11"}}))
         .on("core/firmware/upgradestatus", json!({"status": "done"}));
-    let (svc, api, _) = service(api);
+    let (svc, api, _) = service(firmware_fakes(api, ""));
     let nobody = Human::says(Confirmation::Declined);
     for p in ["core/firmware/check", "core/firmware/status", "core/firmware/changelog/26.7.11"] {
         let out = svc.action(p, None, false, &nobody).await.unwrap();
@@ -522,4 +521,76 @@ async fn private_keys_are_never_exported() {
     }
     assert!(yes.asked().is_empty());
     assert_eq!(api.calls().len(), 1);
+}
+
+/// Lectures courtes de la vue réduite de `core/firmware/info`.
+fn firmware_fakes(api: FakeApi, plugins: &str) -> FakeApi {
+    api.on(
+        "diagnostics/system/system_information",
+        json!({"name": "fw.lan", "versions": ["OPNsense 26.7.11-amd64", "FreeBSD 14.3"], "updates": "x"}),
+    )
+    .on("core/firmware/running", json!({"status": "ready"}))
+    .on(
+        "core/firmware/get",
+        json!({"firmware": {"mirror": "", "flavour": "", "type": "", "subscription": "ABCD-1234-SECRET", "plugins": plugins}}),
+    )
+}
+
+/// Audit homelab (point 3) : `core/firmware/info` (> 64 Ko, corrompu par OPNsense, sans pagination) n'est jamais
+/// appelé ; la vue réduite pagine les plugins configurés et reste bien en deçà de 64 Ko.
+#[tokio::test]
+async fn firmware_info_is_a_reduced_paginated_view() {
+    let plugins: Vec<String> = (0..2000).map(|i| format!("os-plugin-{i:04}")).collect();
+    let (svc, api, _) = service(firmware_fakes(FakeApi::new(), &plugins.join(",")));
+    let out = svc.api_get("core/firmware/info", &Map::new()).await.unwrap();
+    assert_eq!(out["view"], json!("reduced"));
+    assert_eq!(out["product"]["versions"][0], json!("OPNsense 26.7.11-amd64"));
+    assert_eq!(out["running"], json!("ready"));
+    assert_eq!(out["repository"]["subscription"], json!("<set>"), "clé d'abonnement masquée");
+    assert_eq!(out["plugins"]["total"], json!(2000));
+    assert_eq!(out["plugins"]["configured"].as_array().unwrap().len(), 50, "50 par défaut");
+    assert!(out.to_string().len() < 64 * 1024);
+    let next = svc.api_get("core/firmware/info", &obj(json!({"limit": 500, "offset": 1950}))).await.unwrap();
+    assert_eq!(next["plugins"]["configured"].as_array().unwrap().len(), 50);
+    assert_eq!(next["plugins"]["configured"][0], json!("os-plugin-1950"));
+    assert!(next.to_string().len() < 64 * 1024);
+    assert!(api.paths().iter().all(|p| !p.contains("core/firmware/info")), "{:?}", api.paths());
+    assert!(svc.api_get("core/firmware/info", &obj(json!({"limit": 501}))).await.is_err());
+}
+
+/// Audit homelab (point 2) : `ids/service/query_alerts` relit eve.json à chaque page ; pages de 50 lignes au plus,
+/// 20 pages au plus, délai de 20 s par page, pour le kind `ids.alert` comme pour `api_search`.
+#[tokio::test(start_paused = true)]
+async fn ids_alert_search_is_bounded() {
+    let rows: Vec<Value> = (0..50).map(|i| json!({"filepos": i, "alert": "ET SCAN", "src_ip": "10.0.0.1"})).collect();
+    let api = FakeApi::new().on("ids/service/query_alerts", json!({"rows": rows, "total": 51, "rowCount": 50}));
+    let (svc, api, _) = service(api);
+    let k = KindId::of("ids.alert");
+    let page = svc.search(k, &SearchOptions { rows: Some(500), ..Default::default() }).await.unwrap();
+    assert_eq!(page.rows_per_page, 50);
+    assert_eq!(page.rows.len(), 50);
+    let posts = api.calls().into_iter().filter(|c| c.path == "ids/service/query_alerts").collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1, "une seule requête de 50 lignes");
+    assert_eq!(posts[0].body.as_ref().unwrap()["rowCount"], json!(50));
+    let wide = SearchOptions { rows: Some(200), ..Default::default() };
+    assert_eq!(svc.api_search("ids/service/query_alerts", &wide, &Map::new()).await.unwrap().rows_per_page, 50);
+
+    let calls = api.calls().len();
+    let err = svc.search(k, &SearchOptions { page: Some(21), ..Default::default() }).await.unwrap_err();
+    assert!(matches!(&err, ServiceError::InvalidInput(m) if m.contains("pas de filtre de date")), "{err}");
+    let far = SearchOptions { page: Some(21), ..Default::default() };
+    let err = svc.api_search("ids/service/query_alerts", &far, &Map::new()).await;
+    assert!(matches!(err, Err(ServiceError::InvalidInput(_))));
+    assert_eq!(api.calls().len(), calls, "refus avant tout appel");
+
+    // OPNsense lent (gros eve.json, phrase rare) : abandon après 20 s, erreur explicite
+    let slow = FakeApi::new()
+        .on("ids/service/query_alerts", json!({"rows": [], "total": 0}))
+        .slow("ids/service/query_alerts", std::time::Duration::from_secs(600));
+    let (svc, _, _) = service(slow);
+    let err = svc.search(k, &SearchOptions { phrase: Some("rare".into()), ..Default::default() }).await.unwrap_err();
+    assert_eq!(err.code(), "read_timeout");
+    assert!(err.to_string().contains("20 s"), "{err}");
+    let err = svc.api_search("ids/service/query_alerts", &SearchOptions::default(), &Map::new()).await.unwrap_err();
+    assert_eq!(err.code(), "read_timeout");
 }

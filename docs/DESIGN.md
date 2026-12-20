@@ -286,6 +286,13 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   toujours masqués ; `<set>`/`<empty>` est calculé une seule fois (une valeur vide n'est jamais `<set>`). La détection par
   contenu (PEM, PEM en base64, clé base64 de 32 octets) s'applique partout, y compris sous ces noms. Les clés publiques
   WireGuard apparaissent masquées dans les diffs (détection par contenu) mais lisibles par `get`.
+- **URL et webhooks** (`Redactor::redact_urls`, appliqué à toute chaîne masquée par `redact` et à tout texte de
+  `redact_text` : lectures, diffs, `config.xml`, erreurs, notifications) : identifiants `user:pass@` (mot de passe, ou
+  userinfo entier sans « : »), valeur des paramètres de requête au nom secret (`token`, `key`, `apikey`, `secret`,
+  `password`, `auth`, `sig`…, aussi après `&amp;`) et suite des chemins de webhook (`/webhook/`, `/webhooks/`,
+  `/webhookb2/`, Slack, Telegram, ntfy.sh : `HandlePath` Caddy `/api/webhook/<id>*` → `/api/webhook/<set>*`). Une
+  valeur partiellement masquée est toujours signalée dans un diff (pas d'oracle d'égalité) et une écriture qui contient
+  `<set>` au milieu d'une valeur est refusée (`normalize_patch`) : elle remplacerait le vrai secret.
 
 ## Lectures et actions génériques
 - **Catalogue** (`data/opnsense_endpoints.json`) : régénéré au tag 26.7.11 en lançant le collecteur de opnsense/docs sur les sources
@@ -303,6 +310,12 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `current`/`rowCount` (≤ 50)/`searchPhrase` sur les recherches, `QUERY_BY_PATH` (`digest` du journal du pare-feu) ;
   entiers bornés, jetons alphanumériques, texte d'une ligne ; encodés par le client HTTP. Défauts : `limit` = 50 sur les
   journaux (`LOG_READS`), `current` = 1 et `rowCount` = 50 sur les recherches.
+- **`core/firmware/info`** : jamais appelé (paquets locaux et distants d'un bloc, > 64 Ko, sans pagination ni filtre en
+  26.7.11) ; `OpnsenseService::firmware_info` compose une vue réduite (`system_information`, `firmware/running`,
+  `firmware/get`) et pagine les plugins configurés par `limit`/`offset`.
+- **Recherches bornées** (`BOUNDED_SEARCHES`, `search` et `api_search`) : `ids/service/query_alerts` relit `eve.json` à rebours
+  jusqu'à `offset + rowCount` alertes retenues (pas de filtre de date) ; 50 lignes par page, 20 pages au plus (refus avant
+  tout appel), 20 s par page puis `read_timeout`.
 - **Échecs de lecture** : jamais `indeterminate` (réservé aux écritures dont la réponse est perdue) ; `respond_read` des
   outils de lecture.
 - **`api_search`** : POST sur `search*`/`query*` (y compris celles que le catalogue marque GET seulement à tort :

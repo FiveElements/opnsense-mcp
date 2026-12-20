@@ -64,6 +64,9 @@ pub enum ServiceError {
     /// Échec d'un appel à l'API sur un chemin donné (lectures génériques, actions, services) ; erreur déjà masquée.
     #[error("{path} : {source}")]
     ApiAt { path: String, source: ApiError },
+    /// Lecture coûteuse abandonnée après son délai (recherche bornée, ex. alertes IDS) : rien n'a été modifié.
+    #[error("{path} : lecture abandonnée après {secs} s (OPNsense trop lent) ; {hint}")]
+    ReadTimeout { path: String, secs: u64, hint: &'static str },
     /// Apply refusé avant toute écriture : il couperait certainement l'accès à l'API (contrôle anti-lockout).
     #[error("{0}")]
     LockoutRefused(String),
@@ -106,6 +109,7 @@ impl ServiceError {
     pub fn code(&self) -> &'static str {
         match self {
             ServiceError::Api(_) | ServiceError::ApiAt { .. } => "api_error",
+            ServiceError::ReadTimeout { .. } => "read_timeout",
             ServiceError::Backup(_) => "backup_failed",
             ServiceError::WritesDisabled => "writes_disabled",
             ServiceError::ReadOnlyKind(_) => "read_only_kind",

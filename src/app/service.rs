@@ -24,7 +24,7 @@ use crate::{
     backup::{BackupRecord, BackupStore},
     domain::{
         actions::{self, ActionPolicy, ActionRisk},
-        catalog::Catalog,
+        catalog::{Catalog, PAGE_ROWS, SearchBound},
         item::{self, FieldChange},
         kinds::{Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
         redact::Redactor,
@@ -279,7 +279,52 @@ const RECENT_REVISION_SECS: f64 = 24.0 * 3600.0;
 const FETCH_CHUNK: u64 = 50;
 /// Colonnes de recherche sans intérêt pour un agent (tri, compteurs), retirées hors `full`.
 const NOISE_PREFIXES: &[&str] = &["sort_", "in_block_", "in_pass_", "out_block_", "out_pass_"];
-const NOISE_FIELDS: &[&str] = &["eval_match"];
+/// `eval_*`, `current_items`, `last_updated` : statistiques et état d'exécution des alias (volatils, voir
+/// `fingerprint::is_volatile`).
+const NOISE_FIELDS: &[&str] = &["eval_match", "eval_nomatch", "current_items", "last_updated"];
+
+/// Ligne de recherche hors `full` : sans colonnes de tri, compteurs, champs volatils, libellés `%champ` dupliqués
+/// ni champs vides.
+fn without_noise(mut r: Value) -> Value {
+    if let Some(o) = r.as_object_mut() {
+        // « %champ » : libellé d'affichage dupliquant « champ » (souvent ~40 % de la ligne).
+        let shadowed: Vec<String> =
+            o.keys().filter(|k| k.strip_prefix('%').is_some_and(|base| o.contains_key(base))).cloned().collect();
+        o.retain(|k, _| {
+            !NOISE_FIELDS.contains(&k.as_str())
+                && !NOISE_PREFIXES.iter().any(|p| k.starts_with(p))
+                && !shadowed.contains(k)
+        });
+    }
+    item::compact(&r)
+}
+
+/// Recherche bornée (`Catalog::search_bound`, alertes IDS) : lignes par page plafonnées, page au-delà de la dernière
+/// accessible refusée avant tout appel. Renvoie les lignes par page retenues et les bornes.
+fn bounded(path: &ApiPath, page: u64, rows: u64) -> Result<(u64, Option<&'static SearchBound>), ServiceError> {
+    let Some(b) = Catalog::search_bound(path.module(), path.controller(), path.command()) else {
+        return Ok((rows, None));
+    };
+    if page > b.max_page {
+        return Err(ServiceError::InvalidInput(format!(
+            "{path} : page {page} refusée (au plus {} pages de {} lignes) ; {}",
+            b.max_page, b.max_rows, b.hint
+        )));
+    }
+    Ok((rows.min(b.max_rows), Some(b)))
+}
+
+/// Lecture soumise au délai d'une recherche bornée ; l'appel en cours est abandonné au-delà.
+async fn within<T>(
+    path: &ApiPath,
+    bound: Option<&'static SearchBound>,
+    read: impl std::future::Future<Output = Result<T, ServiceError>>,
+) -> Result<T, ServiceError> {
+    let Some(b) = bound else { return read.await };
+    tokio::time::timeout(Duration::from_secs(b.timeout_secs), read).await.unwrap_or_else(|_| {
+        Err(ServiceError::ReadTimeout { path: path.to_string(), secs: b.timeout_secs, hint: b.hint })
+    })
+}
 
 /// Corps d'action montré à l'humain au plus (caractères) : au-delà, l'action est refusée.
 const MAX_SHOWN_BODY: usize = 1500;
@@ -382,17 +427,18 @@ impl OpnsenseService {
             .search_path()
             .ok_or_else(|| ServiceError::InvalidInput(format!("{} n'a pas d'action de recherche", spec.id)))?;
         let page = opts.page.unwrap_or(1).max(1);
-        let rows_per_page = opts.rows.unwrap_or(50).clamp(1, MAX_ROWS);
+        let (rows_per_page, bound) = bounded(&search_path, page, opts.rows.unwrap_or(50).clamp(1, MAX_ROWS))?;
         let scope = if spec.system_rows { opts.scope } else { RuleScope::All };
         // Filtrage par scope : on charge jusqu'à 500 lignes, on filtre, puis on pagine localement
         // (filtrer une page serveur fausserait total et pagination).
         let scoped = scope != RuleScope::All;
         let (offset, count) =
             if scoped { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
-        let (all, server_total) = self
-            .fetch_rows(&search_path, opts.phrase.as_deref().unwrap_or_default(), &Map::new(), offset, count)
-            .await
-            .map_err(|e| module_missing(spec, e))?;
+        let no_filters = Map::new();
+        let fetch =
+            self.fetch_rows(&search_path, opts.phrase.as_deref().unwrap_or_default(), &no_filters, offset, count);
+        let (all, server_total) =
+            within(&search_path, bound, async { fetch.await.map_err(|e| module_missing(spec, e)) }).await?;
         let kept: Vec<&Value> = all
             .iter()
             .filter(|r| match scope {
@@ -419,24 +465,7 @@ impl OpnsenseService {
                 {
                     o.insert("read_only".into(), Value::Bool(true));
                 }
-                if opts.full {
-                    r
-                } else {
-                    if let Some(o) = r.as_object_mut() {
-                        // « %champ » : libellé d'affichage dupliquant « champ » (souvent ~40 % de la ligne).
-                        let shadowed: Vec<String> = o
-                            .keys()
-                            .filter(|k| k.strip_prefix('%').is_some_and(|base| o.contains_key(base)))
-                            .cloned()
-                            .collect();
-                        o.retain(|k, _| {
-                            !NOISE_FIELDS.contains(&k.as_str())
-                                && !NOISE_PREFIXES.iter().any(|p| k.starts_with(p))
-                                && !shadowed.contains(k)
-                        });
-                    }
-                    item::compact(&r)
-                }
+                if opts.full { r } else { without_noise(r) }
             })
             .collect();
         Ok(SearchPage { kind: spec.id.as_str(), rows, total, page, rows_per_page, hidden_rows: hidden, truncated })
@@ -540,11 +569,61 @@ impl OpnsenseService {
             .map_err(ServiceError::InvalidInput)?;
         let query = Catalog::check_query(path.module(), path.controller(), path.command(), query)
             .map_err(ServiceError::InvalidInput)?;
+        if (path.module(), path.controller(), path.command()) == ("core", "firmware", "info") {
+            return self.firmware_info(&query).await;
+        }
         let resp = self.api.get_query(&path, &query).await?;
         if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
             return Ok(self.redactor.redact_config_diff(&resp));
         }
         Ok(self.redactor.redact(&resp))
+    }
+
+    /// Vue réduite de `core/firmware/info`, jamais appelé : OPNsense 26.7.11 y renvoie d'un bloc les paquets locaux
+    /// **et distants** (plus d'un millier), les plugins et les journaux de versions, bien au-delà des ~64 Ko qu'il sert
+    /// sans corruption, sans pagination ni filtre (`FirmwareController::infoAction`), et aucun autre endpoint ne liste les
+    /// paquets. Vue composée de lectures courtes : produit et versions (`diagnostics/system/system_information`),
+    /// opération en cours (`core/firmware/running`), réglages du dépôt et plugins configurés (`core/firmware/get`),
+    /// paginés par `limit`/`offset` (50 par défaut). Détail d'un paquet : `action core/firmware/details/<paquet>`.
+    async fn firmware_info(&self, query: &[(String, String)]) -> Result<Value, ServiceError> {
+        let param = |k: &str| query.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.parse::<usize>().ok());
+        let limit = param("limit").unwrap_or(PAGE_ROWS as usize);
+        let offset = param("offset").unwrap_or(0);
+        let read = |path: ApiPath| async move {
+            self.api
+                .get(&path)
+                .await
+                .map_err(|e| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) })
+        };
+        let product = read(ApiPath::new("diagnostics", "system", "system_information")).await?;
+        let running = read(ApiPath::new("core", "firmware", "running")).await?;
+        let settings = read(ApiPath::new("core", "firmware", "get")).await?;
+        let mut repository = settings.get("firmware").cloned().unwrap_or_else(|| json!({}));
+        let plugins: Vec<String> = match repository.as_object_mut().and_then(|o| o.remove("plugins")) {
+            Some(Value::String(s)) => {
+                let mut p: Vec<String> =
+                    s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+                p.sort();
+                p.dedup();
+                p
+            }
+            _ => Vec::new(),
+        };
+        let total = plugins.len();
+        let page: Vec<String> = plugins.into_iter().skip(offset).take(limit).collect();
+        Ok(self.redactor.redact(&json!({
+            "view": "reduced",
+            "note": "core/firmware/info n'est pas lu : OPNsense y renvoie d'un bloc tous les paquets locaux et distants (> 64 Ko, servi corrompu, sans pagination ni filtre dans 26.7.11) et aucune API ne pagine les paquets. Vue réduite : produit, opération en cours, dépôt et plugins configurés (limit/offset). Détail d'un paquet : action core/firmware/details/<paquet> ; mises à jour : action core/firmware/check puis core/firmware/status.",
+            "product": product,
+            "running": running.get("status").cloned().unwrap_or(Value::Null),
+            "repository": item::compact(&repository),
+            "plugins": {
+                "configured": page,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+            },
+        })))
     }
 
     /// Recherche générique en lecture (POST `search*`/`query*`, lecteur de journaux), paginée côté serveur par 50.
@@ -560,23 +639,26 @@ impl OpnsenseService {
         catalog.is_safe_search(&path).map_err(ServiceError::InvalidInput)?;
         check_filters(filters)?;
         let page = opts.page.unwrap_or(1).max(1);
-        let rows_per_page = opts.rows.unwrap_or(50).clamp(1, MAX_ROWS);
+        let (rows_per_page, bound) = bounded(&path, page, opts.rows.unwrap_or(50).clamp(1, MAX_ROWS))?;
         let offset = (page - 1).saturating_mul(rows_per_page);
         let phrase = opts.phrase.as_deref().unwrap_or_default();
-        let (rows, total) = match self.fetch_rows(&path, phrase, filters, offset, rows_per_page).await {
-            // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → même pagination en GET
-            Err(ServiceError::Api(ApiError::Http { status: 405, .. } | ApiError::Rejected { .. }))
-                if catalog.search_get_fallback(&path) =>
-            {
-                self.fetch_rows_via(&path, phrase, filters, offset, rows_per_page, true).await?
+        let (rows, total) = within(&path, bound, async {
+            match self.fetch_rows(&path, phrase, filters, offset, rows_per_page).await {
+                // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → même pagination en GET
+                Err(ServiceError::Api(ApiError::Http { status: 405, .. } | ApiError::Rejected { .. }))
+                    if catalog.search_get_fallback(&path) =>
+                {
+                    self.fetch_rows_via(&path, phrase, filters, offset, rows_per_page, true).await
+                }
+                other => other,
             }
-            other => other?,
-        };
+        })
+        .await?;
         let rows = rows
             .iter()
             .map(|r| {
                 let r = self.redactor.redact(r);
-                if opts.full { r } else { item::compact(&r) }
+                if opts.full { r } else { without_noise(r) }
             })
             .collect();
         Ok(ApiSearchPage { path: path.to_string(), rows, total, page, rows_per_page })

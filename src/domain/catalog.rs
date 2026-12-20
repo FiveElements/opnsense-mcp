@@ -195,6 +195,37 @@ const DENIED_PATHS: &[(&str, &str, &str)] = &[
     ("telegraf", "key", "get_key"),
 ];
 
+/// Bornes d'une recherche coûteuse côté OPNsense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchBound {
+    /// Lignes par page au plus.
+    pub max_rows: u64,
+    /// Dernière page accessible : chaque page relit le fichier depuis la fin jusqu'à elle.
+    pub max_page: u64,
+    /// Délai maximal de la lecture complète d'une page (toutes requêtes comprises).
+    pub timeout_secs: u64,
+    /// Conseil renvoyé à l'agent quand une borne est atteinte.
+    pub hint: &'static str,
+}
+
+/// Recherches bornées : (module, contrôleur, commande, bornes).
+///
+/// `ids/service/query_alerts` (26.7.11) : `queryAlertLog.py` lit `eve.json` à rebours ligne par ligne et ne s'arrête
+/// qu'après `offset + rowCount` alertes retenues ; une phrase rare (ou absente) fait lire tout le fichier, qui peut
+/// peser des Go. L'API n'a **aucun filtre de date** (`searchPhrase` porte sur signature, action et adresses ;
+/// `fileid` choisit un journal tourné, `ids/service/get_alert_logs` les liste).
+const BOUNDED_SEARCHES: &[(&str, &str, &str, SearchBound)] = &[(
+    "ids",
+    "service",
+    "query_alerts",
+    SearchBound {
+        max_rows: PAGE_ROWS,
+        max_page: 20,
+        timeout_secs: 20,
+        hint: "OPNsense relit eve.json depuis la fin à chaque page et n'a pas de filtre de date : rester sur les premières pages (alertes les plus récentes), filtrer par phrase fréquente (signature, IP) ou choisir un journal tourné (filters {\"fileid\": n}, liste par api_get ids/service/get_alert_logs)",
+    },
+)];
+
 pub struct Catalog {
     endpoints: Vec<Endpoint>,
 }
@@ -263,6 +294,11 @@ impl Catalog {
     /// Lecture autorisée par exception dans un contrôleur exclu (`core/backup/backups`, `diff`…).
     pub fn is_read_exception(module: &str, controller: &str, command: &str) -> bool {
         READ_EXCEPTIONS.contains(&(module, controller, command))
+    }
+
+    /// Bornes d'une recherche coûteuse (`ids/service/query_alerts`), `None` pour les autres.
+    pub fn search_bound(module: &str, controller: &str, command: &str) -> Option<&'static SearchBound> {
+        BOUNDED_SEARCHES.iter().find(|(m, c, cmd, _)| (*m, *c, *cmd) == (module, controller, command)).map(|(.., b)| b)
     }
 
     /// La réponse contient des lignes de config.xml (diff de sauvegardes) : masquage ligne par ligne obligatoire.
@@ -421,6 +457,28 @@ fn query_value(key: &str, value: &serde_json::Value, kind: QueryValue) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit homelab (point 3) : lectures hors API dans 26.7.11, documentées comme telles dans le README. Réglages
+    /// système webgui/SSH (pages legacy `system_advanced_admin.php`, aucun contrôleur MVC) et fichiers `caddy.d`
+    /// (lus par Caddy seul ; le plugin n'expose que `diagnostics/caddyfile` et `config`, non lus par le MCP).
+    #[test]
+    fn webgui_ssh_settings_and_caddy_d_are_outside_the_api() {
+        let c = Catalog::embedded();
+        for word in ["webgui", "ssh"] {
+            let hits: Vec<String> =
+                c.find(None, Some(word), 50).iter().filter(|e| e.module == "core").map(|e| e.path()).collect();
+            assert!(hits.is_empty(), "{word} : {hits:?}");
+        }
+        assert!(c.lookup("core", "system", "get").is_none());
+        let caddy: Vec<String> = c.find(Some("caddy"), None, 500).iter().map(|e| e.path()).collect();
+        assert!(!caddy.is_empty());
+        assert!(caddy.iter().all(|p| !p.contains("caddy_d") && !p.contains("import")), "{caddy:?}");
+        let diagnostics: Vec<&str> = caddy.iter().filter_map(|p| p.strip_prefix("caddy/diagnostics/")).collect();
+        assert_eq!(diagnostics, ["caddyfile", "config", "get", "set"]);
+        for cmd in ["caddyfile", "config"] {
+            assert!(c.is_safe_read("caddy", "diagnostics", cmd).is_err(), "{cmd}");
+        }
+    }
 
     #[test]
     fn embedded_catalog_loads() {

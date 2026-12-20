@@ -136,6 +136,13 @@ fn normalize_into(
             }
             leaf => {
                 let text = leaf_text(&full, leaf, seps(&full))?;
+                // `<set>` seul est retiré plus loin (secret recopié) ; au milieu d'une valeur, c'est une partie masquée
+                // d'une lecture (identifiant de webhook, jeton d'URL) : l'écrire remplacerait le vrai secret.
+                if text != SET && text.contains(SET) {
+                    return Err(format!(
+                        "champ '{full}' : contient « {SET} », partie masquée d'une lecture (identifiant de webhook, jeton ou mot de passe d'URL) ; renvoyer la valeur complète ou omettre le champ"
+                    ));
+                }
                 if target.insert((*last).to_owned(), Value::String(text)).is_some() {
                     return Err(format!("champ '{full}' : donné deux fois"));
                 }
@@ -306,7 +313,13 @@ pub fn diff_with_secrets(
         let secret =
             redactor.is_secret_field_in(&field, secret_fields) || redactor.is_secret_field_in(leaf, secret_fields);
         let old = self::field(&flat, &field);
-        if !secret && old.map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str()) {
+        // Valeur dont une partie est masquée (URL à jeton, webhook) : toujours signalée, comme un secret, pour que le
+        // dry_run ne serve pas d'oracle d'égalité.
+        let hides_part = old.is_some_and(|v| redactor.redact(v) != *v) || redactor.redact(new_value) != *new_value;
+        if !secret
+            && !hides_part
+            && old.map(|v| as_text_sep(v, sep)).as_deref() == Some(as_text_sep(new_value, sep).as_str())
+        {
             continue;
         }
         let (before, after) = if secret {

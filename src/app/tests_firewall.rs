@@ -669,3 +669,29 @@ async fn action_errors_carry_their_path() {
     assert_eq!(v["path"], "firewall/alias_util/flush/ADMINS", "{v}");
     assert_eq!(err.code(), "api_error");
 }
+
+/// Audit homelab (point 4) : statistiques et état d'exécution des alias (`eval_nomatch`, `eval_match`,
+/// `current_items`, `last_updated`) retirés hors `full`, par `search` comme par `api_search` ; gardés avec `full`.
+#[tokio::test]
+async fn alias_search_drops_volatile_fields_outside_full() {
+    let row = json!({
+        "uuid": "11111111-2222-3333-4444-555555555555", "name": "blocklist", "type": "urltable", "content": "https://x/l.txt",
+        "eval_match": "12", "eval_nomatch": "3", "current_items": "4021", "last_updated": "2026-12-19T22:00:00"
+    });
+    let api = FakeApi::new().on("firewall/alias/search_item", json!({"rows": [row], "total": 1}));
+    let (svc, _, _) = service(api);
+    let volatile = ["eval_match", "eval_nomatch", "current_items", "last_updated"];
+    let k = KindId::of("firewall.alias");
+    let page = svc.search(k, &SearchOptions::default()).await.unwrap();
+    let found = svc.api_search("firewall/alias/search_item", &SearchOptions::default(), &Map::new()).await.unwrap();
+    for r in [&page.rows[0], &found.rows[0]] {
+        assert_eq!(r["name"], json!("blocklist"));
+        for f in volatile {
+            assert!(r.get(f).is_none(), "{f} : {r}");
+        }
+    }
+    let full = svc.search(k, &SearchOptions { full: true, ..Default::default() }).await.unwrap();
+    for f in volatile {
+        assert!(full.rows[0].get(f).is_some(), "{f} gardé avec full");
+    }
+}

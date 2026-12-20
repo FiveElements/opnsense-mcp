@@ -445,3 +445,47 @@ async fn command_fields_are_refused_before_confirmation() {
     assert!(confirm.asked().is_empty());
     assert!(api.calls().iter().all(|c| c.method != "POST" || c.path.starts_with("core/backup")), "{:?}", api.paths());
 }
+
+/// Audit homelab (point 1) : l'identifiant de webhook Home Assistant d'un `HandlePath` Caddy (`/api/webhook/<id>`) ne
+/// sort par aucune lecture (get, search, api_get, api_search), ni par le diff d'un dry_run (toujours signalé, pas
+/// d'oracle d'égalité), et une valeur recopiée avec `<set>` au milieu est refusée avant tout appel.
+#[tokio::test]
+async fn caddy_webhook_path_never_leaks() {
+    const HOOK: &str = "a1B2c3D4e5F6g7H8-homeassistant";
+    let path = format!("/api/webhook/{HOOK}*");
+    let k = KindId::of("caddy.reverse_proxy.handle");
+    let api = FakeApi::new()
+        .on(
+            &format!("caddy/reverse_proxy/get_handle/{UUID}"),
+            json!({"handle": {"HandlePath": path, "description": "Home Assistant", "enabled": "1"}}),
+        )
+        .on(
+            "caddy/reverse_proxy/search_handle",
+            json!({"rows": [{"uuid": UUID, "HandlePath": path, "description": "Home Assistant"}], "total": 1}),
+        );
+    let (svc, api, _) = service(api);
+    let leaks = |v: &Value| v.to_string().contains(HOOK);
+
+    let got = svc.get(k, UUID, false).await.unwrap();
+    assert_eq!(got["HandlePath"], json!("/api/webhook/<set>*"));
+    assert!(!leaks(&svc.get(k, UUID, true).await.unwrap()));
+    let page = svc.search(k, &SearchOptions::default()).await.unwrap();
+    assert_eq!(page.rows[0]["HandlePath"], json!("/api/webhook/<set>*"));
+    assert!(!leaks(&serde_json::to_value(&page).unwrap()));
+    let raw = svc.api_get(&format!("caddy/reverse_proxy/get_handle/{UUID}"), &Map::new()).await.unwrap();
+    assert!(!leaks(&raw), "{raw}");
+    let found = svc.api_search("caddy/reverse_proxy/search_handle", &SearchOptions::default(), &Map::new()).await;
+    assert!(!leaks(&serde_json::to_value(found.unwrap()).unwrap()));
+
+    // dry_run : même valeur → changement signalé quand même, avant et après masqués
+    let same = svc.update(k, UUID, obj(json!({"HandlePath": path})), true, &yes()).await.unwrap();
+    assert_eq!(same.changes.len(), 1, "pas d'oracle d'égalité sur un identifiant masqué");
+    let other = svc.update(k, UUID, obj(json!({"HandlePath": "/api/webhook/other-id"})), true, &yes()).await.unwrap();
+    let shown = serde_json::to_string(&other.changes).unwrap();
+    assert!(!shown.contains(HOOK) && !shown.contains("other-id"), "{shown}");
+
+    // valeur lue (masquée) renvoyée telle quelle : refus, rien n'est envoyé
+    let err = svc.update(k, UUID, obj(json!({"HandlePath": "/api/webhook/<set>*"})), false, &yes()).await.unwrap_err();
+    assert!(matches!(&err, ServiceError::InvalidInput(m) if m.contains("partie masquée")), "{err}");
+    assert!(api.paths().iter().all(|p| !p.starts_with("POST caddy/reverse_proxy/set_handle")));
+}

@@ -925,4 +925,15 @@ mod tests {
         assert!(!text.contains(key), "{text}");
         assert!(text.contains("<set> invalide"), "{text}");
     }
+
+    #[test]
+    fn webhook_ids_in_errors_are_scrubbed() {
+        let hook = "a1B2c3D4e5F6g7H8-homeassistant";
+        let validations =
+            BTreeMap::from([("handle.HandlePath".to_string(), format!("/api/webhook/{hook} déjà utilisé"))]);
+        let err = ServiceError::Api(ApiError::Rejected { result: "failed".into(), validations });
+        let text = serde_json::to_string(&respond::<Value>(Err(err)).unwrap()).unwrap();
+        assert!(!text.contains(hook), "{text}");
+        assert!(text.contains("/api/webhook/<set>"), "{text}");
+    }
 }

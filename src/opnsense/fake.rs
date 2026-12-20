@@ -63,6 +63,8 @@ pub struct FakeApi {
     /// Paramètres de requête des GET (`get_query`), par appel : (chemin, paramètres).
     pub queries: Mutex<Vec<QueryCall>>,
     endpoint: Option<(String, u16)>,
+    /// Délai de réponse par chemin (OPNsense lent : lecture d'un gros journal).
+    delays: Mutex<HashMap<String, std::time::Duration>>,
 }
 
 impl FakeApi {
@@ -92,6 +94,17 @@ impl FakeApi {
         }
         self.or_on("core/backup/backups/this", json!({"items": []}))
             .or_on("core/backup/download/this", json!(MODEL_XML))
+    }
+    /// Répond après `delay` sur ce chemin (GET et POST).
+    pub fn slow(self, path: &str, delay: std::time::Duration) -> Self {
+        self.delays.lock().unwrap().insert(path.into(), delay);
+        self
+    }
+    async fn wait(&self, path: &ApiPath) {
+        let delay = self.delays.lock().unwrap().get(&path.to_string()).copied();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
     }
     /// Reprogramme une réponse sur un faux déjà partagé (simule un changement concurrent).
     pub fn set(&self, path: &str, response: Value) {
@@ -132,9 +145,11 @@ impl OpnsenseApi for FakeApi {
     }
     async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
         self.queries.lock().unwrap().push((path.to_string(), query.to_vec()));
+        self.wait(path).await;
         self.respond("GET", path, None)
     }
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        self.wait(path).await;
         self.respond("POST", path, body)
     }
     /// Sonde après un apply critique : l'API répond (`status: ok`) tant qu'aucune réponse (ou panne) n'est programmée.

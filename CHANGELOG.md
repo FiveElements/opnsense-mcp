@@ -3,7 +3,7 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
-## [0.3.0](https://github.com/FiveElements/opnsense-mcp/compare/v0.2.0...v0.3.0) (2026-12-20)
+## [0.3.0](https://github.com/FiveElements/opnsense-mcp/releases/tag/v0.3.0) (2026-12-20)
 
 Première version publiée avec un journal : cette section résume tout ce qui a été fait depuis le premier commit.
 
@@ -75,6 +75,19 @@ Première version publiée avec un journal : cette section résume tout ce qui a
   Bearer insensible à la casse, écoute sur la boucle locale seulement, réponses plafonnées, erreurs tronquées sans
   corps brut, recherches par pages de 50 (réponses > 64 Ko corrompues par OPNsense 26.7.11).
 - **Sauvegardes** : fichiers privés (ACL propriétaire seul sous Windows), rotation au mieux.
+- **Fuite d'identifiants de webhook** (audit en lecture seule) : le `HandlePath` Caddy `/api/webhook/<id>` (secret
+  partagé Home Assistant) sortait en clair. Masquage générique des URL partout où le Redactor agit (get, search,
+  api_get, api_search, diffs, config.xml, erreurs, notifications) : `user:pass@`, paramètres `token=`, `key=`,
+  `apikey=`, `secret=`, `password=`, `auth=`…, suite des chemins de webhook (Home Assistant, Discord, Slack, Teams,
+  Telegram, ntfy) ; valeur partiellement masquée toujours signalée dans un diff, écriture contenant `<set>` refusée ;
+  clé d'abonnement du firmware masquée.
+- **Alertes IDS** (`ids.alert`, `api_search ids/service/query_alerts`) : recherche bornée (pages de 50 lignes, 20 pages
+  au plus, 20 s par page puis `read_timeout`) ; l'API relit `eve.json` à chaque page et n'a pas de filtre de date.
+- **`core/firmware/info`** (> 64 Ko, corrompu par OPNsense) : vue réduite et paginée (produit, opération en cours,
+  dépôt, plugins configurés par `limit`/`offset`) sans appeler l'endpoint ; réglages webgui/SSH et fichiers `caddy.d`
+  documentés hors API.
+- **Alias du pare-feu** : champs volatils `eval_nomatch`, `current_items`, `last_updated` retirés des recherches hors
+  `full` (`search` et `api_search`).
 
 ### CI, documentation
 
