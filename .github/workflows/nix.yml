@@ -1,0 +1,31 @@
+# Flake Nix : nix flake check (paquet et cargo test, clippy, rustfmt, nixfmt, test NixOS en VM du module).
+# Pas encore un check requis par la protection de main (ci-success reste le seul) : à rendre requis une fois stable.
+name: Nix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Active aussi KVM (règle udev sur /dev/kvm, enable_kvm: true par défaut) : le test NixOS tourne en VM accélérée.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: KVM disponible
+        run: test -w /dev/kvm && nix config show | grep '^system-features'
+      - run: nix flake check -L --show-trace
+      - run: nix run . -- --version
