@@ -34,6 +34,20 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   à la relecture laisse la suppression indéterminée (OPNsense a pu la traiter après la relecture) : elle est suivie
   dans les écritures en attente, l'apply ne la prend plus pour une dérive (`refused_stale`) et aucun nouvel essai
   n'est suggéré.
+- **Types sans apply : plus d'écritures « en attente » à vie.** Les écritures des types dont l'écriture est
+  effective immédiatement (`trust.cert`, `trust.ca`, `firewall.category`, `wol`…) n'ouvrent plus de changeset
+  « aucune » que rien ne fermait : après l'écriture (unitaire ou lot réussi), pre-images (clé privée comprise) oubliées,
+  sauvegarde de référence rendue à la rotation, plus d'annonce « écritures non appliquées » dans les autres apply ni
+  d'alerte d'épinglage orphelin au redémarrage. Seuls les résidus d'un rollback de lot inachevé restent à défaire.
+- **Rollback partiel : plus de fausse dérive `refused_stale`.** Quand le rollback d'un lot recrée un objet supprimé
+  (nouvel uuid, objets rattachés compris) ou restaure un objet alors que d'autres écritures restent en attente,
+  l'empreinte de départ suit ces objets ; l'apply suivant ne les prend plus pour une dérive (removed/added). Collection
+  illisible ou objet introuvable : empreinte inchangée et avertissement (la dérive reste signalée).
+- **Rollback d'une suppression d'issue inconnue : plus de doublon.** Une relecture en échec n'est plus comptée comme
+  une absence : rien n'est recréé, la suppression reste à défaire et un nouveau rollback conclut.
+- **Modification, bascule et réglages revérifiés après la confirmation.** Comme la suppression et le lot, l'objet (ou
+  les réglages) est relu après l'accord de l'humain : modifié pendant la question, rien n'est écrit
+  (`concurrent_modification`) au lieu de réinjecter des valeurs périmées et de garder une pre-image fausse.
 - **Client HTTP : `error sending request` sur connexion keep-alive fermée.** Connexions inactives gardées 3 s au plus
   (moins que le keep-alive de la WebGUI) ; une lecture (GET, recherche paginée) dont l'envoi échoue est retentée une
   fois sur une connexion neuve. Les POST d'écriture ne sont jamais retentés.

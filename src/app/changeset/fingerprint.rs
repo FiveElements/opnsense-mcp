@@ -165,8 +165,22 @@ impl Snapshot {
             };
             map.insert(key, hash);
         }
-        let all: String = map.iter().map(|(k, h)| format!("{k}={h}\n")).collect();
-        Self { fingerprint: format!("sha256:{}", sha256_hex(all.as_bytes())), rows: map }
+        Self { fingerprint: Self::global(&map), rows: map }
+    }
+
+    fn global(rows: &BTreeMap<String, String>) -> String {
+        let all: String = rows.iter().map(|(k, h)| format!("{k}={h}\n")).collect();
+        format!("sha256:{}", sha256_hex(all.as_bytes()))
+    }
+
+    /// Remplace la ligne `old` (si donnée) par `uuid` de hachage `hash` (objet restauré ou recréé par un
+    /// rollback, état de départ retrouvé) et recalcule l'empreinte globale.
+    pub fn replace_row(&mut self, old: Option<&str>, uuid: &str, hash: String) {
+        if let Some(old) = old {
+            self.rows.remove(old);
+        }
+        self.rows.insert(uuid.to_owned(), hash);
+        self.fingerprint = Self::global(&self.rows);
     }
 }
 
@@ -306,6 +320,15 @@ mod tests {
                 ("d".to_owned(), "removed"),
             ]
         );
+    }
+
+    #[test]
+    fn replaced_row_is_the_snapshot_of_the_new_state() {
+        let mut base = snap(json!([{"uuid": "a", "v": 1}, {"uuid": "b", "v": 2}]));
+        let now = snap(json!([{"uuid": "a", "v": 1}, {"uuid": "n", "v": 2}]));
+        base.replace_row(Some("b"), "n", now.rows["n"].clone());
+        assert_eq!(base, now);
+        assert!(drift("k", &base, &now, &Expectations::default()).is_empty());
     }
 
     #[test]

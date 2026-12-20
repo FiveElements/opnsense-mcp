@@ -400,3 +400,60 @@ async fn a_failed_rollback_is_reported_with_its_counts() {
     assert_eq!(json["status"], "partial_rollback_failed");
     assert_eq!(json["not_rolled_back"], 2);
 }
+
+/// Lot en échec alors que d'autres écritures restent en attente : l'objet supprimé par le lot est recréé sous un
+/// nouvel uuid et l'empreinte de départ le suit ; l'apply suivant n'y voit aucune dérive (pas de refused_stale).
+#[tokio::test]
+async fn object_recreated_by_a_batch_rollback_is_not_drift() {
+    let (svc, api, _) = svc(model());
+    let yes = Recorder::new(Confirmation::Approved);
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "avant"})), false, &yes).await.unwrap();
+    api.fail("kea/dhcpv4/set_reservation/r2", Fault::Rejected("validation"));
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "kea.reservation", "uuid": "r3"})),
+        op(json!({"op": "update", "kind": "kea.reservation", "uuid": "r2", "item": {"description": "salon"}})),
+    ];
+    let err = svc.batch(ops, false, &yes).await.unwrap_err();
+    let ServiceError::BatchFailed { state, report, .. } = &err else { panic!("{err}") };
+    assert_eq!(*state, ChangesetState::Partial);
+    let readded = report.mutations[0].rollback.as_ref().unwrap().new_uuid.clone().unwrap();
+    assert_eq!(api.rows(res())[&readded]["hostname"], "cam");
+    let out = svc.apply(k, &yes).await.unwrap();
+    assert_eq!(out.status, "applied");
+    assert!(out.report.drift.is_empty(), "{:?}", out.report.drift);
+}
+
+/// Idem pour les objets rattachés recréés avec leur parent (alias d'une surcharge d'hôte Unbound).
+#[tokio::test]
+async fn children_recreated_by_a_batch_rollback_are_not_drift() {
+    let ho = KindId::of("unbound.host_override");
+    let ha = KindId::of("unbound.host_alias");
+    let api = ModelApi::new()
+        .collection(ho.spec())
+        .collection(ha.spec())
+        .cascade(ho.spec(), ha.spec(), "host")
+        .on("unbound/service/reconfigure", json!({"status": "ok"}))
+        .row(ho.spec(), "h1", json!({"hostname": "nas", "domain": "lan", "server": "10.0.0.5"}))
+        .row(ho.spec(), "h2", json!({"hostname": "tv", "domain": "lan", "server": "10.0.0.6"}))
+        .row(ha.spec(), "a1", json!({"host": "h1", "hostname": "files", "domain": "lan"}))
+        .row(ha.spec(), "a2", json!({"host": "h2", "hostname": "media", "domain": "lan", "description": ""}));
+    let (svc, api, _) = svc(api);
+    let yes = Recorder::new(Confirmation::Approved);
+    // Écriture en attente d'avant le lot sur la collection des alias : son empreinte est gouvernée.
+    svc.update(ha, "a2", obj(json!({"description": "avant"})), false, &yes).await.unwrap();
+    api.fail("unbound/settings/set_host_override/h2", Fault::Rejected("validation"));
+    let ops = vec![
+        op(json!({"op": "delete", "kind": "unbound.host_override", "uuid": "h1"})),
+        op(json!({"op": "update", "kind": "unbound.host_override", "uuid": "h2", "item": {"description": "x"}})),
+    ];
+    let err = svc.batch(ops, false, &yes).await.unwrap_err();
+    let ServiceError::BatchFailed { state, .. } = &err else { panic!("{err}") };
+    assert_eq!(*state, ChangesetState::Partial, "{err}");
+    let aliases = api.rows(ha.spec());
+    assert_eq!(aliases.len(), 2);
+    assert!(!aliases.contains_key("a1"), "alias recréé sous un nouvel uuid");
+    let out = svc.apply(ho, &yes).await.unwrap();
+    assert_eq!(out.status, "applied");
+    assert!(out.report.drift.is_empty(), "{:?}", out.report.drift);
+}

@@ -167,7 +167,7 @@ impl Prepared {
 /// alias). Supprimer l'alias A plus tôt dans le lot retirait A des options de l'alias B : la lecture brute de B
 /// changeait sans que B change, et le lot échouait en `concurrent_modification`. Une modification réelle (valeur
 /// d'un champ, option choisie, objet rattaché) change toujours ces valeurs : elle reste détectée.
-fn stored(v: &Value) -> Value {
+pub(super) fn stored(v: &Value) -> Value {
     fn empty_selects(v: Value) -> Value {
         match v {
             Value::Object(m) if m.is_empty() => Value::String(String::new()),
@@ -368,6 +368,8 @@ impl OpnsenseService {
                 }
             }
         }
+        // Type sans apply : écritures déjà actives, rien ne reste en attente.
+        self.settle_immediate(apply_spec, from.get(&Self::target(apply_spec)).copied().unwrap_or(0)).await;
         let (backup, reference) = saved.map_or((None, None), |(b, r)| (Some(b), Some(r)));
         let next_step = match apply_spec.apply {
             Apply::None => "aucune application nécessaire".into(),
@@ -658,6 +660,7 @@ impl OpnsenseService {
                 m.index = ranks.next();
                 report.mutations.push(m);
             }
+            report.warnings.extend(part.warnings);
             if s != ChangesetState::Partial {
                 state = s;
             }
