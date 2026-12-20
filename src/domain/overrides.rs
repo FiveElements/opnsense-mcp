@@ -149,6 +149,24 @@ pub const RELOADS_FILTER_ACTIONS: &[&str] = &[
     "wireguard/service/restart",
 ];
 
+/// Champ en écriture seule (`UpdateOnlyTextField` d'OPNsense) : relu toujours vide (`__toString` renvoie ""), et
+/// une valeur vide envoyée est ignorée (`setValue`). Une pre-image n'en contient donc jamais la valeur : un rollback
+/// ne peut ni le restaurer ni recréer l'objet s'il est requis (`required`).
+#[derive(Debug, Clone, Copy)]
+pub struct WriteOnlyField {
+    pub kind: &'static str,
+    pub field: &'static str,
+    /// `Required=Y` dans le modèle : l'objet ne peut pas être recréé sans le secret.
+    pub required: bool,
+}
+
+/// Champs en écriture seule des kinds exposés, relevés dans les modèles d'OPNsense 26.7.11 (Caddy.xml, DynDNS.xml ;
+/// les autres `UpdateOnlyTextField` des plugins ne sont pas exposés en kinds).
+pub const WRITE_ONLY_FIELDS: &[WriteOnlyField] = &[
+    WriteOnlyField { kind: "caddy.reverse_proxy.basic_auth", field: "basicauthpass", required: true },
+    WriteOnlyField { kind: "dyndns.accounts.item", field: "password", required: false },
+];
+
 /// Kinds générés retirés du registre.
 pub const DENIED_KINDS: &[&str] = &[
     // jetons d'API Telegraf : le type ne porte qu'un secret

@@ -43,19 +43,29 @@ pub(crate) struct Fetched {
 pub(crate) enum RangeError {
     Api(ApiError),
     /// Une ligne lue seule (`rowCount` = 1) dépasse encore ~64 Ko : `position` (à partir de 0) dans la recherche.
+    /// `paged` : une page précédente a respecté `rowCount` ; sinon, la réponse trop grosse peut aussi être le jeu
+    /// complet d'un endpoint qui ignore la pagination (aucune page lue ne permet de les distinguer).
     RowTooLarge {
         position: u64,
         received: usize,
+        paged: bool,
     },
 }
 
 impl RangeError {
     /// Texte de l'échec d'une ligne trop volumineuse.
-    pub fn row_too_large(position: u64, received: usize) -> String {
-        format!(
-            "ligne n° {} de plus de 64 Ko même lue seule (rowCount=1, {received} octets reçus) : OPNsense la sert corrompue, objet illisible par l'API (le réduire depuis la GUI)",
-            position + 1
-        )
+    pub fn row_too_large(position: u64, received: usize, paged: bool) -> String {
+        if paged {
+            format!(
+                "ligne n° {} de plus de 64 Ko même lue seule (rowCount=1, {received} octets reçus) : OPNsense la sert corrompue, objet illisible par l'API (le réduire depuis la GUI)",
+                position + 1
+            )
+        } else {
+            format!(
+                "réponse de plus de 64 Ko même avec rowCount=1 à partir de la ligne n° {} ({received} octets reçus) : soit cette ligne est trop grosse, soit l'endpoint ignore la pagination et renvoie tout son jeu (plus de 64 Ko) ; OPNsense la sert corrompue, illisible par l'API dans les deux cas",
+                position + 1
+            )
+        }
     }
 }
 
@@ -81,6 +91,8 @@ where
     let mut size = initial;
     let mut pos = offset;
     let mut out = Fetched::default();
+    // Une page a été lue en respectant `rowCount` : la pagination est suivie par le serveur.
+    let mut paged = false;
     let index = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     while pos < end {
         let page = pos / size;
@@ -91,7 +103,7 @@ where
         let resp = match send(Value::Object(body)).await {
             Ok(r) => r,
             Err(ApiError::Oversized { received, .. }) if size == 1 => {
-                return Err(RangeError::RowTooLarge { position: pos, received });
+                return Err(RangeError::RowTooLarge { position: pos, received, paged });
             }
             Err(ApiError::Oversized { .. }) => {
                 size = smaller(size);
@@ -112,6 +124,7 @@ where
             out.totals = vec![Some(total.unwrap_or(n).max(n))];
             return Ok(out);
         }
+        paged = true;
         out.totals.push(total);
         out.rows.extend(chunk.iter().skip(index(pos - start)).take(index(end - pos)).cloned());
         let next = start + n;
@@ -185,8 +198,8 @@ pub(crate) async fn fetch_all(
     let fetched = match fetch_range(send, &base, 0, u64::MAX).await {
         Ok(f) => f,
         Err(RangeError::Api(e)) => return Err(e.into()),
-        Err(RangeError::RowTooLarge { position, received }) => {
-            return Err(incomplete(RangeError::row_too_large(position, received)));
+        Err(RangeError::RowTooLarge { position, received, paged }) => {
+            return Err(incomplete(RangeError::row_too_large(position, received, paged)));
         }
     };
     if fetched.missing_rows {
@@ -523,7 +536,14 @@ mod tests {
         let pager = Pager { huge: Some(3), ..Pager::new(20) };
         let err = pager.range(0, u64::MAX).await.unwrap_err();
         assert!(matches!(err, RangeError::RowTooLarge { position: 3, .. }), "{err:?}");
-        assert!(RangeError::row_too_large(3, 65_536).contains("ligne n° 4"));
+        assert!(matches!(err, RangeError::RowTooLarge { paged: true, .. }), "{err:?}");
+        assert!(RangeError::row_too_large(3, 65_536, true).contains("ligne n° 4 de plus de 64 Ko"));
+        let ambiguous = RangeError::row_too_large(0, 65_536, false);
+        assert!(ambiguous.contains("ignore la pagination") && ambiguous.contains("ligne n° 1"), "{ambiguous}");
+        // Aucune page lue : ligne trop grosse ou pagination ignorée, indiscernables (message prudent).
+        let pager = Pager { huge: Some(0), ..Pager::new(20) };
+        let err = pager.range(0, u64::MAX).await.unwrap_err();
+        assert!(matches!(err, RangeError::RowTooLarge { position: 0, paged: false, .. }), "{err:?}");
     }
 
     /// Pagination ignorée par le serveur : jeu complet découpé localement, sans doublons ni pages suivantes.

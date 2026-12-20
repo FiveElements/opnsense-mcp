@@ -587,22 +587,25 @@ async fn update_confirmation_shows_before_and_after_values() {
 /// Annulation de la requête MCP pendant la question : rien n'est écrit, même avec un accord.
 #[tokio::test]
 async fn cancelled_request_has_no_effect_even_when_approved() {
-    struct Cancelled;
+    struct Cancelled(Confirmation);
     #[async_trait]
     impl Confirmer for Cancelled {
         async fn confirm(&self, _message: &str) -> Confirmation {
-            Confirmation::Approved
+            self.0.clone()
         }
         fn is_cancelled(&self) -> bool {
             true
         }
     }
-    let (svc, api, backups) = svc(model());
-    let err = svc.delete(KindId::of("kea.reservation"), "r1", &Cancelled).await.unwrap_err();
-    assert!(matches!(err, ServiceError::Cancelled), "{err}");
-    assert_eq!(err.to_json()["code"], "cancelled");
-    assert!(api.rows(res()).contains_key("r1"));
-    assert!(backups.stored.lock().unwrap().is_empty());
+    // Declined : attente de la question interrompue par l'annulation (`Cancellable` côté MCP) ; même issue.
+    for answer in [Confirmation::Approved, Confirmation::Declined] {
+        let (svc, api, backups) = svc(model());
+        let err = svc.delete(KindId::of("kea.reservation"), "r1", &Cancelled(answer)).await.unwrap_err();
+        assert!(matches!(err, ServiceError::Cancelled), "{err}");
+        assert_eq!(err.to_json()["code"], "cancelled");
+        assert!(api.rows(res()).contains_key("r1"));
+        assert!(backups.stored.lock().unwrap().is_empty());
+    }
 }
 
 /// Une écriture qui attend le verrou au-delà du délai échoue (busy) sans rien faire.
@@ -903,4 +906,89 @@ async fn toggle_rechecks_the_object_after_the_question() {
     assert_eq!(api.rows(rule.spec())["f1"]["enabled"], "1", "rien n'est basculé");
     assert!(!api.posts().iter().any(|p| p.contains("toggle")));
     assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+// ---------- secrets en écriture seule, types sans apply ----------
+
+/// Suppression d'un objet dont un secret requis est en écriture seule (Caddy basic_auth) : la question le dit ; le
+/// rollback ne tente pas une recréation vouée à l'échec, le signale, et ne laisse pas de résidu qui échouerait en
+/// boucle à chaque nouvel essai.
+#[tokio::test]
+async fn required_write_only_secret_is_never_claimed_restored() {
+    let k = KindId::of("caddy.reverse_proxy.basic_auth");
+    let api = model().collection(k.spec()).row(
+        k.spec(),
+        "b1",
+        json!({"basicauthuser": "alice", "basicauthpass": "", "description": "x"}),
+    );
+    let (svc, api, _) = svc(api);
+    let confirm = yes();
+    svc.delete(k, "b1", &confirm).await.unwrap();
+    let q = confirm.asked.lock().unwrap()[0].clone();
+    assert!(q.contains("Secret(s) en écriture seule (basicauthpass)") && q.contains("ni recréer l'objet"), "{q}");
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(out.status, "partial_rollback_failed");
+    let detail = out.report.mutations[0].rollback.as_ref().unwrap().detail.clone().unwrap();
+    assert!(detail.contains("requis mais en écriture seule") && detail.contains("à la main"), "{detail}");
+    let add = k.spec().crud_path(CrudVerb::Add).unwrap().to_string();
+    assert!(!api.posts().contains(&add), "aucune recréation tentée");
+    let again = svc.rollback_pending(k, &yes()).await.unwrap_err();
+    assert!(again.to_string().contains("aucune écriture non appliquée"), "pas d'échec en boucle : {again}");
+}
+
+/// DynDNS : le mot de passe (écriture seule) n'est jamais annoncé restauré. Mise à jour du seul secret : rien de
+/// restaurable ; avec d'autres champs : ceux-ci sont restaurés et le secret signalé ; suppression : objet recréé
+/// sans son secret, signalé (pas « défait »). Réponse perdue sur le seul secret : issue inconnue, pas « non
+/// enregistrée ».
+#[tokio::test]
+async fn optional_write_only_secret_is_reported_not_restored() {
+    let k = KindId::of("dyndns.accounts.item");
+    let api = model().collection(k.spec()).row(
+        k.spec(),
+        "d1",
+        json!({"hostnames": "h.example.org", "password": "", "description": "avant"}),
+    );
+    let (svc, api, _) = svc(api);
+    // seul le secret
+    svc.update(k, "d1", obj(json!({"password": "s3cret"})), false, &yes()).await.unwrap();
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(out.status, "partial_rollback_failed");
+    let step = out.report.mutations[0].rollback.clone().unwrap();
+    assert_eq!(step.status, changeset::RollbackStatus::RollbackFailed);
+    assert!(step.detail.unwrap().contains("non restauré(s) (password)"));
+    // secret et autre champ
+    svc.update(k, "d1", obj(json!({"password": "autre", "description": "apres"})), false, &yes()).await.unwrap();
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    let detail = out.report.mutations[0].rollback.as_ref().unwrap().detail.clone().unwrap();
+    assert!(detail.contains("autres champs restaurés") && detail.contains("à ressaisir"), "{detail}");
+    assert_eq!(api.rows(k.spec())["d1"]["description"], "avant");
+    // suppression
+    svc.delete(k, "d1", &yes()).await.unwrap();
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    let step = out.report.mutations[0].rollback.clone().unwrap();
+    assert_eq!(step.status, changeset::RollbackStatus::RollbackFailed);
+    let new_uuid = step.new_uuid.expect("objet recréé");
+    assert!(step.detail.unwrap().contains("recréé avec un nouvel uuid"));
+    assert_eq!(api.rows(k.spec())[&new_uuid]["hostnames"], "h.example.org");
+    // réponse perdue, seul le secret envoyé
+    let set = k.spec().crud_path(CrudVerb::Set).unwrap().arg(&new_uuid).unwrap().to_string();
+    api.fail(&set, Fault::Interrupted);
+    let err = svc.update(k, &new_uuid, obj(json!({"password": "x"})), false, &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+}
+
+/// Type sans apply : ni référence, ni empreinte (une collection illisible ne refuse plus l'écriture) ; une écriture
+/// d'issue inconnue dit qu'elle n'est pas gardée en attente.
+#[tokio::test]
+async fn writes_without_apply_skip_the_changeset_and_say_what_is_lost() {
+    let cat = KindId::of("firewall.category");
+    let (svc, api, _) = svc(model().collection(cat.spec()).row(cat.spec(), "c1", json!({"name": "web", "color": ""})));
+    api.fail_always(&cat.spec().search_path().unwrap().to_string(), Fault::Http(500));
+    let out = svc.update(cat, "c1", obj(json!({"color": "00ff00"})), false, &yes()).await.unwrap();
+    assert!(out.reference_backup.is_none() && out.backup.is_some(), "{out:?}");
+    // Création à réponse perdue, collection illisible : la relecture ne conclut pas.
+    api.fail(&cat.spec().crud_path(CrudVerb::Add).unwrap().to_string(), Fault::Interrupted);
+    let err = svc.create(cat, obj(json!({"name": "lan"})), false, &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+    assert!(err.to_string().contains("type sans apply") && err.to_string().contains("rollback_pending"), "{err}");
 }

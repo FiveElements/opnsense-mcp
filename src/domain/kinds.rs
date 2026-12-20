@@ -374,6 +374,17 @@ impl KindSpec {
         }
     }
 
+    /// Champs en écriture seule du type ([`overrides::WRITE_ONLY_FIELDS`]) : jamais relisibles, donc jamais restaurés
+    /// par un rollback.
+    pub fn write_only_fields(&self) -> impl Iterator<Item = &'static overrides::WriteOnlyField> + '_ {
+        overrides::WRITE_ONLY_FIELDS.iter().filter(move |w| w.kind == self.id)
+    }
+
+    /// `field` (nom pointé) est-il en écriture seule ?
+    pub fn is_write_only(&self, field: &str) -> bool {
+        self.write_only_fields().any(|w| w.field == field)
+    }
+
     /// Séparateur de liste du champ `field` (virgule par défaut).
     pub fn separator(&self, field: &str) -> &str {
         self.list_separators.iter().find(|(f, _)| f == field).map_or(",", |(_, s)| s.as_str())
@@ -1109,6 +1120,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Chaque champ en écriture seule désigne un kind exposé (pas de faute de frappe qui ferait passer le secret pour
+    /// restauré).
+    #[test]
+    fn write_only_fields_name_existing_kinds() {
+        for w in overrides::WRITE_ONLY_FIELDS {
+            let spec = KindId::parse(w.kind).unwrap_or_else(|| panic!("{} : kind inconnu", w.kind)).spec();
+            assert!(spec.is_write_only(w.field), "{}", w.kind);
+        }
+        assert!(!KindId::of("kea.reservation").spec().is_write_only("password"));
     }
 
     /// Applies qui rechargent pf (vérifié dans le source d'OPNsense 26.7.11) : critiques, contrôle anti-lockout.

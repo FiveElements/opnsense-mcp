@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     CascadeChild, Mutation, Preimage, RollbackStatus, RollbackStep, WriteAction,
-    verify::{Verified, fetch_raw, verify_toggle, verify_update},
+    verify::{Verified, WRITE_ONLY_UNVERIFIABLE, fetch_raw, verify_toggle, verify_update},
 };
 use crate::{
     domain::{
@@ -131,6 +131,43 @@ fn form_values(map: &Map<String, Value>, prefix: &str, seps: item::Separators<'_
         .collect()
 }
 
+/// Secrets en écriture seule ([`KindSpec::write_only_fields`]) écrits (valeur non vide) par les mises à jour du
+/// groupe : la pre-image ne les contient jamais (relus vides) et une valeur vide renvoyée est ignorée par OPNsense ;
+/// un rollback ne peut donc pas les restaurer.
+fn lost_secrets(spec: &'static KindSpec, group: &[&Mutation]) -> Vec<&'static str> {
+    spec.write_only_fields()
+        .filter(|w| {
+            group.iter().any(|m| {
+                m.sent
+                    .as_ref()
+                    .and_then(|s| item::field(s.value(), w.field))
+                    .is_some_and(|v| !item::as_text(v).is_empty())
+            })
+        })
+        .map(|w| w.field)
+        .collect()
+}
+
+/// Le groupe n'a écrit que des secrets en écriture seule : rien de restaurable.
+fn only_secrets_sent(spec: &'static KindSpec, group: &[&Mutation]) -> bool {
+    group.iter().all(|m| match (m.action, m.sent.as_ref().map(Preimage::value)) {
+        (WriteAction::Update, Some(Value::Object(sent))) => {
+            let mut leaves = Vec::new();
+            item::leaves(sent, "", &mut leaves);
+            leaves.iter().all(|(k, _)| spec.is_write_only(k))
+        }
+        _ => false,
+    })
+}
+
+/// Secret non restauré : dit explicitement, jamais annoncé comme défait.
+fn secrets_note(fields: &[&str]) -> String {
+    format!(
+        "secret(s) en écriture seule non restauré(s) ({}) : illisible(s) par l'API, à ressaisir à la main",
+        fields.join(", ")
+    )
+}
+
 /// Pre-image à restaurer d'un objet modifié plusieurs fois : la première (objet complet) ; pour un kind « settings »
 /// (pre-images partielles, champs modifiés seulement), la plus ancienne valeur de chaque champ.
 fn first_preimage(group: &[&Mutation]) -> Option<Value> {
@@ -180,6 +217,8 @@ pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group
             let Some(pre) = first_preimage(group) else {
                 return failed("pre-image absente : rien à rejouer".into(), keep());
             };
+            // Pas de résidu pour un secret perdu : un nouveau rollback ne saurait pas mieux le restaurer.
+            let lost = lost_secrets(spec, group);
             if last.action == WriteAction::Delete {
                 // Supprimé (avec certitude, ou encore absent) : recréé depuis l'état d'avant la première modification.
                 // Suppression d'issue inconnue et relecture en échec : l'objet est peut-être encore là, rien n'est
@@ -195,6 +234,8 @@ pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group
                 if !still_there {
                     return recreate(api, redactor, spec, &uuid, &pre, last, keep()).await;
                 }
+            } else if !lost.is_empty() && only_secrets_sent(spec, group) {
+                return failed(secrets_note(&lost), vec![]);
             } else if let Some(why) = changed_since(api, spec, &uuid, last).await {
                 return failed(format!("non restauré : {why}"), keep());
             }
@@ -203,7 +244,8 @@ pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group
                 Err(e) => return err("restauration", e, keep()),
             };
             match api.post(&p, Some(&write_body(spec, &pre, &[]))).await {
-                Ok(_) => ok(None, None),
+                Ok(_) if lost.is_empty() => ok(None, None),
+                Ok(_) => failed(format!("autres champs restaurés ; {}", secrets_note(&lost)), vec![]),
                 Err(e) => err("restauration de l'ancienne valeur", e, keep()),
             }
         }
@@ -236,8 +278,10 @@ async fn changed_since(api: &dyn OpnsenseApi, spec: &'static KindSpec, uuid: &st
         _ => return None,
     };
     match verified {
-        // Nos valeurs sont en place (ou l'écriture n'a pas eu lieu) : restaurer ne perd rien.
+        // Nos valeurs sont en place (ou l'écriture n'a pas eu lieu) : restaurer ne perd rien. Seul un secret en écriture
+        // seule envoyé : rien de relisible à comparer, les autres champs sont restaurés (secret signalé à part).
         Verified::Applied(_) | Verified::NotApplied => None,
+        Verified::Unknown(detail) if detail == WRITE_ONLY_UNVERIFIABLE => None,
         Verified::Unknown(detail) => Some(format!(
             "l'objet a changé depuis notre écriture (modification d'un tiers ?) : {detail} ; vérifier et corriger à la main"
         )),
@@ -275,6 +319,20 @@ async fn recreate(
     delete: &Mutation,
     keep: Vec<Mutation>,
 ) -> Undo {
+    let secrets: Vec<&'static str> = spec.write_only_fields().map(|w| w.field).collect();
+    // Secret requis et en écriture seule : la recréation échouerait en validation à chaque essai. Aucun résidu (pas
+    // d'échec en boucle) : la suppression reste dans config.xml, dit explicitement.
+    if delete.recreated.is_none()
+        && let Some(w) = spec.write_only_fields().find(|w| w.required)
+    {
+        return failed(
+            format!(
+                "non recréé : le secret {} est requis mais en écriture seule (illisible par l'API, absent de la pre-image) ; recréer l'objet à la main (GUI, valeurs dans la sauvegarde de référence), la suppression reste dans config.xml et n'est plus suivie par le rollback",
+                w.field
+            ),
+            vec![],
+        );
+    }
     let new_uuid = match &delete.recreated {
         Some(n) => n.clone(),
         None => {
@@ -299,8 +357,13 @@ async fn recreate(
     };
     let (failures, remaining, mut renamed) = readd_children(api, redactor, &delete.cascade, &new_uuid).await;
     renamed.insert(0, Renamed { spec, old: old_uuid.to_owned(), new: new_uuid.clone() });
+    let secret = if secrets.is_empty() { String::new() } else { format!(" ; {}", secrets_note(&secrets)) };
     if failures.is_empty() {
-        let mut done = ok(Some(format!("recréé avec un nouvel uuid (ancien : {old_uuid})")), Some(new_uuid));
+        let mut done = ok(Some(format!("recréé avec un nouvel uuid (ancien : {old_uuid}){secret}")), Some(new_uuid));
+        if !secrets.is_empty() {
+            // Objet recréé sans son secret : pas « défait ».
+            done.step.status = RollbackStatus::RollbackFailed;
+        }
         done.renamed = renamed;
         return done;
     }
@@ -314,7 +377,7 @@ async fn recreate(
     Undo {
         step: RollbackStep {
             status: RollbackStatus::RollbackFailed,
-            detail: Some(format!("objet recréé, mais : {}", failures.join(" ; "))),
+            detail: Some(format!("objet recréé, mais : {}{secret}", failures.join(" ; "))),
             new_uuid: Some(new_uuid),
         },
         residual: vec![residual],

@@ -65,6 +65,10 @@ async fn reread(api: &dyn OpnsenseApi, spec: &'static KindSpec, uuid: &str) -> R
     }
 }
 
+/// Seuls des champs en écriture seule ont été envoyés : rien de relisible ne dit si l'écriture a eu lieu.
+pub(crate) const WRITE_ONLY_UNVERIFIABLE: &str =
+    "seuls des secrets en écriture seule ont été envoyés : illisibles par l'API, l'écriture ne peut pas être vérifiée";
+
 /// `set_*` : les champs envoyés ont-ils la valeur envoyée, ou encore celle d'avant ?
 pub(crate) async fn verify_update(
     api: &dyn OpnsenseApi,
@@ -78,9 +82,15 @@ pub(crate) async fn verify_update(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    // Feuilles envoyées (noms pointés dans les conteneurs : `option_data.routers`, `destination.port`).
+    // Feuilles envoyées (noms pointés dans les conteneurs : `option_data.routers`, `destination.port`), hors champs
+    // en écriture seule : toujours relus vides, ils feraient conclure « non enregistrée » à tort.
     let mut leaves = Vec::new();
     item::leaves(sent, "", &mut leaves);
+    let sent_any = !leaves.is_empty();
+    leaves.retain(|(k, _)| !spec.is_write_only(k));
+    if sent_any && leaves.is_empty() {
+        return Verified::Unknown(WRITE_ONLY_UNVERIFIABLE.into());
+    }
     if leaves.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec.separator(k))) {
         Verified::Applied(None)
     } else if leaves.iter().all(|(k, _)| same(item::field(&now, k), item::field(&before, k), spec.separator(k))) {
@@ -161,7 +171,7 @@ pub(crate) async fn verify_create(
     let ours = |r: &Value| {
         let flat = item::flatten_with(r, &|f| spec.separator(f));
         let comparable: Vec<&(String, &Value)> =
-            leaves.iter().filter(|(k, _)| item::field(&flat, k).is_some()).collect();
+            leaves.iter().filter(|(k, _)| !spec.is_write_only(k) && item::field(&flat, k).is_some()).collect();
         !comparable.is_empty()
             && comparable.iter().all(|(k, v)| same(item::field(&flat, k), Some(v), spec.separator(k)))
     };

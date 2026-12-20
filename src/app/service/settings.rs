@@ -198,11 +198,11 @@ impl OpnsenseService {
             cascade: vec![],
             shown: format!("modifier {} : {}", spec.id, super::changes_line(&base.changes)),
         };
-        let (backup, reference) = self.pre_write(spec).await?;
+        let (backup, reference) = self.pre_write_unit(spec).await?;
         let done = self.commit_unit(op).await?;
         Ok(WriteOutcome {
             backup: Some(backup),
-            reference_backup: Some(reference),
+            reference_backup: reference,
             response: done.response,
             warnings: done.warnings,
             next_step: Self::next_step(spec),
