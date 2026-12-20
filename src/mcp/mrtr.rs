@@ -29,7 +29,7 @@ use rmcp::{
     handler::server::{common::FromContextPart, tool::ToolCallContext},
     model::{
         CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams, InputRequest, InputRequests,
-        InputRequiredResult, InputResponses, ProtocolVersion, RequestStateCodec, SealOptions,
+        InputRequiredResult, InputResponses, ProtocolVersion, RequestStateCodec, RequestStateError, SealOptions,
     },
     service::RequestContext,
 };
@@ -53,13 +53,33 @@ struct Sealed {
     n: String,
 }
 
-/// Pourquoi un `requestState` rejoué est refusé (diagnostic interne uniquement : le client ne voit qu'une nouvelle question).
+/// Pourquoi un `requestState` rejoué est refusé : journalisé, et expliqué à l'humain en tête de la question reposée.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// Falsifié, expiré, malformé ou émis pour une autre opération.
+    /// Délai de validité dépassé (accord donné trop tard).
+    Expired,
+    /// Falsifié, malformé ou émis pour une autre opération (arguments ou question différents).
     Invalid,
     /// Déjà utilisé.
     Replayed,
+}
+
+impl Refusal {
+    fn of(e: &RequestStateError) -> Self {
+        if matches!(e, RequestStateError::Expired) { Refusal::Expired } else { Refusal::Invalid }
+    }
+
+    /// Explication placée avant la question reposée : l'humain sait pourquoi on lui redemande son accord.
+    fn notice(&self) -> String {
+        match self {
+            Refusal::Expired => format!(
+                "Votre accord précédent est arrivé après le délai de {} s : rien n'a été exécuté, la question est reposée. ",
+                CONFIRMATION_TTL.as_secs()
+            ),
+            Refusal::Invalid => "Votre réponse précédente ne correspond plus à cette question (la situation ou l'opération a changé depuis) : rien n'a été exécuté, relire la question. ".into(),
+            Refusal::Replayed => "Cet accord a déjà servi une fois : rien de plus n'a été exécuté, la question est reposée. ".into(),
+        }
+    }
 }
 
 /// Clé de signature du processus et registre des accords déjà consommés (partagés par toutes les sessions).
@@ -106,7 +126,7 @@ impl ConfirmationLedger {
     pub fn redeem(&self, state: &str, binding: &[u8]) -> Result<(), Refusal> {
         let sealed: Sealed = self.codec.open_json_with(state, binding).map_err(|e| {
             tracing::debug!(error = %e, "requestState de confirmation refusé");
-            Refusal::Invalid
+            Refusal::of(&e)
         })?;
         let now = Instant::now();
         let mut redeemed = self.redeemed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -225,20 +245,25 @@ impl MrtrConfirmer<'_> {
 impl Confirmer for MrtrConfirmer<'_> {
     async fn confirm(&self, message: &str) -> Confirmation {
         let bound = binding(self.tool, self.args, message);
+        let mut notice = String::new();
         if let (Some(state), Some(responses)) = (self.request_state, self.input_responses)
             && !self.replay_used.swap(true, Ordering::SeqCst)
         {
             match self.ledger.redeem(state, &bound) {
                 Ok(()) => return decision(responses.get(INPUT_KEY)),
                 // warn : un jeton falsifié, expiré, rejoué ou lié à une autre question est une tentative à signaler.
-                Err(refusal) => tracing::warn!(
-                    tool = self.tool,
-                    ?refusal,
-                    "requestState de confirmation refusé : nouvelle question"
-                ),
+                Err(refusal) => {
+                    tracing::warn!(
+                        tool = self.tool,
+                        ?refusal,
+                        "requestState de confirmation refusé : nouvelle question"
+                    );
+                    notice = refusal.notice();
+                }
             }
         }
-        let request = match confirmation_request(message) {
+        // Le nouveau jeton reste lié au message de l'opération seul : l'explication ne change pas l'accord demandé.
+        let request = match confirmation_request(&format!("{notice}{message}")) {
             Ok(r) => r,
             Err(e) => return Confirmation::Unavailable(format!("formulaire de confirmation invalide ({e})")),
         };
@@ -388,6 +413,40 @@ mod tests {
         assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}}}))));
         assert!(declares_form_elicitation(&caps(json!({"elicitation": {"form": {}, "url": {}}}))));
         assert!(!declares_form_elicitation(&caps(json!({"elicitation": {"url": {}}}))));
+    }
+
+    #[test]
+    fn an_expired_state_is_told_apart_and_explained() {
+        assert_eq!(Refusal::of(&RequestStateError::Expired), Refusal::Expired);
+        assert!(Refusal::Expired.notice().contains("120 s"));
+        for r in [Refusal::Expired, Refusal::Invalid, Refusal::Replayed] {
+            assert!(r.notice().contains("rien"), "{r:?}");
+        }
+    }
+
+    /// Accord refusé (autre question) : la question reposée dit pourquoi, et son nouveau jeton vaut pour la question.
+    #[tokio::test]
+    async fn a_refused_state_asks_again_with_an_explanation() {
+        let ledger = ConfirmationLedger::new();
+        let stale = ledger.issue(&binding("delete", "{}", "Supprimer u1 (ancienne version) ?"));
+        let responses = InputResponses::from([(INPUT_KEY.to_owned(), serde_json::json!({"action": "accept"}))]);
+        let confirmer = MrtrConfirmer {
+            ledger: &ledger,
+            tool: "delete",
+            args: "{}",
+            request_state: Some(&stale),
+            input_responses: Some(&responses),
+            replay_used: AtomicBool::new(false),
+            pending: Mutex::new(None),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        assert!(matches!(confirmer.confirm("Supprimer u1 ?").await, Confirmation::Deferred));
+        let pending = confirmer.take_pending().unwrap_or_else(|| panic!("question attendue"));
+        let v = serde_json::to_value(&pending).unwrap_or_default();
+        let text = v.to_string();
+        assert!(text.contains("ne correspond plus") && text.contains("Supprimer u1 ?"), "{text}");
+        let state = v["requestState"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(ledger.redeem(&state, &binding("delete", "{}", "Supprimer u1 ?")), Ok(()));
     }
 
     #[test]

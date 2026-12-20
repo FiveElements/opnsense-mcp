@@ -14,13 +14,20 @@ const MESSAGE_FIELDS: &[&str] = &["status_msg", "message", "errorMessage", "erro
 pub fn check(value: &Value) -> Result<(), ApiError> {
     let Some(obj) = value.as_object() else { return Ok(()) };
 
-    let validations = obj.get("validations").map(flatten_validations).unwrap_or_default();
+    let mut validations = obj.get("validations").map(flatten_validations).unwrap_or_default();
     let result = obj.get("result").and_then(Value::as_str).map(str::to_ascii_lowercase);
     let status = obj.get("status").and_then(Value::as_str).map(str::to_ascii_lowercase);
 
     // `service_not_enabled` : refus de ZeroTier (toggle, delete) quand le service est désactivé, rien n'est modifié.
     let failed_result = matches!(result.as_deref(), Some("failed" | "error" | "service_not_enabled"));
     let failed_status = matches!(status.as_deref(), Some("failed"));
+    // ZeroTier (`NetworkController::setAction`) remplit `validation` au singulier et laisse `validations` vide. Lu
+    // seulement sur un échec déclaré : `validation` est aussi le nom d'un modèle (enveloppe du get ACME).
+    if failed_result || failed_status {
+        for (k, v) in obj.get("validation").map(flatten_validations).unwrap_or_default() {
+            validations.entry(k).or_insert(v);
+        }
+    }
 
     if failed_result || failed_status || !validations.is_empty() {
         let mut validations = validations;
@@ -137,6 +144,20 @@ mod tests {
         assert!(err.to_string().contains("template error"));
         // pas de message parasite sur un succès
         assert!(check(&json!({"result": "saved", "message": "ok"})).is_ok());
+    }
+
+    #[test]
+    fn singular_validation_is_read_too() {
+        let resp = json!({
+            "result": "failed",
+            "validations": [],
+            "validation": {"network.networkId": "Network ID must be 16 hexadecimal characters"}
+        });
+        let ApiError::Rejected { validations, .. } = check(&resp).unwrap_err() else { panic!("refus attendu") };
+        assert_eq!(validations["network.networkId"], "Network ID must be 16 hexadecimal characters");
+        // sans échec déclaré, `validation` est une enveloppe de modèle (get ACME), pas une erreur
+        assert!(check(&json!({"validation": {"name": "dns", "enabled": "1"}})).is_ok());
+        assert!(check(&json!({"result": "saved", "validation": {"x": "y"}})).is_ok());
     }
 
     #[test]

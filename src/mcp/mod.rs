@@ -10,6 +10,7 @@ mod resources;
 mod server;
 mod skills;
 mod tasks;
+mod unwind;
 
 pub use confirm::PeerConfirmer;
 pub use server::OpnsenseMcp;

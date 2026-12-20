@@ -421,13 +421,18 @@ impl Catalog {
         {
             return Err(refusal);
         }
-        // GET d'une recherche : la phrase partirait telle quelle vers `searchBase`, qui cherche aussi dans les champs
-        // secrets du modèle (oracle par sous-chaînes) ; `api_search` et `search` l'appliquent après masquage.
-        if query.get("searchPhrase").is_some_and(|v| v.as_str() != Some(""))
-            && super::kinds::controller_has_secrets(module, controller)
-        {
+        // GET d'une recherche : `searchRecordsetBase` (journaux, baux, sessions, règles…) ne lit la phrase que dans le
+        // POST, elle serait ignorée et le jeu complet présenté comme filtré ; pour un contrôleur à secrets, `searchBase`
+        // la chercherait aussi dans les champs secrets (oracle par sous-chaînes). `api_search` et `search` l'appliquent
+        // en POST, ou localement après masquage.
+        if query.get("searchPhrase").is_some_and(|v| v.as_str() != Some("")) {
+            let secrets = if super::kinds::controller_has_secrets(module, controller) {
+                " ; ici elle porterait aussi sur les champs secrets du modèle et permettrait de les deviner"
+            } else {
+                ""
+            };
             return Err(format!(
-                "{module}/{controller} : searchPhrase refusée dans api_get (la recherche d'OPNsense porterait aussi sur les champs secrets du modèle et permettrait de les deviner) ; utiliser api_search ou search, qui appliquent la phrase localement après masquage"
+                "{module}/{controller} : searchPhrase refusée dans api_get (en GET, la plupart des recherches d'OPNsense l'ignorent et renverraient des lignes non filtrées{secrets}) ; utiliser api_search ou search, qui appliquent la phrase en POST ou localement après masquage"
             ));
         }
         let mut out = std::collections::BTreeMap::new();
@@ -768,8 +773,9 @@ mod tests {
         let q = |v: serde_json::Value| v.as_object().unwrap().clone();
         assert!(Catalog::check_query("auth", "user", "search", &q(serde_json::json!({"searchPhrase": "JB"}))).is_err());
         assert!(Catalog::check_query("auth", "user", "search", &q(serde_json::json!({"current": 2}))).is_ok());
-        assert!(
-            Catalog::check_query("auth", "group", "search", &q(serde_json::json!({"searchPhrase": "adm"}))).is_ok()
-        );
+        // B1 : toute phrase est refusée en GET (ignorée par `searchRecordsetBase`) ; api_search l'applique
+        let err = Catalog::check_query("auth", "group", "search", &q(serde_json::json!({"searchPhrase": "adm"})))
+            .unwrap_err();
+        assert!(err.contains("api_search"), "{err}");
     }
 }

@@ -314,7 +314,7 @@ pub const OVERRIDES: &[Override] = &[
         // toggle et delete font join/leave immédiatement (pas d'apply)
         critical_writes: Some(true),
         notes: &[
-            "pas d'apply : toggle et delete rejoignent ou quittent le réseau immédiatement (toggle = bascule seule)",
+            "pas d'apply : seuls toggle et delete rejoignent ou quittent le réseau (join/leave immédiats, toggle = bascule seule) ; create et update n'enregistrent que la configuration : create avec enabled=1 ne rejoint pas le réseau, un networkId modifié sur un réseau actif laisse l'ancien rejoint (désactiver puis réactiver par toggle)",
             "add ne renvoie pas d'uuid : le relire par search ; service ZeroTier désactivé → result=service_not_enabled",
         ],
         ..Override::new("zerotier.network.network")

@@ -885,3 +885,46 @@ async fn filter_reloading_action_reports_an_unreachable_api() {
     assert!(out.next_step.contains("API injoignable") && out.next_step.contains("sauvegarde"), "{}", out.next_step);
     assert!(out.backup.is_some());
 }
+
+/// B2 : action qui recharge pf dont la réponse est perdue, puis API injoignable : code propre, `indeterminate` gardé.
+#[tokio::test]
+async fn failed_filter_reloading_action_with_unreachable_api_stays_indeterminate() {
+    let api = Arc::new(
+        lockout_api(vec![], vec![])
+            .with_defaults()
+            .on("core/backup/download/this", json!(XML))
+            .on_fault("tor/service/start", crate::opnsense::fake::Fault::Interrupted)
+            .on_fault("core/system/status", crate::opnsense::fake::Fault::Connect),
+    );
+    let svc = OpnsenseService::new(
+        api.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let err = svc.action("tor/service/start", None, false, &yes()).await.unwrap_err();
+    let v = err.to_json();
+    assert_eq!((v["code"].clone(), v["indeterminate"].clone()), (json!("api_unreachable"), json!(true)), "{v}");
+    assert!(v["restore"].as_str().unwrap_or_default().contains("sauvegarde"), "{v}");
+}
+
+/// M1 : configuration générée renvoyée par une action (running-config FRR) : secrets masqués, humain prévenu.
+#[tokio::test]
+async fn generated_config_returned_by_an_action_is_redacted() {
+    let model = Arc::new(ModelApi::new().on(
+        "quagga/diagnostics/generalrunningconfig",
+        json!({"response": "router bgp 65000\n neighbor 192.0.2.2 password S3cr3tBgp\n neighbor 192.0.2.2 remote-as 65001\n"}),
+    ));
+    let svc = OpnsenseService::new(
+        model,
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let human = yes();
+    let out = svc.action("quagga/diagnostics/generalrunningconfig", None, false, &human).await.unwrap();
+    let text = out.response.to_string();
+    assert!(
+        !text.contains("S3cr3tBgp") && text.contains("password <set>") && text.contains("remote-as 65001"),
+        "{text}"
+    );
+    assert!(human.asked()[0].contains("mots de passe et clés y sont masqués"), "{:?}", human.asked());
+}

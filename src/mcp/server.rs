@@ -20,7 +20,7 @@ use super::{
     lifecycle::{InFlight, TaskOwners, session_of},
     metadata,
     mrtr::{ConfirmationLedger, Gate, ToolRound, tool_result},
-    prompts, resources, skills, tasks,
+    prompts, resources, skills, tasks, unwind,
 };
 use crate::{
     app::{
@@ -244,7 +244,8 @@ pub struct ApiGetArgs {
     #[schemars(length(min = 1, max = 512))]
     pub path: String,
     /// Paramètres de requête (liste blanche) : limit (1 à 500 ; 50 par défaut sur les journaux) et offset partout ;
-    /// current, rowCount (50 au plus, défaut) et searchPhrase sur les search*/query* ; digest sur diagnostics/firewall/log
+    /// current et rowCount (50 au plus, défaut) sur les search*/query* (searchPhrase : utiliser api_search) ; digest sur
+    /// diagnostics/firewall/log
     pub query: Option<JsonObject>,
 }
 
@@ -537,7 +538,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Lot de 1 à 50 écritures (create, update, delete, toggle) d'une même cible d'apply, confirmé UNE seule fois par l'utilisateur humain quand une opération l'exige (élicitation, MRTR ou tâche selon le client ; l'agent ne peut pas confirmer à sa place) : la question liste chaque opération (valeurs avant → après en entier, secrets masqués) et l'empreinte du contenu exact. Mêmes contrôles que les outils unitaires ; opérations exécutées dans l'ordre donné, jamais réordonnées : pour des suppressions, mettre les référents (règles, NAT, alias qui en citent un autre) AVANT les objets référencés ; pour des créations, l'inverse. Chaque objet est relu avant son écriture (seule une modification de ses valeurs l'arrête, pas l'option disparue d'un objet supprimé plus tôt) ; sauvegarde avant la première écriture ; si une opération échoue, les écritures du lot déjà faites sont défaites en ordre inverse (batch_failed : written, rolled_back, not_rolled_back, mutations[] dans l'ordre d'exécution avec index et rollback). dry_run=true : prévisualisation. Actif après un seul apply (confirmé à part).",
+        description = "Lot de 1 à 50 écritures (create, update, delete, toggle) d'une même cible d'apply, confirmé UNE seule fois par l'utilisateur humain quand une opération l'exige (élicitation, MRTR ou tâche selon le client ; l'agent ne peut pas confirmer à sa place) : la question liste chaque opération (valeurs avant → après en entier, secrets masqués) et l'empreinte du contenu exact. Mêmes contrôles que les outils unitaires ; opérations exécutées dans l'ordre donné, jamais réordonnées : pour des suppressions, mettre les référents (règles, NAT, alias qui en citent un autre) AVANT les objets référencés ; pour des créations, l'inverse. Chaque objet est relu avant son écriture (seule une modification de ses valeurs l'arrête, pas l'option disparue d'un objet supprimé plus tôt) ; sauvegarde avant la première écriture ; si une opération échoue, les écritures du lot déjà faites sont défaites en ordre inverse (batch_failed : written, rolled_back, not_rolled_back, mutations[] dans l'ordre d'exécution avec index et rollback). dry_run=true : prévisualisation. Progression notifiée par écriture ; en tâche (SEP-2663) si le client la déclare. Actif après un seul apply (confirmé à part).",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn batch(
@@ -556,9 +557,20 @@ impl OpnsenseMcp {
                 return r.map(Into::into);
             }
         }
+        // Observateur pris sur la requête d'origine : une notification de progression par écriture du lot.
+        let observer = self.observer(&round.ctx);
+        if !a.dry_run {
+            let (svc, ops, obs) = (self.svc.clone(), a.ops.clone(), self.observer(&round.ctx));
+            let op: tasks::TaskOperation = Box::new(move |c| {
+                Box::pin(async move { tool_result(svc.batch_observed(ops, false, c.as_ref(), &obs).await) })
+            });
+            if let Some(task) = self.as_task(&round, &format!("batch ({} opérations)", a.ops.len()), op) {
+                return Ok(task);
+            }
+        }
         let _busy = self.inflight.enter();
         let gate = self.gate(&round);
-        self.disclose(gate.respond(self.svc.batch(a.ops, a.dry_run, gate.confirmer()).await))
+        self.disclose(gate.respond(self.svc.batch_observed(a.ops, a.dry_run, gate.confirmer(), &observer).await))
     }
 
     #[tool(
@@ -687,7 +699,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Lecture générique (GET) d'un endpoint du catalogue jugé sans effet de bord (get*/search*/list*/status*/show*…). Paramètres dans query (liste blanche : limit, offset ; current/rowCount/searchPhrase des recherches, pages de 50 ; journaux limités à 50 lignes par défaut), jamais de « ? » dans path. Réponse > 64 Ko : corrompue par OPNsense, paginer ou utiliser api_search. Sauvegardes et générateurs de clés exclus ; secrets masqués.",
+        description = "Lecture générique (GET) d'un endpoint du catalogue jugé sans effet de bord (get*/search*/list*/status*/show*…). Paramètres dans query (liste blanche : limit, offset ; current/rowCount des recherches, pages de 50 ; journaux limités à 50 lignes par défaut ; searchPhrase refusée, ignorée en GET par OPNsense : api_search), jamais de « ? » dans path. Réponse > 64 Ko : corrompue par OPNsense, paginer ou utiliser api_search. Sauvegardes et générateurs de clés exclus ; secrets masqués.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn api_get(&self, Parameters(a): Parameters<ApiGetArgs>) -> Result<CallToolResult, McpError> {
@@ -850,6 +862,23 @@ impl ServerHandler for OpnsenseMcp {
         std::borrow::Cow::Borrowed(SUPPORTED_VERSIONS)
     }
 
+    /// Appel d'outil protégé contre les panics (bogue) : le client reçoit toujours une réponse, une erreur d'outil
+    /// générique (`interrupted`, `indeterminate` pour un outil qui écrit), jamais le message du panic (journalisé).
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let name = request.name.to_string();
+        let read_only =
+            self.get_tool(&name).and_then(|t| t.annotations).and_then(|a| a.read_only_hint).unwrap_or(false);
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        match unwind::catch_unwind(self.tool_router.call(call)).await {
+            Ok(response) => response,
+            Err(panic) => Ok(unwind::interrupted(&name, &panic, read_only).into()),
+        }
+    }
+
     async fn get_task(
         &self,
         request: GetTaskParams,
@@ -953,16 +982,31 @@ impl ServerHandler for OpnsenseMcp {
         }
         match resources::read(&self.svc, &uri).await {
             None => Err(McpError::resource_not_found("resource inconnue", Some(json!({ "uri": uri })))),
-            Some(Err(e)) => {
-                let e = scrub(e);
-                Err(McpError::internal_error(e.to_string(), Some(e.to_json())))
-            }
+            Some(Err(e)) => Err(resource_error(&uri, scrub(e))),
             Some(Ok(v)) => {
                 let text = serde_json::to_string(&v).map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type("application/json")])
                     .into())
             }
         }
+    }
+}
+
+/// Échec de lecture d'une resource : erreur JSON-RPC explicite (`data` : objet d'erreur de lecture avec son `code`).
+/// Module absent (plugin non installé) : resource introuvable (-32002) ; paramètre refusé : -32602 ; échec d'OPNsense
+/// ou délai dépassé : -32603 avec le message et le code de l'erreur (jamais `indeterminate` : une lecture n'écrit rien).
+fn resource_error(uri: &str, e: ServiceError) -> McpError {
+    let mut data = e.to_read_json();
+    if let Some(o) = data.as_object_mut() {
+        o.insert("uri".into(), json!(uri));
+    }
+    let message = format!("{uri} : {}", data["error"].as_str().map_or_else(|| e.to_string(), str::to_owned));
+    match e {
+        ServiceError::ModuleMissing { .. } | ServiceError::NotFound { .. } => {
+            McpError::resource_not_found(message, Some(data))
+        }
+        ServiceError::InvalidInput(_) => McpError::invalid_params(message, Some(data)),
+        _ => McpError::internal_error(message, Some(data)),
     }
 }
 
@@ -982,6 +1026,29 @@ mod tests {
         let text = serde_json::to_string(&out).unwrap();
         assert!(!text.contains(key), "{text}");
         assert!(text.contains("<set> invalide"), "{text}");
+    }
+
+    #[test]
+    fn resource_errors_are_explicit() {
+        let missing =
+            ServiceError::ModuleMissing { kind: "wireguard.client", module: "wireguard", package: "x".into() };
+        let e = resource_error("opnsense://status/wireguard", missing);
+        assert_eq!(e.code, ErrorCode::RESOURCE_NOT_FOUND);
+        let data = e.data.clone().unwrap_or_default();
+        assert_eq!(
+            (data["code"].clone(), data["uri"].clone()),
+            (json!("module_missing"), json!("opnsense://status/wireguard"))
+        );
+        assert!(e.message.contains("opnsense://status/wireguard") && e.message.contains("HTTP 404"), "{}", e.message);
+        let slow = ServiceError::ReadTimeout { path: "kea/leases".into(), secs: 30, hint: "réessayer" };
+        let e = resource_error("opnsense://kea/leases", slow);
+        assert_eq!(e.code, ErrorCode::INTERNAL_ERROR);
+        let data = e.data.unwrap_or_default();
+        assert_eq!(data["code"], "read_timeout");
+        assert!(data.get("indeterminate").is_none());
+        let lost = ServiceError::Api(ApiError::Interrupted("délai".into()));
+        let data = resource_error("opnsense://status/system", lost).data.unwrap_or_default();
+        assert!(data.get("indeterminate").is_none() && data["error"].as_str().unwrap_or_default().contains("lecture"));
     }
 
     #[test]

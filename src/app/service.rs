@@ -262,10 +262,12 @@ fn page_locally(mut resp: Value, query: &[(String, String)]) -> Value {
     let param = |k: &str| query.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.parse::<u64>().ok());
     let (Some(current), Some(count)) = (param("current"), param("rowCount")) else { return resp };
     let total = read_total(&resp);
+    // `searchRecordsetBase` en GET renvoie toujours la page 1 (`current` = 1) : page au-delà de la fin = vide.
+    let echoed = resp.get("current").and_then(Value::as_u64);
     let Some(o) = resp.as_object_mut() else { return resp };
     let Some(Value::Array(rows)) = o.get_mut("rows") else { return resp };
     let n = rows.len() as u64;
-    if n <= count {
+    if n <= count && echoed.is_none_or(|c| c == current) {
         return resp;
     }
     let skip = usize::try_from(current.saturating_sub(1).saturating_mul(count)).unwrap_or(usize::MAX);
@@ -809,15 +811,25 @@ impl OpnsenseService {
         let local_phrase = !phrase.trim().is_empty() && kinds::controller_has_secrets(path.module(), path.controller());
         let sent = if local_phrase { "" } else { phrase };
         let (from, count) = if local_phrase { (0, MAX_ROWS) } else { (offset, rows_per_page) };
-        let (rows, total) = within(&path, bound, async {
+        let (rows, total, local_phrase) = within(&path, bound, async {
             match self.fetch_rows(&path, sent, filters, from, count).await {
-                // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → même pagination en GET
+                // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → repli GET. `searchRecordsetBase`
+                // n'y lit ni la phrase ni les filtres (POST seulement) : filtres refusés, phrase appliquée ici après
+                // masquage sur 500 lignes au plus, comme pour un contrôleur à secrets.
                 Err(ServiceError::Api(ApiError::Http { status: 405, .. } | ApiError::Rejected { .. }))
                     if catalog.search_get_fallback(&path) =>
                 {
-                    self.fetch_rows_via(&path, sent, filters, from, count, true).await
+                    if !filters.is_empty() {
+                        return Err(ServiceError::InvalidInput(format!(
+                            "{path} : OPNsense refuse le POST et ignore les filtres en GET (searchRecordsetBase) : rien n'est filtré ; relancer sans filters (phrase acceptée, appliquée localement)"
+                        )));
+                    }
+                    let local = local_phrase || !phrase.trim().is_empty();
+                    let (from, count) = if local { (0, MAX_ROWS) } else { (from, count) };
+                    let (rows, total) = self.fetch_rows_via(&path, "", filters, from, count, true).await?;
+                    Ok((rows, total, local))
                 }
-                other => other,
+                other => other.map(|(rows, total)| (rows, total, local_phrase)),
             }
         })
         .await?;
@@ -860,6 +872,8 @@ impl OpnsenseService {
         let ActionPolicy { mut risk, reason, method } = policy;
         // Action qui recharge aussi pf (Tor, FTP proxy, signature ACME…) : critique (classify), contrôlée comme un apply.
         let reloads_filter = actions::reloads_filter(&path);
+        // Configuration générée renvoyée en texte (running-config FRR…) : secrets masqués ligne par ligne.
+        let config_dump = actions::is_config_dump(&path);
         // alias_util add/delete/flush : effet immédiat sur une table pf ; alias cité par les règles du trafic
         // d'administration : critique (voir plus bas).
         let alias_util = matches!(
@@ -945,9 +959,14 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 &format!(
-                    "{level}Exécuter {} ({}) ?{shown_body}{lockout_note}{pending_note}{}",
+                    "{level}Exécuter {} ({}) ?{shown_body}{lockout_note}{pending_note}{}{}",
                     sanitize(&base.path),
                     reason,
+                    if config_dump {
+                        " La réponse contient la configuration générée du service (voisins, adresses, politiques) : les mots de passe et clés y sont masqués (lignes password, secret, key…), le reste est transmis à l'agent."
+                    } else {
+                        ""
+                    },
                     if base.undo.is_some() {
                         " Effet immédiat (sans apply) ; l'inverse est proposé dans undo."
                     } else {
@@ -980,6 +999,10 @@ impl OpnsenseService {
             )
         };
         let resp = match (sent, &unreachable) {
+            // L'action a pu avoir lieu (et pf être rechargé) : l'erreur d'origine garde son `indeterminate`.
+            (Err(ServiceError::ApiAt { path, source }), Some(u)) => {
+                return Err(ServiceError::ActionUnreachable { path, source, restore: restore(u) });
+            }
             (Err(e), Some(u)) => return Err(ServiceError::Unexpected(format!("{e} ; {}", restore(u)))),
             (Err(e), None) => return Err(e),
             (Ok(r), _) => r,
@@ -989,7 +1012,9 @@ impl OpnsenseService {
             overrides::system::public_certificate(&resp, &self.redactor)
                 .map_err(|e| ServiceError::Unexpected(format!("{path} : {e}")))?
         } else {
-            self.redactor.redact(&resp)
+            // Comme une lecture : champs secrets déclarés par les modèles du module, puis secrets reconnaissables dans
+            // le texte libre (PEM, clés, URL) ; lignes de configuration en plus pour une configuration générée.
+            self.redactor.redact_action_response(&resp, kinds::module_secret_fields(path.module()), config_dump)
         };
         let response = if is_firmware(&path) { cap_response(response, MAX_RESPONSE_BYTES) } else { response };
         let next_step = match &unreachable {
@@ -1408,6 +1433,15 @@ impl OpnsenseService {
         }
     }
 
+    /// Après create/update : comme [`Self::next_step`], sauf ZeroTier, dont `add`/`set` n'enregistrent que la
+    /// configuration (seuls `toggle` et `del` d'OPNsense lancent `zerotier join|leave`).
+    pub(super) fn saved_next_step(spec: &KindSpec) -> String {
+        if spec.id.as_str() == "zerotier.network.network" {
+            return "aucune application nécessaire (pas d'apply), mais configuration enregistrée seulement : ZeroTier ne rejoint ou ne quitte un réseau que par toggle ou delete : un réseau créé avec enabled=1, ou dont le networkId a changé alors qu'il était actif, n'est pas (re)joint ; le désactiver puis le réactiver par toggle (confirmation de l'utilisateur)".into();
+        }
+        Self::next_step(spec)
+    }
+
     fn next_step(spec: &KindSpec) -> String {
         match spec.apply {
             Apply::None => "aucune application nécessaire".into(),
@@ -1666,7 +1700,7 @@ impl OpnsenseService {
             ignored_fields,
             response: done.response,
             warnings: done.warnings,
-            next_step: Self::next_step(spec),
+            next_step: Self::saved_next_step(spec),
         })
     }
 
@@ -1751,7 +1785,7 @@ impl OpnsenseService {
             reference_backup: Some(reference),
             response: done.response,
             warnings: done.warnings,
-            next_step: Self::next_step(spec),
+            next_step: Self::saved_next_step(spec),
             ..base
         })
     }

@@ -217,6 +217,64 @@ impl Redactor {
         self.redact(&strip(self, value))
     }
 
+    /// Réponse de l'outil `action` : secrets reconnaissables dans chaque texte (PEM, clés base64, URL ; avec
+    /// `config_text`, lignes de configuration, voir [`Self::redact_config_text`]), puis masquage par nom complété des
+    /// champs secrets déclarés par les modèles du module (`extra`), comme une lecture.
+    pub fn redact_action_response(&self, value: &Value, extra: &[String], config_text: bool) -> Value {
+        fn strip(r: &Redactor, v: &Value, config: bool) -> Value {
+            match v {
+                Value::String(s) if config => Value::String(r.redact_text(&r.redact_config_text(s))),
+                Value::String(s) => Value::String(r.redact_text(s)),
+                Value::Array(a) => Value::Array(a.iter().map(|i| strip(r, i, config)).collect()),
+                Value::Object(o) => Value::Object(o.iter().map(|(k, i)| (k.clone(), strip(r, i, config))).collect()),
+                other => other.clone(),
+            }
+        }
+        self.redact_fields(&strip(self, value, config_text), extra)
+    }
+
+    /// Texte de configuration générée (running-config FRR…) : sur chaque ligne, tout ce qui suit le premier mot au nom
+    /// secret (`password`, `authentication-key`, `message-digest-key`, `key-string`, `secret`…) devient `<set>`, de
+    /// même la valeur d'un `nom=valeur` ou `nom:valeur` secret. Volontairement large : un mot anodin qui contient un
+    /// fragment secret (« key chain », « send-community ») masque aussi la suite de sa ligne.
+    pub fn redact_config_text(&self, text: &str) -> String {
+        text.split_inclusive('\n').map(|line| self.redact_config_secret_line(line)).collect()
+    }
+
+    fn redact_config_secret_line(&self, line: &str) -> String {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let eol = &line[body.len()..];
+        let mut words = Vec::new();
+        let mut start = None;
+        for (i, c) in body.char_indices() {
+            match (c.is_whitespace(), start) {
+                (false, None) => start = Some(i),
+                (true, Some(s)) => {
+                    words.push((s, i));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            words.push((s, body.len()));
+        }
+        let quotes = |c: char| matches!(c, '"' | '\'' | ',' | ';');
+        for (n, &(s, e)) in words.iter().enumerate() {
+            let word = &body[s..e];
+            if let Some(sep) = word.find(['=', ':']) {
+                let name = word[..sep].trim_matches(quotes);
+                if !name.is_empty() && self.is_secret_field(name) {
+                    return format!("{}{SET}{eol}", &body[..s + sep + 1]);
+                }
+            }
+            if n + 1 < words.len() && self.is_secret_field(word.trim_matches(quotes)) {
+                return format!("{} {SET}{eol}", &body[..e]);
+            }
+        }
+        line.to_owned()
+    }
+
     /// Masque le matériel cryptographique reconnaissable dans un texte libre (messages d'erreur OPNsense).
     /// Masque aussi les secrets portés par des URL ([`Self::redact_urls`]).
     pub fn redact_text(&self, text: &str) -> String {
@@ -736,6 +794,40 @@ mod tests {
             r.redact(&json!({"rows": [{"pubkey": WG_KEY, "psk": WG_KEY}]})),
             json!({"rows": [{"pubkey": WG_KEY, "psk": SET}]})
         );
+    }
+
+    #[test]
+    fn config_text_masks_the_rest_of_secret_lines() {
+        let r = Redactor::default();
+        let conf = "router bgp 65000\n neighbor 192.0.2.2 password S3cr3tBgp\n neighbor 192.0.2.2 remote-as 65001\r\n\
+            interface igb1\n ip ospf message-digest-key 1 md5 Md5K3y\n ip ospf authentication-key Pl41nK3y\n\
+            key chain kc\n  key-string Str1ngK3y\nsecret=AbcS3cr3t\nservice password-encryption";
+        let out = r.redact_config_text(conf);
+        for secret in ["S3cr3tBgp", "Md5K3y", "Pl41nK3y", "Str1ngK3y", "AbcS3cr3t"] {
+            assert!(!out.contains(secret), "{secret} : {out}");
+        }
+        assert!(out.contains(" neighbor 192.0.2.2 password <set>\n"), "{out}");
+        assert!(out.contains(" neighbor 192.0.2.2 remote-as 65001\r\n"), "{out}");
+        assert!(out.contains("router bgp 65000\n") && out.contains("secret=<set>\n"), "{out}");
+        // mot secret en fin de ligne : rien à masquer
+        assert!(out.ends_with("service password-encryption"), "{out}");
+    }
+
+    #[test]
+    fn action_response_is_redacted_like_a_read() {
+        let r = Redactor::default();
+        let v = json!({
+            "status": "ok",
+            "dns_namecheap_api": "abc123",
+            "response": format!("psk={WG_KEY} ; neighbor 192.0.2.2 password S3cr3t"),
+        });
+        let out = r.redact_action_response(&v, &["dns_namecheap_api".to_owned()], false);
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["dns_namecheap_api"], SET);
+        let text = out["response"].as_str().unwrap_or_default();
+        assert!(!text.contains(WG_KEY) && text.contains("S3cr3t"), "texte libre : formes seules ({text})");
+        let out = r.redact_action_response(&v, &[], true);
+        assert!(!out["response"].as_str().unwrap_or_default().contains("S3cr3t"), "{out}");
     }
 
     #[test]
