@@ -28,15 +28,16 @@ use rmcp::{
     ErrorData as McpError, RoleServer,
     handler::server::{common::FromContextPart, tool::ToolCallContext},
     model::{
-        CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams, ElicitationSchema, InputRequest,
-        InputRequests, InputRequiredResult, InputResponses, ProtocolVersion, RequestStateCodec, SealOptions,
+        CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams, InputRequest, InputRequests,
+        InputRequiredResult, InputResponses, ProtocolVersion, RequestStateCodec, SealOptions,
     },
     service::RequestContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{PeerConfirmer, confirm::ConfirmForm};
+pub use super::confirm::decision;
+use super::{PeerConfirmer, confirm::confirmation_schema};
 use crate::app::{Confirmation, Confirmer, ServiceError, confirm::AlwaysApprove};
 
 /// Durée de validité d'une demande de confirmation MRTR (et délai de réponse d'une confirmation dans une tâche).
@@ -138,23 +139,13 @@ pub fn canonical_json(v: &Value) -> String {
     }
 }
 
-/// Demande d'élicitation « confirm » (formulaire à une case) pour `message`.
+/// Demande d'élicitation « confirm » (formulaire sans champ : Accepter = accord) pour `message`.
 pub fn confirmation_request(message: &str) -> Result<InputRequest, String> {
-    let schema = ElicitationSchema::from_type::<ConfirmForm>().map_err(|e| e.to_string())?;
     Ok(InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
         meta: None,
         message: message.to_owned(),
-        requested_schema: schema,
+        requested_schema: confirmation_schema(),
     })))
-}
-
-/// Lit une réponse d'élicitation (`ElicitResult`) : seul « accept » avec `confirm: true` vaut accord.
-pub fn decision(response: Option<&Value>) -> Confirmation {
-    let accepted = response.is_some_and(|r| {
-        r.get("action").and_then(Value::as_str) == Some("accept")
-            && r.get("content").and_then(|c| c.get("confirm")).and_then(Value::as_bool) == Some(true)
-    });
-    if accepted { Confirmation::Approved } else { Confirmation::Declined }
 }
 
 /// Contexte MRTR d'un appel d'outil, extrait avant les arguments typés (dont il garde une copie canonique).
@@ -388,24 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_accept_with_confirm_true_approves() {
-        let ok = json!({"action": "accept", "content": {"confirm": true}});
-        assert_eq!(decision(Some(&ok)), Confirmation::Approved);
-        for no in [
-            json!({"action": "accept", "content": {"confirm": false}}),
-            json!({"action": "accept", "content": {"confirm": "true"}}),
-            json!({"action": "accept"}),
-            json!({"action": "decline", "content": {"confirm": true}}),
-            json!({"action": "cancel"}),
-            json!("accept"),
-        ] {
-            assert_eq!(decision(Some(&no)), Confirmation::Declined, "{no}");
-        }
-        assert_eq!(decision(None), Confirmation::Declined);
-    }
-
-    #[test]
-    fn confirmation_request_is_a_form_with_a_boolean() {
+    fn confirmation_request_is_a_form_without_fields() {
         let InputRequest::Elicitation(req) = confirmation_request("Supprimer ?").unwrap_or_else(|e| panic!("{e}"))
         else {
             panic!("élicitation attendue")
@@ -413,6 +387,7 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap_or_default();
         assert_eq!(v["method"], "elicitation/create");
         assert_eq!(v["params"]["message"], "Supprimer ?");
-        assert_eq!(v["params"]["requestedSchema"]["properties"]["confirm"]["type"], "boolean");
+        assert_eq!(v["params"]["requestedSchema"]["properties"], json!({}), "{v}");
+        assert!(v["params"]["requestedSchema"].get("required").is_none(), "{v}");
     }
 }
