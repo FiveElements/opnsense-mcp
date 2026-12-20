@@ -22,6 +22,19 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   tâches (45 s auparavant). Sans réponse dans le délai, l'erreur dédiée `confirmation_timeout` dit que rien n'a été
   modifié, qu'une acceptation tardive est sans effet et qu'il faut relancer, au lieu d'un `confirmation_unavailable`
   laissant croire que le client ne sait pas confirmer.
+- **Sécurité : la phrase de recherche ne sert plus d'oracle sur les secrets.** `searchBase` d'OPNsense cherche la
+  phrase dans tous les champs du modèle, secrets compris : un `total` non nul permettait de reconstruire une PSK
+  IPsec, une clé WireGuard… par sous-chaînes, sans confirmation. Pour tout contrôleur portant un kind à champs secrets,
+  `search` et `api_search` ne transmettent plus la phrase : 500 lignes au plus sont lues, masquées, puis filtrées
+  localement (tous les mots, casse ignorée ; `truncated` si OPNsense en annonce davantage). `api_get` y refuse
+  `searchPhrase`.
+- **Sécurité : `api_get` et `api_search` masquent les secrets déclarés par les modèles.** Le masquage générique ne
+  reconnaissait que les noms évocateurs : `acmeclient/validations/get` ou `acmeclient/settings/get` renvoyaient en
+  clair les clés `dns_namecheap_api`/`dns_dnsexit_api`. Les champs secrets de tous les kinds du module sont désormais
+  masqués aussi dans les lectures génériques (test transverse sur chaque champ secret connu).
+- **Fichiers secrets : contrôle de mode non contournable par `..` ou lien symbolique.** L'appartenance au répertoire
+  des credentials systemd (qui dispense du contrôle « lisible par d'autres comptes ») se juge sur les chemins
+  canonisés et non plus lexicalement.
 - **Anti-lockout : faux positif `lockout_refused`** : un blocage déjà en place (refus par défaut, `sshlockout`,
   `virusprot`… sur une interface où la WebGUI est volontairement fermée) faisait refuser tout apply qui recharge pf. Le
   contrôle compare désormais la simulation pf **avant** (écritures en attente du MCP défaites d'après leurs pre-images)

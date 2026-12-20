@@ -28,7 +28,9 @@ use crate::{
         auth,
         catalog::{Catalog, PAGE_ROWS, SearchBound},
         item::{self, FieldChange},
-        kinds::{Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
+        kinds::{
+            self, Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode,
+        },
         overrides,
         redact::Redactor,
     },
@@ -200,6 +202,9 @@ pub struct ApiSearchPage {
     pub total: u64,
     pub page: u64,
     pub rows_per_page: u64,
+    /// Phrase appliquée localement (contrôleur à secrets) : plus de lignes que la limite de chargement (500) existent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Résultat de l'outil `action`.
@@ -300,6 +305,25 @@ fn without_noise(mut r: Value) -> Value {
         });
     }
     item::compact(&r)
+}
+
+/// Filtre local d'une phrase de recherche, à la manière de `UIModelGrid::fetch` d'OPNsense : chaque mot (découpage sur
+/// les espaces) doit figurer, sans tenir compte de la casse, dans au moins une valeur de la ligne. Appliqué à des lignes
+/// **déjà masquées** : un secret n'y vaut que `<set>`/`<empty>` et ne peut plus servir d'oracle.
+fn phrase_matches(row: &Value, phrase: &str) -> bool {
+    fn leaves(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => m.values().for_each(|c| leaves(c, out)),
+            Value::Array(a) => a.iter().for_each(|c| leaves(c, out)),
+            Value::String(s) => out.push(s.to_lowercase()),
+            Value::Number(n) => out.push(n.to_string()),
+            Value::Bool(b) => out.push(b.to_string()),
+            Value::Null => {}
+        }
+    }
+    let mut values = Vec::new();
+    leaves(row, &mut values);
+    phrase.split_whitespace().map(str::to_lowercase).all(|t| values.iter().any(|v| v.contains(&t)))
 }
 
 /// Recherche bornée (`Catalog::search_bound`, alertes IDS) : lignes par page plafonnées, page au-delà de la dernière
@@ -525,17 +549,25 @@ impl OpnsenseService {
         let page = opts.page.unwrap_or(1).max(1);
         let (rows_per_page, bound) = bounded(&search_path, page, opts.rows.unwrap_or(50).clamp(1, MAX_ROWS))?;
         let scope = if spec.system_rows { opts.scope } else { RuleScope::All };
-        // Filtrage par scope : on charge jusqu'à 500 lignes, on filtre, puis on pagine localement
+        let phrase = opts.phrase.as_deref().unwrap_or_default();
+        // Phrase sur un kind ou un contrôleur à secrets : jamais transmise à OPNsense (`searchBase` la chercherait
+        // aussi dans les secrets, voir `kinds::controller_has_secrets`), appliquée ici sur les lignes masquées.
+        let local_phrase = !phrase.trim().is_empty()
+            && (!spec.secret_fields.is_empty()
+                || kinds::controller_has_secrets(search_path.module(), search_path.controller()));
+        // Filtrage local (scope, phrase) : on charge jusqu'à 500 lignes, on filtre, puis on pagine localement
         // (filtrer une page serveur fausserait total et pagination).
         let scoped = scope != RuleScope::All;
+        let local = scoped || local_phrase;
         let (offset, count) =
-            if scoped { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
+            if local { (0, MAX_ROWS) } else { ((page - 1).saturating_mul(rows_per_page), rows_per_page) };
         let no_filters = Map::new();
-        let fetch =
-            self.fetch_rows(&search_path, opts.phrase.as_deref().unwrap_or_default(), &no_filters, offset, count);
+        let sent = if local_phrase { "" } else { phrase };
+        let fetch = self.fetch_rows(&search_path, sent, &no_filters, offset, count);
         let (all, server_total) =
             within(&search_path, bound, async { fetch.await.map_err(|e| module_missing(spec, e)) }).await?;
-        let kept: Vec<&Value> = all
+        let redacted: Vec<Value> = all.iter().map(|r| self.redactor.redact_fields(r, &spec.secret_fields)).collect();
+        let in_scope: Vec<&Value> = redacted
             .iter()
             .filter(|r| match scope {
                 RuleScope::All => true,
@@ -543,8 +575,9 @@ impl OpnsenseService {
                 RuleScope::Automatic => is_system_rule(r),
             })
             .collect();
-        let hidden = (all.len() - kept.len()) as u64;
-        let (total, truncated, page_rows): (u64, bool, Vec<&Value>) = if scoped {
+        let hidden = (redacted.len() - in_scope.len()) as u64;
+        let kept: Vec<&Value> = in_scope.into_iter().filter(|r| !local_phrase || phrase_matches(r, phrase)).collect();
+        let (total, truncated, page_rows): (u64, bool, Vec<&Value>) = if local {
             let skip = usize::try_from((page - 1).saturating_mul(rows_per_page)).unwrap_or(usize::MAX);
             let take = usize::try_from(rows_per_page).unwrap_or(usize::MAX);
             (kept.len() as u64, server_total > all.len() as u64, kept.iter().copied().skip(skip).take(take).collect())
@@ -554,7 +587,7 @@ impl OpnsenseService {
         let rows = page_rows
             .into_iter()
             .map(|r| {
-                let mut r = self.redactor.redact_fields(r, &spec.secret_fields);
+                let mut r = r.clone();
                 if spec.system_rows
                     && is_system_rule(&r)
                     && let Some(o) = r.as_object_mut()
@@ -680,13 +713,14 @@ impl OpnsenseService {
     }
 
     /// Masquage d'une lecture : module `auth` d'abord (`domain::auth::sanitize`, contrôle de sortie des clés
-    /// d'API), puis masquage général.
+    /// d'API), puis masquage général complété des champs secrets déclarés par les modèles des kinds du module
+    /// (`kinds::module_secret_fields` : un nom comme `dns_namecheap_api` n'est reconnu que par le modèle).
     fn redact_read(&self, path: &ApiPath, resp: &Value) -> Result<Value, ServiceError> {
         if auth::is_auth(path) {
             let clean = auth::sanitize(path, resp).map_err(ServiceError::Unexpected)?;
             return Ok(self.redactor.redact(&clean));
         }
-        Ok(self.redactor.redact(resp))
+        Ok(self.redactor.redact_fields(resp, kinds::module_secret_fields(path.module())))
     }
 
     /// Vue réduite de `core/firmware/info`, jamais appelé : OPNsense 26.7.11 y renvoie d'un bloc les paquets locaux
@@ -757,26 +791,36 @@ impl OpnsenseService {
         let (rows_per_page, bound) = bounded(&path, page, opts.rows.unwrap_or(50).clamp(1, MAX_ROWS))?;
         let offset = (page - 1).saturating_mul(rows_per_page);
         let phrase = opts.phrase.as_deref().unwrap_or_default();
+        // Contrôleur à secrets : la phrase n'est pas transmise (`searchBase` la chercherait aussi dans les secrets,
+        // voir `kinds::controller_has_secrets`) ; 500 lignes au plus sont lues, masquées, puis filtrées ici.
+        let local_phrase = !phrase.trim().is_empty() && kinds::controller_has_secrets(path.module(), path.controller());
+        let sent = if local_phrase { "" } else { phrase };
+        let (from, count) = if local_phrase { (0, MAX_ROWS) } else { (offset, rows_per_page) };
         let (rows, total) = within(&path, bound, async {
-            match self.fetch_rows(&path, phrase, filters, offset, rows_per_page).await {
+            match self.fetch_rows(&path, sent, filters, from, count).await {
                 // recherche marquée GET seulement : POST refusé (405, ou `result: failed`) → même pagination en GET
                 Err(ServiceError::Api(ApiError::Http { status: 405, .. } | ApiError::Rejected { .. }))
                     if catalog.search_get_fallback(&path) =>
                 {
-                    self.fetch_rows_via(&path, phrase, filters, offset, rows_per_page, true).await
+                    self.fetch_rows_via(&path, sent, filters, from, count, true).await
                 }
                 other => other,
             }
         })
         .await?;
-        let rows = rows
-            .iter()
-            .map(|r| {
-                let r = self.redact_read(&path, r)?;
-                Ok(if opts.full { r } else { without_noise(r) })
-            })
-            .collect::<Result<_, ServiceError>>()?;
-        Ok(ApiSearchPage { path: path.to_string(), rows, total, page, rows_per_page })
+        let rows: Vec<Value> = rows.iter().map(|r| self.redact_read(&path, r)).collect::<Result<_, ServiceError>>()?;
+        let (rows, total, truncated) = if local_phrase {
+            let truncated = total > rows.len() as u64;
+            let kept: Vec<Value> = rows.into_iter().filter(|r| phrase_matches(r, phrase)).collect();
+            let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+            let take = usize::try_from(rows_per_page).unwrap_or(usize::MAX);
+            let total = kept.len() as u64;
+            (kept.into_iter().skip(skip).take(take).collect(), total, truncated)
+        } else {
+            (rows, total, false)
+        };
+        let rows = rows.into_iter().map(|r| if opts.full { r } else { without_noise(r) }).collect();
+        Ok(ApiSearchPage { path: path.to_string(), rows, total, page, rows_per_page, truncated })
     }
 
     /// Action non CRUD (redémarrage, vidage d'états, mise à jour…) classée par risque (`domain::actions`).

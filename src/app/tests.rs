@@ -67,7 +67,8 @@ async fn search_posts_paging_and_redacts_rows() {
     assert_eq!(page.total, 1);
     assert_eq!(page.rows_per_page, 500, "borné");
     let call = &api.calls()[0];
-    assert_eq!(call.body.as_ref().unwrap()["searchPhrase"], "pho");
+    // wireguard/client porte des secrets (psk, privkey) : phrase appliquée localement, jamais transmise
+    assert_eq!(call.body.as_ref().unwrap()["searchPhrase"], "");
     assert_eq!(
         call.body.as_ref().unwrap()["rowCount"],
         50,
