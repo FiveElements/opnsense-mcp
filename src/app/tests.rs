@@ -1098,8 +1098,7 @@ async fn api_search_pages_by_fifty_with_filters_and_redaction() {
 async fn api_search_refuses_writes_and_bad_filters() {
     let (svc, api, _) = service(FakeApi::new(), true);
     let opts = SearchOptions::default();
-    for p in
-        ["kea/dhcpv4/add_reservation", "auth/user/search", "diagnostics/log/core/system/clear", "core/system/reboot"]
+    for p in ["kea/dhcpv4/add_reservation", "auth/user/add", "diagnostics/log/core/system/clear", "core/system/reboot"]
     {
         assert!(svc.api_search(p, &opts, &Map::new()).await.is_err(), "{p}");
     }

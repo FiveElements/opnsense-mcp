@@ -203,6 +203,20 @@ impl Redactor {
         self.is_secret_field(name) || is_listed(name, extra)
     }
 
+    /// Comme [`Self::redact`], après avoir retiré les blocs PEM de chaque texte (`openssl x509 -text` suivi du
+    /// certificat : le texte utile est gardé, le bloc remplacé par `<set>` au lieu de masquer toute la valeur).
+    pub fn redact_pem_text(&self, value: &Value) -> Value {
+        fn strip(r: &Redactor, v: &Value) -> Value {
+            match v {
+                Value::String(s) => Value::String(r.redact_text(s)),
+                Value::Array(a) => Value::Array(a.iter().map(|i| strip(r, i)).collect()),
+                Value::Object(o) => Value::Object(o.iter().map(|(k, i)| (k.clone(), strip(r, i))).collect()),
+                other => other.clone(),
+            }
+        }
+        self.redact(&strip(self, value))
+    }
+
     /// Masque le matériel cryptographique reconnaissable dans un texte libre (messages d'erreur OPNsense).
     /// Masque aussi les secrets portés par des URL ([`Self::redact_urls`]).
     pub fn redact_text(&self, text: &str) -> String {

@@ -6,7 +6,9 @@
 //! 3. lectures autorisées d'un contrôleur exclu (liste des sauvegardes) : renvoyées vers `api_get` ; puis règle
 //!    applicable ([`find_rule`], `*` = n'importe quel segment) : la règle d'un domaine (`overrides::DOMAINS`) précise
 //!    la règle centrale de [`RULES`] sans pouvoir l'assouplir ni ouvrir seule un endpoint exclu (sauf exception
-//!    `relax` documentée) ;
+//!    `relax` documentée). Une lecture GET reconnue (`Catalog::is_safe_read`) n'est jamais une action, quelle que soit
+//!    la règle large qui la couvre (`core/firmware/*`, `captiveportal/voucher/*`) : renvoi vers `api_get`, sauf
+//!    règle `Forbidden` ;
 //! 4. module ou chemin exclus des lectures (auth, sauvegardes, générateurs de clés…) : interdit ;
 //! 5. endpoint CRUD ou d'application d'un kind du registre : renvoi vers search/get/create/update/delete/toggle/apply ;
 //! 6. lecture reconnue : renvoi vers `api_get`/`api_search` ;
@@ -144,10 +146,17 @@ pub const RULES: &[Rule] = &[
     rule("core/firmware/status", Free, "état de la dernière opération"),
     rule("core/firmware/details", Free, "détails d'un paquet"),
     rule("core/firmware/license", Free, "licence d'un paquet"),
+    // POST seulement ; `log/<clear>` non vide efface le journal : refusé par le domaine système (check_body)
+    rule("core/firmware/log", Free, "journal de la dernière opération du firmware (lecture)"),
     rule("unbound/diagnostics/test_blocklist", Free, "test d'un domaine contre la DNSBL"),
     rule("dyndns/accounts/force_refresh", Free, "mise à jour DynDNS immédiate"),
     rule("wol/wol/set", Free, "réveil Wake-on-LAN d'un hôte"),
     rule("core/snapshots/add", Free, "instantané ZFS (point de retour)"),
+    // lectures en POST vérifiées dans le source 26.7.11 (smartctl -i/-H/-A/-l, named-checkzone)
+    rule("smart/service/list", Free, "liste des disques (lecture)"),
+    rule("smart/service/info", Free, "informations SMART d'un disque (lecture)"),
+    rule("smart/service/logs", Free, "journaux SMART d'un disque (lecture)"),
+    rule_post("bind/general/zonetest", Free, "vérification d'une zone BIND (named-checkzone, lecture)"),
     // ---- confirmation simple ----
     rule("unbound/service/dnsbl", Confirm, "rafraîchit les listes DNSBL (brève interruption DNS)"),
     rule("unbound/settings/update_blocklist", Confirm, "modifie une liste d'autorisation ou de blocage"),
@@ -284,7 +293,12 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
     if Catalog::is_read_exception(path.module(), path.controller(), path.command()) {
         return Err(format!("{path} est une lecture : utiliser api_get"));
     }
+    let p = (path.module(), path.controller(), path.command());
+    let read = catalog.is_safe_read(p.0, p.1, p.2).is_ok();
     if let Some((r, central)) = find_rule(path) {
+        if read && r.risk != ActionRisk::Forbidden {
+            return Err(format!("{path} est une lecture sans effet de bord : utiliser api_get"));
+        }
         // Une règle de domaine seule n'ouvre pas un endpoint exclu (sauf exception explicite).
         if !central
             && r.relax.is_none()
@@ -304,8 +318,7 @@ pub fn classify(path: &ApiPath) -> Result<ActionPolicy, String> {
     if let Some((k, tool)) = owning_kind(path) {
         return Err(format!("{path} relève du kind {k} : utiliser l'outil {tool}(kind=\"{k}\")"));
     }
-    let p = (path.module(), path.controller(), path.command());
-    if catalog.is_safe_read(p.0, p.1, p.2).is_ok() || catalog.is_safe_search(path).is_ok() {
+    if read || catalog.is_safe_search(path).is_ok() {
         return Err(format!("{path} est une lecture : utiliser api_get ou api_search"));
     }
     let risk = if CRITICAL_APPLY_MODULES.contains(&path.module()) { Critical } else { Confirm };
@@ -525,5 +538,48 @@ mod tests {
         assert!(
             check("monit/settings/set", serde_json::json!({"monit": {"test": {"x": {"action": "alert"}}}})).is_ok()
         );
+    }
+
+    /// Issue #3 : les lectures GET du firmware ne sont plus des actions critiques (renvoi vers api_get) ; les vraies
+    /// actions gardent leur niveau.
+    #[test]
+    fn firmware_reads_are_not_actions() {
+        for p in ["core/firmware/info", "core/firmware/get", "core/firmware/running", "core/firmware/upgradestatus"] {
+            assert!(class(p).is_err_and(|e| e.contains("api_get")), "{p}: {:?}", class(p));
+        }
+        for p in ["core/firmware/status", "core/firmware/changelog/26.7.11", "core/firmware/log", "core/firmware/check"]
+        {
+            assert_eq!(class(p).map(|a| a.risk), Ok(ActionRisk::None), "{p}");
+        }
+        for p in [
+            "core/firmware/update",
+            "core/firmware/upgrade",
+            "core/firmware/reboot",
+            "core/firmware/install/os-x",
+            "core/firmware/remove/os-x",
+        ] {
+            assert_eq!(class(p).map(|a| a.risk), Ok(ActionRisk::Critical), "{p}");
+        }
+    }
+
+    /// Issue #5 : lectures inoffensives hors confirmation (api_get ou action « none ») ; les vouchers restent confirmés.
+    #[test]
+    fn harmless_reads_need_no_confirmation() {
+        for p in [
+            "diagnostics/dns/reverse_lookup",
+            "trust/cert/user_list",
+            "trust/ca/raw_dump/u",
+            "captiveportal/voucher/list_providers",
+            "captiveportal/voucher/list_voucher_groups/v",
+            "relayd/settings/dirty",
+        ] {
+            assert!(class(p).is_err_and(|e| e.contains("api_get")), "{p}: {:?}", class(p));
+        }
+        for p in ["smart/service/list", "smart/service/info", "smart/service/logs", "bind/general/zonetest"] {
+            assert_eq!(class(p).map(|a| a.risk), Ok(ActionRisk::None), "{p}");
+        }
+        assert_eq!(class("bind/general/zonetest").unwrap().method, "POST");
+        assert_eq!(class("captiveportal/voucher/list_vouchers/v/g").map(|a| a.risk), Ok(ActionRisk::Confirm));
+        assert_eq!(class("captiveportal/voucher/generate_vouchers/v").map(|a| a.risk), Ok(ActionRisk::Forbidden));
     }
 }

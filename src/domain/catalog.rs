@@ -39,7 +39,10 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
     ("captiveportal", "session", "zones"),
     ("core", "hasync_status", "services"),
     ("core", "hasync_status", "version"),
+    ("core", "menu", "tree"),
     ("core", "snapshots", "is_supported"),
+    // gethostbyaddr() des adresses passées en `address` (IP validées) : résolution inverse, sans écriture
+    ("diagnostics", "dns", "reverse_lookup"),
     ("diagnostics", "firewall", "log"),
     ("diagnostics", "firewall", "log_filters"),
     ("diagnostics", "firewall", "pf_states"),
@@ -63,6 +66,8 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
     ("firewall", "filter_util", "rule_stats"),
     ("firewall", "migration", "count_outbound"),
     ("firewall", "migration", "count_rules"),
+    // nombre d'ajustements de règles IDS (avertissement au-delà de 100), lecture du modèle
+    ("ids", "settings", "check_policy_rule"),
     ("interfaces", "assignment", "pending"),
     ("interfaces", "overview", "interfaces_info"),
     ("ipsec", "connections", "connection_exists"),
@@ -73,27 +78,43 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
     ("trafficshaper", "service", "statistics"),
     ("trust", "ca", "ca_info"),
     ("trust", "ca", "ca_list"),
+    // `openssl x509|crl -text` du certificat, de l'autorité ou de la CRL (parties publiques ; PEM retiré, voir
+    // PEM_TEXT_READS)
+    ("trust", "ca", "raw_dump"),
     ("trust", "cert", "ca_info"),
     ("trust", "cert", "ca_list"),
+    ("trust", "cert", "raw_dump"),
+    // noms des comptes (seul champ renvoyé), pour l'attribution d'un certificat
+    ("trust", "cert", "user_list"),
+    ("trust", "crl", "raw_dump"),
     ("unbound", "overview", "is_block_list_enabled"),
     ("unbound", "overview", "is_enabled"),
     ("unbound", "overview", "rolling"),
     ("unbound", "overview", "totals"),
     // plugins
     ("bind", "general", "zoneshow"),
+    // `chronyc authdata` : mode et identifiant de clé NTS/symétrique par source, jamais la clé
+    ("chrony", "service", "chronyauthdata"),
     ("chrony", "service", "chronysources"),
     ("chrony", "service", "chronysourcestats"),
     ("chrony", "service", "chronytracking"),
+    // `firmware plugin <nom>` : présence d'un paquet (opnsense-version -c), sans effet
+    ("cicap", "service", "checkclamav"),
     ("clamav", "service", "version"),
     ("dechw", "info", "power_status"),
     ("haproxy", "statistics", "counters"),
     ("haproxy", "statistics", "tables"),
+    // résultat d'une mesure iperf déjà lancée (configd `iperf … view`)
+    ("iperf", "client", "view"),
+    ("iperf", "instance", "view"),
     ("lldpd", "service", "neighbor"),
     ("nginx", "logs", "accesses"),
     ("nginx", "logs", "errors"),
     ("nginx", "logs", "tls_handshakes"),
     ("nginx", "service", "vts"),
+    ("ntopng", "service", "checkredis"),
     ("nut", "diagnostics", "upsstatus"),
+    ("postfix", "service", "checkrspamd"),
     ("quagga", "diagnostics", "bfdcounters"),
     ("quagga", "diagnostics", "bfdneighbors"),
     ("quagga", "diagnostics", "bfdstaticroute"),
@@ -105,6 +126,8 @@ const READ_PATHS: &[(&str, &str, &str)] = &[
     ("quagga", "diagnostics", "ospfoverview"),
     ("quagga", "diagnostics", "ospfv3interface"),
     ("quagga", "diagnostics", "ospfv3overview"),
+    // configuration modifiée et non appliquée (booléen du modèle)
+    ("relayd", "settings", "dirty"),
     ("relayd", "status", "sum"),
     ("tailscale", "status", "ip"),
     ("tailscale", "status", "net"),
@@ -133,6 +156,8 @@ pub enum QueryValue {
     Token { max: usize },
     /// Texte libre imprimable sur une ligne, longueur bornée.
     Text { max: usize },
+    /// Adresse IPv4 ou IPv6 (`std::net::IpAddr`).
+    Ip,
 }
 
 /// Paramètres de requête acceptés par toute lecture GET.
@@ -150,6 +175,8 @@ const QUERY_SEARCH: &[(&str, QueryValue)] = &[
 const QUERY_BY_PATH: &[(&str, &str, &str, &str, QueryValue)] = &[
     // journal du pare-feu : `limit` lignes, `digest` = dernière ligne déjà lue (lecture incrémentale)
     ("diagnostics", "firewall", "log", "digest", QueryValue::Token { max: 128 }),
+    // résolution inverse : une adresse IP (`DnsController::reverseLookupAction` lit `address` en GET)
+    ("diagnostics", "dns", "reverse_lookup", "address", QueryValue::Ip),
 ];
 /// Journaux lus par GET : `limit` de 50 par défaut (OPNsense renvoie sinon 1000 lignes, bien au-delà de 64 Ko).
 const LOG_READS: &[(&str, &str, &str)] = &[("diagnostics", "firewall", "log")];
@@ -161,6 +188,14 @@ const READ_EXCEPTIONS: &[(&str, &str, &str)] =
     &[("core", "backup", "backups"), ("core", "backup", "providers"), ("core", "backup", "diff")];
 /// Lectures renvoyant des lignes brutes de config.xml (à masquer ligne par ligne, pas par nom de champ JSON).
 const CONFIG_TEXT_READS: &[(&str, &str, &str)] = &[("core", "backup", "diff")];
+/// Lectures dont le texte contient un bloc PEM public au milieu d'un texte utile (`openssl x509 -text` suivi du
+/// certificat) : les blocs PEM sont retirés du texte (`Redactor::redact_text`) au lieu de masquer toute la valeur.
+const PEM_TEXT_READS: &[(&str, &str, &str)] =
+    &[("trust", "ca", "raw_dump"), ("trust", "cert", "raw_dump"), ("trust", "crl", "raw_dump")];
+/// Lectures GET sans effet de bord gardées derrière la confirmation de l'outil `action` : elles renvoient des
+/// identifiants d'accès. `captiveportal/voucher/list_vouchers` : identifiant (`username`) de chaque voucher, qui suffit
+/// à se connecter au portail avec un voucher sans mot de passe (`Auth/Voucher.php::listVouchers`).
+const CONFIRMED_READS: &[(&str, &str, &str)] = &[("captiveportal", "voucher", "list_vouchers")];
 /// Modules exclus en bloc (comptes, graines TOTP, jetons).
 const DENIED_MODULES: &[&str] = &["auth"];
 /// Contrôleurs concrets absents de la documentation car ils n'ajoutent rien à leur classe de base abstraite.
@@ -282,13 +317,18 @@ impl Catalog {
 
     /// Endpoint exclu de toute lecture ou action générique (comptes, sauvegardes, générateurs de secrets…).
     pub fn is_denied(module: &str, controller: &str, command: &str) -> bool {
-        if Self::is_read_exception(module, controller, command) {
+        if Self::is_read_exception(module, controller, command) || super::auth::is_read(module, controller, command) {
             return false;
         }
         DENIED_MODULES.contains(&module)
             || DENIED_CONTROLLERS.contains(&(module, controller))
             || DENIED_COMMANDS.contains(&command)
             || DENIED_PATHS.contains(&(module, controller, command))
+    }
+
+    /// Lecture sans effet de bord gardée derrière une confirmation (identifiants d'accès, voir `CONFIRMED_READS`).
+    pub fn is_confirmed_read(module: &str, controller: &str, command: &str) -> bool {
+        CONFIRMED_READS.contains(&(module, controller, command))
     }
 
     /// Lecture autorisée par exception dans un contrôleur exclu (`core/backup/backups`, `diff`…).
@@ -299,6 +339,11 @@ impl Catalog {
     /// Bornes d'une recherche coûteuse (`ids/service/query_alerts`), `None` pour les autres.
     pub fn search_bound(module: &str, controller: &str, command: &str) -> Option<&'static SearchBound> {
         BOUNDED_SEARCHES.iter().find(|(m, c, cmd, _)| (*m, *c, *cmd) == (module, controller, command)).map(|(.., b)| b)
+    }
+
+    /// Texte `openssl … -text` avec bloc PEM public (`trust/*/raw_dump`) : blocs PEM retirés du texte.
+    pub fn is_pem_text(module: &str, controller: &str, command: &str) -> bool {
+        PEM_TEXT_READS.contains(&(module, controller, command))
     }
 
     /// La réponse contient des lignes de config.xml (diff de sauvegardes) : masquage ligne par ligne obligatoire.
@@ -368,6 +413,11 @@ impl Catalog {
                         .map(|(.., v)| *v)
                 })
         };
+        if query.contains_key("searchPhrase")
+            && let Some(refusal) = super::auth::phrase_refusal(module, controller)
+        {
+            return Err(refusal);
+        }
         let mut out = std::collections::BTreeMap::new();
         for (key, value) in query {
             let shown: String = key.chars().take(64).filter(|c| !c.is_control()).collect();
@@ -410,6 +460,12 @@ impl Catalog {
         if Self::is_denied(module, controller, command) {
             return Err(format!("{} est exclu (secrets ou effets de bord)", e.path()));
         }
+        if Self::is_confirmed_read(module, controller, command) {
+            return Err(format!(
+                "{} renvoie des identifiants d'accès : utiliser l'outil action (confirmation de l'utilisateur)",
+                e.path()
+            ));
+        }
         let read_like = READ_EXACT.contains(&command)
             || Self::is_read_exception(module, controller, command)
             || READ_PATHS.contains(&(module, controller, command))
@@ -451,6 +507,10 @@ fn query_value(key: &str, value: &serde_json::Value, kind: QueryValue) -> Result
                 Err(format!("paramètre « {key} » : texte d'une ligne de {max} caractères au plus"))
             }
         }
+        QueryValue::Ip => match text.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => Ok(ip.to_string()),
+            Err(_) => Err(format!("paramètre « {key} » : adresse IPv4 ou IPv6 attendue")),
+        },
     }
 }
 
@@ -501,11 +561,19 @@ mod tests {
         // secrets
         assert!(c.is_safe_read("core", "backup", "download").is_err());
         assert!(c.is_safe_read("wireguard", "server", "key_pair").is_err());
-        assert!(
-            c.find(Some("auth"), Some("get"), 50)
-                .iter()
-                .all(|e| c.is_safe_read(&e.module, &e.controller, &e.command).is_err())
-        );
+        // auth : lectures masquées seulement (domain::auth) ; génération de graine OTP, export CSV et lecture d'une
+        // clé d'API par son identifiant (base64 de la clé entière) restent refusés
+        for (m, ctl, cmd) in super::super::auth::READS {
+            assert!(
+                c.is_safe_read(m, ctl, cmd).is_ok()
+                    || c.is_safe_search(&crate::opnsense::ApiPath::new(m, ctl, cmd)).is_ok(),
+                "{m}/{ctl}/{cmd}"
+            );
+        }
+        for cmd in ["new_otp_seed", "download"] {
+            assert!(c.is_safe_read("auth", "user", cmd).is_err(), "{cmd}");
+        }
+        assert!(c.is_safe_read("auth", "user_api_key", "get").is_err());
         // POST uniquement
         assert!(c.is_safe_read("core", "system", "reboot").is_err());
         assert!(c.is_safe_read("nope", "nope", "get").is_err());
@@ -536,7 +604,6 @@ mod tests {
             ("diagnostics", "firewall", "stream_log"),
             ("diagnostics", "packet_capture", "download"),
             ("unbound", "diagnostics", "dumpcache"),
-            ("trust", "cert", "raw_dump"),
             ("openvpn", "export", "accounts"),
         ] {
             assert!(c.is_safe_read(m, ctl, cmd).is_err(), "{m}/{ctl}/{cmd}");
@@ -552,7 +619,8 @@ mod tests {
         assert!(c.is_safe_search(&p("diagnostics/log/core/system")).is_ok());
         assert!(c.is_safe_search(&p("diagnostics/log/core/system/clear")).is_err());
         assert!(c.is_safe_search(&p("diagnostics/log/core")).is_err());
-        assert!(c.is_safe_search(&p("auth/user/search")).is_err());
+        assert!(c.is_safe_search(&p("auth/user/search")).is_ok(), "lecture masquée (domain::auth)");
+        assert!(c.is_safe_search(&p("auth/user/add")).is_err());
         assert!(c.is_safe_search(&p("haproxy/maintenance/search_server")).is_err());
         assert!(c.is_safe_search(&p("core/system/reboot")).is_err());
         assert!(c.is_safe_search(&p("kea/dhcpv4/add_reservation")).is_err());
@@ -643,5 +711,53 @@ mod tests {
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|e| e.module == "kea" && e.path().contains("reservation")));
         assert_eq!(c.find(None, None, 5).len(), 5);
+    }
+
+    /// Issue #5 : lectures GET sans effet de bord ouvertes à api_get (vérifiées dans le source 26.7.11) ; la liste
+    /// des vouchers reste derrière la confirmation (identifiants d'accès).
+    #[test]
+    fn harmless_reads_are_api_get_and_vouchers_stay_confirmed() {
+        let c = Catalog::embedded();
+        for (m, ctl, cmd) in [
+            ("diagnostics", "dns", "reverse_lookup"),
+            ("trust", "cert", "user_list"),
+            ("trust", "cert", "raw_dump"),
+            ("captiveportal", "voucher", "list_providers"),
+            ("captiveportal", "voucher", "list_voucher_groups"),
+        ] {
+            assert!(c.is_safe_read(m, ctl, cmd).is_ok(), "{m}/{ctl}/{cmd}");
+        }
+        let err = c.is_safe_read("captiveportal", "voucher", "list_vouchers").unwrap_err();
+        assert!(err.contains("action"), "{err}");
+        let q = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            Catalog::check_query(
+                "diagnostics",
+                "dns",
+                "reverse_lookup",
+                &q(serde_json::json!({"address": "2001:db8::1"}))
+            )
+            .unwrap(),
+            vec![("address".to_owned(), "2001:db8::1".to_owned())]
+        );
+        for bad in ["example.com", "10.0.0.1; ls", "10.0.0.1&x=1"] {
+            assert!(
+                Catalog::check_query("diagnostics", "dns", "reverse_lookup", &q(serde_json::json!({"address": bad})))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Catalog::is_pem_text("trust", "cert", "raw_dump"));
+    }
+
+    /// Issue #2 : pas de recherche par phrase sur les comptes et les clés d'API (oracle sur graines OTP et clés).
+    #[test]
+    fn auth_search_phrase_is_refused() {
+        let q = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(Catalog::check_query("auth", "user", "search", &q(serde_json::json!({"searchPhrase": "JB"}))).is_err());
+        assert!(Catalog::check_query("auth", "user", "search", &q(serde_json::json!({"current": 2}))).is_ok());
+        assert!(
+            Catalog::check_query("auth", "group", "search", &q(serde_json::json!({"searchPhrase": "adm"}))).is_ok()
+        );
     }
 }

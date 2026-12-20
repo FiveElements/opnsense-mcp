@@ -3,17 +3,123 @@
 //! tunables et réglages globaux (kinds « settings »).
 //!
 //! Vérifié contre le source d'OPNsense 26.7.11 (cœur et plugins) ; enregistré dans [`super::DOMAINS`].
+use serde_json::{Map, Value};
+
 use super::{Domain, ManualCrud, ManualKind, Override, SettingsKind};
-use crate::domain::{
-    actions::{
-        ActionRisk::{Confirm, Critical, Forbidden, None as Free},
-        Rule, rule,
+use crate::{
+    domain::{
+        actions::{
+            ActionRisk::{Confirm, Critical, Forbidden, None as Free},
+            Rule, rule,
+        },
+        kinds::Risk,
+        redact::Redactor,
     },
-    kinds::Risk,
+    opnsense::ApiPath,
 };
 
-pub const DOMAIN: Domain =
-    Domain { overrides: OVERRIDES, manual: MANUAL, settings: SETTINGS, rules: RULES, ..Domain::new("system") };
+pub const DOMAIN: Domain = Domain {
+    overrides: OVERRIDES,
+    manual: MANUAL,
+    settings: SETTINGS,
+    rules: RULES,
+    check_body: Some(check_body),
+    ..Domain::new("system")
+};
+
+/// Seul type exporté par `trust/{ca,cert}/generate_file` : `crt`, le certificat public (`crt_payload`).
+/// `CaController`/`CertController::generateFileAction` (26.7.11) servent aussi `prv` (clé privée en clair), `pkcs12`
+/// (certificat **et** clé, `payload_b64`) et, pour un certificat, `csr` ; un type absent vaut `crt` côté PHP.
+pub const PUBLIC_EXPORT_TYPE: &str = "crt";
+
+/// Export de certificat public (`trust/ca/generate_file`, `trust/cert/generate_file`).
+pub fn is_certificate_export(path: &ApiPath) -> bool {
+    path.module() == "trust" && matches!(path.controller(), "ca" | "cert") && path.command() == "generate_file"
+}
+
+/// Paramètres des actions du domaine, contrôlés avant toute confirmation (dry_run compris).
+fn check_body(path: &ApiPath, body: Option<&Map<String, Value>>) -> Option<Result<(), String>> {
+    if is_certificate_export(path) {
+        return Some(check_certificate_export(path, body));
+    }
+    if (path.module(), path.controller(), path.command()) == ("core", "firmware", "log") {
+        // logAction($clear) : un paramètre non vide fait `firmware log clear`
+        let clears = path.args().iter().any(|a| !a.is_empty());
+        return Some(if clears {
+            Err(format!("{path} : effacement du journal du firmware refusé (lecture seule : core/firmware/log)"))
+        } else {
+            Ok(())
+        });
+    }
+    None
+}
+
+/// `generate_file/<uuid>[/crt]` seulement : tout autre type (`prv`, `pkcs12`, `csr`, casse différente…) est refusé
+/// avant tout appel, de même qu'un corps (mot de passe PKCS#12).
+fn check_certificate_export(path: &ApiPath, body: Option<&Map<String, Value>>) -> Result<(), String> {
+    let refused = |what: String| {
+        Err(format!(
+            "{path} : {what} ; seul le certificat public est exporté (generate_file/<uuid>/{PUBLIC_EXPORT_TYPE}), la clé privée (prv, pkcs12) ne l'est jamais"
+        ))
+    };
+    match path.args() {
+        [uuid] | [uuid, _] if uuid.is_empty() => refused("uuid manquant".into()),
+        [_] => Ok(()),
+        [_, t] if t == PUBLIC_EXPORT_TYPE => Ok(()),
+        [_, t] => refused(format!("type « {} » refusé", crate::domain::text::for_human(t, 20))),
+        [] => refused("uuid manquant".into()),
+        _ => refused("paramètres en trop".into()),
+    }?;
+    if body.is_some_and(|b| !b.is_empty()) {
+        return refused("corps refusé (mot de passe PKCS#12)".into());
+    }
+    Ok(())
+}
+
+/// Contrôle de sortie d'un export de certificat : aucune clé privée (`PRIVATE KEY`, PEM encodé en base64,
+/// `payload_b64` PKCS#12) n'est renvoyée, et `payload` ne contient que des blocs `CERTIFICATE`. La réponse est
+/// masquée normalement, sauf `payload` (le certificat public, sinon masqué comme matériel PEM).
+pub fn public_certificate(resp: &Value, redactor: &Redactor) -> Result<Value, String> {
+    let text = resp.to_string();
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("PRIVATE KEY") || text.contains("LS0tLS1CRUdJTi") || resp.get("payload_b64").is_some() {
+        return Err("réponse refusée : elle contient une clé privée (bloc PRIVATE KEY ou PKCS#12)".into());
+    }
+    let payload = resp.get("payload").cloned();
+    if let Some(p) = &payload {
+        let pem = p.as_str().ok_or("réponse refusée : payload inattendu")?;
+        if !is_certificate_pem(pem) {
+            return Err("réponse refusée : payload n'est pas uniquement un certificat PEM".into());
+        }
+    }
+    let mut out = resp.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove("payload");
+    }
+    let mut out = redactor.redact(&out);
+    if let (Some(o), Some(p)) = (out.as_object_mut(), payload) {
+        o.insert("payload".into(), p);
+    }
+    Ok(out)
+}
+
+/// Texte fait uniquement de blocs `-----BEGIN CERTIFICATE-----` … `-----END CERTIFICATE-----` (base64 entre les deux).
+fn is_certificate_pem(pem: &str) -> bool {
+    let mut inside = false;
+    let mut blocks = 0;
+    for line in pem.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line {
+            "-----BEGIN CERTIFICATE-----" if !inside => inside = true,
+            "-----END CERTIFICATE-----" if inside => {
+                inside = false;
+                blocks += 1;
+            }
+            l if inside && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) => {}
+            _ => return false,
+        }
+    }
+    !inside && blocks > 0
+}
 
 const APPLY_INTERFACE: &[&str] =
     &["apply reconfigure le type d'interface : coupure du trafic qui la traverse, administration comprise"];
@@ -104,7 +210,8 @@ const OVERRIDES: &[Override] = &[
         notes: &[
             "écriture effective immédiatement (system trust configure) : pas d'apply",
             "action=internal génère la clé sur le pare-feu ; existing importe crt_payload (+ prv_payload, masqué)",
-            "suppression refusée si l'autorité est utilisée ; export de clé (generate_file) interdit",
+            "suppression refusée si l'autorité est utilisée",
+            "export du certificat public : action trust/ca/generate_file/<uuid>/crt (sans confirmation) ; export de la clé (prv) interdit",
         ],
         ..Override::new("trust.ca.ca")
     },
@@ -115,7 +222,7 @@ const OVERRIDES: &[Override] = &[
         notes: &[
             "écriture effective immédiatement (system trust configure) : pas d'apply",
             "certificat de la WebGUI : le remplacer ou le supprimer peut couper l'accès HTTPS",
-            "export de clé ou PKCS#12 (generate_file) interdit",
+            "export du certificat public : action trust/cert/generate_file/<uuid>/crt (sans confirmation) ; clé (prv), PKCS#12 et CSR refusés",
         ],
         ..Override::new("trust.cert.cert")
     },
@@ -312,8 +419,6 @@ const SETTINGS: &[SettingsKind] = &[
 /// Règles du domaine, consultées avant la table générale.
 const RULES: &[Rule] = &[
     // ---- jamais exposé ----
-    rule("trust/ca/generate_file", Forbidden, "exporte la clé privée de l'autorité"),
-    rule("trust/cert/generate_file", Forbidden, "exporte la clé privée ou un PKCS#12"),
     rule("syslog/service/reset", Forbidden, "efface les journaux locaux"),
     rule("ids/service/drop_alert_log", Forbidden, "efface un journal d'alertes IDS"),
     rule("diagnostics/systemhealth/del_r_r_d", Forbidden, "efface l'historique des graphes système"),
@@ -321,6 +426,9 @@ const RULES: &[Rule] = &[
     rule("captiveportal/access/*", Forbidden, "authentification des clients du portail, hors administration"),
     // ---- sans confirmation ----
     rule("core/system/dismiss_status", Free, "acquitte une notification système"),
+    // type crt seulement (check_body), réponse contrôlée (public_certificate) : jamais de clé privée
+    rule("trust/ca/generate_file", Free, "export du certificat public de l'autorité (type crt seulement)"),
+    rule("trust/cert/generate_file", Free, "export du certificat public (type crt seulement)"),
     // ---- confirmation simple ----
     // (portail captif, IDS et traffic shaper sont des modules critiques : ces actions descendent sous le défaut
     // par exception documentée)
@@ -391,8 +499,6 @@ mod tests {
     #[test]
     fn system_action_risks() {
         for p in [
-            "trust/ca/generate_file/u/prv",
-            "trust/cert/generate_file/u/pkcs12",
             "syslog/service/reset",
             "ids/service/drop_alert_log",
             "captiveportal/voucher/generate_vouchers/p",
@@ -494,5 +600,46 @@ mod tests {
         assert_eq!(KindId::of("interfaces.settings").spec().apply_risk, Risk::Critical);
         assert_eq!(KindId::of("core.hasync").spec().apply_risk, Risk::Critical);
         assert_eq!(KindId::of("syslog.settings").spec().apply_risk, Risk::Normal);
+    }
+
+    /// Issue #4 : export du certificat public seulement ; contrôle d'entrée (type) et de sortie (PRIVATE KEY).
+    #[test]
+    fn certificate_export_is_public_only() {
+        let body = |p: &str, b: Option<serde_json::Value>| {
+            crate::domain::actions::check_body(&ApiPath::parse(p).unwrap(), b.as_ref().and_then(|v| v.as_object()))
+        };
+        for p in ["trust/cert/generate_file/u", "trust/cert/generate_file/u/crt", "trust/ca/generate_file/u/crt"] {
+            assert_eq!(class(p), Ok(ActionRisk::None), "{p}");
+            assert!(body(p, None).is_ok(), "{p}");
+        }
+        for p in [
+            "trust/ca/generate_file/u/prv",
+            "trust/cert/generate_file/u/prv",
+            "trust/cert/generate_file/u/pkcs12",
+            "trust/cert/generate_file/u/p12",
+            "trust/cert/generate_file/u/csr",
+            "trust/cert/generate_file/u/CRT",
+            "trust/cert/generate_file/u/crt/x",
+        ] {
+            let err = body(p, None).unwrap_err();
+            assert!(err.contains("jamais"), "{p}: {err}");
+        }
+        assert!(body("trust/cert/generate_file/u/crt", Some(serde_json::json!({"password": "x"}))).is_err());
+        let r = Redactor::default();
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\nAbC+/9=\n-----END CERTIFICATE-----\n";
+        let ok = public_certificate(&serde_json::json!({"status": "ok", "descr": "ca", "payload": cert}), &r).unwrap();
+        assert_eq!(ok["payload"], cert);
+        for bad in [
+            serde_json::json!({"status": "ok", "payload": format!("{cert}-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----")}),
+            serde_json::json!({"status": "ok", "payload": "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"}),
+            serde_json::json!({"status": "ok", "payload_b64": "MIIKaQIBAzCCCi8"}),
+            serde_json::json!({"status": "ok", "payload": "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t"}),
+            serde_json::json!({"status": "ok", "payload": "Bag Attributes\n-----BEGIN CERTIFICATE-----\nMII\n-----END CERTIFICATE-----"}),
+        ] {
+            assert!(public_certificate(&bad, &r).is_err(), "{bad}");
+        }
+        // firmware : lecture du journal libre, effacement refusé
+        assert!(body("core/firmware/log", None).is_ok());
+        assert!(body("core/firmware/log/1", None).is_err());
     }
 }

@@ -1041,7 +1041,7 @@ async fn api_search_reads_paged_and_masked() {
     assert_ne!(res.is_error, Some(true), "{res:?}");
     let s = res.structured_content.unwrap();
     assert_eq!(s["rows"][0]["password"], "<set>");
-    let refused = call(&client, "api_search", json!({"path": "auth/user/search"})).await;
+    let refused = call(&client, "api_search", json!({"path": "auth/user/add"})).await;
     assert_eq!(refused.is_error, Some(true));
     client.cancel().await.unwrap();
 }

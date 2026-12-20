@@ -24,9 +24,11 @@ use crate::{
     backup::{BackupRecord, BackupStore},
     domain::{
         actions::{self, ActionPolicy, ActionRisk},
+        auth,
         catalog::{Catalog, PAGE_ROWS, SearchBound},
         item::{self, FieldChange},
         kinds::{Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
+        overrides,
         redact::Redactor,
     },
     opnsense::{ApiError, ApiPath, OpnsenseApi},
@@ -326,6 +328,99 @@ async fn within<T>(
     })
 }
 
+/// Taille maximale (octets JSON) d'une réponse du firmware renvoyée à l'agent : marge sous les ~64 Ko qu'OPNsense
+/// sert sans corruption et que le client sait lire (journal d'une mise à jour, liste de paquets, changelog).
+const MAX_RESPONSE_BYTES: usize = 60 * 1024;
+
+/// Lecture ou action du firmware (`core/firmware/*`) : réponse bornée par [`cap_response`].
+fn is_firmware(path: &ApiPath) -> bool {
+    (path.module(), path.controller()) == ("core", "firmware")
+}
+
+/// Pointeur JSON (RFC 6901) et taille de la plus grande chaîne ou liste de `v`.
+fn largest(v: &Value, at: String, best: &mut Option<(String, usize, bool)>) {
+    let size = |v: &Value| serde_json::to_string(v).map_or(0, |s| s.len());
+    match v {
+        Value::String(s) => {
+            if best.as_ref().is_none_or(|(_, n, _)| s.len() > *n) {
+                let log = at_is_log(&at);
+                *best = Some((at, s.len(), log));
+            }
+        }
+        Value::Array(items) => {
+            let n = size(v);
+            if items.len() > 1 && best.as_ref().is_none_or(|(_, m, _)| n > *m) {
+                *best = Some((at.clone(), n, false));
+            }
+            for (i, item) in items.iter().enumerate() {
+                largest(item, format!("{at}/{i}"), best);
+            }
+        }
+        Value::Object(o) => {
+            for (k, item) in o {
+                largest(item, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), best);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Le dernier segment du pointeur désigne un journal : la fin (la plus récente) est gardée.
+fn at_is_log(at: &str) -> bool {
+    at.rsplit('/').next().is_some_and(|k| k.to_ascii_lowercase().contains("log"))
+}
+
+/// Réponse ramenée sous `max` octets JSON : la plus grande chaîne est raccourcie (fin gardée pour un journal,
+/// début sinon) ou la plus grande liste perd ses derniers éléments, jusqu'à passer sous la borne ; `truncated: true`
+/// est alors ajouté. Rien ne change sous la borne.
+fn cap_response(mut v: Value, max: usize) -> Value {
+    const MARK: &str = "…[tronqué]…";
+    let size = |v: &Value| serde_json::to_string(v).map_or(0, |s| s.len());
+    let mut truncated = false;
+    for _ in 0..256 {
+        let total = size(&v);
+        if total <= max {
+            break;
+        }
+        let mut best = None;
+        largest(&v, String::new(), &mut best);
+        let Some((at, n, log)) = best else { break };
+        let Some(target) = v.pointer_mut(&at) else { break };
+        let excess = total - max + MARK.len() + 64;
+        match target {
+            Value::String(s) => {
+                let keep = n.saturating_sub(excess).min(n / 2 + 1);
+                let chars: Vec<char> = s.chars().collect();
+                let keep = keep.min(chars.len());
+                let kept: String =
+                    if log { chars[chars.len() - keep..].iter().collect() } else { chars[..keep].iter().collect() };
+                *s = if log { format!("{MARK}{kept}") } else { format!("{kept}{MARK}") };
+            }
+            Value::Array(items) => {
+                let keep = (items.len() / 2).max(1);
+                items.truncate(keep);
+            }
+            _ => break,
+        }
+        truncated = true;
+    }
+    if size(&v) > max {
+        return json!({"truncated": true, "note": format!("réponse de plus de {} Ko non renvoyée", max / 1024)});
+    }
+    if truncated {
+        match &mut v {
+            Value::Object(o) => {
+                o.insert("truncated".into(), Value::Bool(true));
+            }
+            other => {
+                let inner = other.take();
+                v = json!({"value": inner, "truncated": true});
+            }
+        }
+    }
+    v
+}
+
 /// Corps d'action montré à l'humain au plus (caractères) : au-delà, l'action est refusée.
 const MAX_SHOWN_BODY: usize = 1500;
 
@@ -576,7 +671,21 @@ impl OpnsenseService {
         if Catalog::is_config_text(path.module(), path.controller(), path.command()) {
             return Ok(self.redactor.redact_config_diff(&resp));
         }
-        Ok(self.redactor.redact(&resp))
+        if Catalog::is_pem_text(path.module(), path.controller(), path.command()) {
+            return Ok(self.redactor.redact_pem_text(&resp));
+        }
+        let resp = self.redact_read(&path, &resp)?;
+        Ok(if is_firmware(&path) { cap_response(resp, MAX_RESPONSE_BYTES) } else { resp })
+    }
+
+    /// Masquage d'une lecture : module `auth` d'abord (`domain::auth::sanitize`, contrôle de sortie des clés
+    /// d'API), puis masquage général.
+    fn redact_read(&self, path: &ApiPath, resp: &Value) -> Result<Value, ServiceError> {
+        if auth::is_auth(path) {
+            let clean = auth::sanitize(path, resp).map_err(ServiceError::Unexpected)?;
+            return Ok(self.redactor.redact(&clean));
+        }
+        Ok(self.redactor.redact(resp))
     }
 
     /// Vue réduite de `core/firmware/info`, jamais appelé : OPNsense 26.7.11 y renvoie d'un bloc les paquets locaux
@@ -638,6 +747,11 @@ impl OpnsenseService {
         let catalog = Catalog::embedded();
         catalog.is_safe_search(&path).map_err(ServiceError::InvalidInput)?;
         check_filters(filters)?;
+        if (opts.phrase.as_deref().is_some_and(|p| !p.is_empty()) || !filters.is_empty())
+            && let Some(refusal) = auth::phrase_refusal(path.module(), path.controller())
+        {
+            return Err(ServiceError::InvalidInput(refusal));
+        }
         let page = opts.page.unwrap_or(1).max(1);
         let (rows_per_page, bound) = bounded(&path, page, opts.rows.unwrap_or(50).clamp(1, MAX_ROWS))?;
         let offset = (page - 1).saturating_mul(rows_per_page);
@@ -657,10 +771,10 @@ impl OpnsenseService {
         let rows = rows
             .iter()
             .map(|r| {
-                let r = self.redactor.redact(r);
-                if opts.full { r } else { without_noise(r) }
+                let r = self.redact_read(&path, r)?;
+                Ok(if opts.full { r } else { without_noise(r) })
             })
-            .collect();
+            .collect::<Result<_, ServiceError>>()?;
         Ok(ApiSearchPage { path: path.to_string(), rows, total, page, rows_per_page })
     }
 
@@ -789,11 +903,19 @@ impl OpnsenseService {
                 self.api.post(&path, body.as_ref()).await.map_err(at)?
             }
         };
+        // Export de certificat : contrôle de sortie (jamais de clé privée), certificat public renvoyé tel quel.
+        let response = if overrides::system::is_certificate_export(&path) {
+            overrides::system::public_certificate(&resp, &self.redactor)
+                .map_err(|e| ServiceError::Unexpected(format!("{path} : {e}")))?
+        } else {
+            self.redactor.redact(&resp)
+        };
+        let response = if is_firmware(&path) { cap_response(response, MAX_RESPONSE_BYTES) } else { response };
         Ok(ActionOutcome {
             risk,
             reason,
             backup,
-            response: self.redactor.redact(&resp),
+            response,
             next_step: "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
             ..base
         })
