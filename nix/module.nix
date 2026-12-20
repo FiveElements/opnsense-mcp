@@ -70,7 +70,9 @@ let
     "MCP_ALLOWED_ORIGINS"
     "CREDENTIALS_DIRECTORY"
   ];
-  overriddenVariables = lib.filter (n: lib.elem n protectedVariables) (lib.attrNames cfg.extraEnvironment);
+  overriddenVariables = lib.filter (n: lib.elem n protectedVariables) (
+    lib.attrNames cfg.extraEnvironment
+  );
 
   # Groupe du processus : celui du socket (accès des clients), sinon celui du compte nommé, sinon dynamique.
   group =
