@@ -6,3 +6,4 @@ pub mod kinds;
 pub mod lockout;
 pub mod overrides;
 pub mod redact;
+pub mod text;

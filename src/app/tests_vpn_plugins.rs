@@ -111,7 +111,7 @@ async fn every_domain_kind_round_trips_through_the_service() {
         if crud.del.is_some() {
             fake = fake.on(&format!("{}/{UUID}", path(CrudVerb::Del)), json!({"result": "deleted"}));
         }
-        if let Some(c) = s.cascade {
+        for c in &s.cascades {
             fake = fake.on(
                 &KindId::of(c.kind).spec().search_path().unwrap().to_string(),
                 json!({"rows": [{"uuid": "c1", c.field: UUID}], "total": 1}),
@@ -391,4 +391,43 @@ async fn generated_key_stays_out_of_the_preimage_and_rollback_restores_the_old_o
     let ops = vec![BatchOp::Update { kind: k, uuid: UUID.into(), patch: obj(json!({"psk": "<generate>"})) }];
     let err = svc.transaction(ops, &yes(), &NoProgress).await.unwrap_err();
     assert!(matches!(err, ServiceError::InvalidInput(_)), "{err}");
+}
+
+/// Bascule seule (HAProxy, client ACME : l'état demandé est ignoré par OPNsense) : l'état est lu d'abord, aucun
+/// appel s'il est déjà celui demandé, sinon une bascule sans paramètre d'état.
+#[tokio::test]
+async fn flip_toggle_reads_the_state_and_never_inverts_it() {
+    let k = KindId::of("haproxy.settings.backend");
+    let s = k.spec();
+    let get = format!("{}/{UUID}", s.crud_path(CrudVerb::Get).unwrap());
+    let toggle = format!("{}/{UUID}", s.crud_path(CrudVerb::Toggle).unwrap());
+    let (svc, api, _) = service(
+        FakeApi::new()
+            .on(&get, json!({"backend": {"enabled": "1", "name": "b"}}))
+            .on(&toggle, json!({"result": "Disabled", "changed": true})),
+    );
+    svc.toggle(k, UUID, Some(true), &yes()).await.unwrap();
+    assert!(api.calls().iter().all(|c| !c.path.starts_with(&toggle)), "déjà activé : aucune bascule");
+    svc.toggle(k, UUID, Some(false), &yes()).await.unwrap();
+    assert_eq!(api.calls().iter().filter(|c| c.path == toggle).count(), 1);
+    // état illisible : refus plutôt qu'une bascule à l'aveugle
+    api.set(&get, json!({"backend": {"name": "b"}}));
+    assert!(svc.toggle(k, UUID, Some(true), &yes()).await.is_err());
+}
+
+/// Champs d'exécution de commande : refusés avant toute confirmation, aucun appel d'écriture.
+#[tokio::test]
+async fn command_fields_are_refused_before_confirmation() {
+    let (svc, api, _) = service(FakeApi::new());
+    let confirm = yes();
+    for (kind, item) in [
+        ("monit.settings.test", json!({"name": "t", "action": "exec", "path": "/bin/id"})),
+        ("nrpe.command.command", json!({"name": "c", "nrpecommand": "/bin/sh"})),
+        ("haproxy.settings.lua", json!({"name": "l", "content": "os.execute('id')"})),
+    ] {
+        let err = svc.create(KindId::of(kind), obj(item), false, &confirm).await.unwrap_err();
+        assert!(err.to_string().contains("GUI"), "{kind}: {err}");
+    }
+    assert!(confirm.asked().is_empty());
+    assert!(api.calls().iter().all(|c| c.method != "POST" || c.path.starts_with("core/backup")), "{:?}", api.paths());
 }

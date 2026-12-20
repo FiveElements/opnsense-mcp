@@ -155,7 +155,8 @@ fn cases() -> Vec<Case> {
             create: json!({"name": "iot", "color": "00ff00"}),
             created_field: "name",
             update: json!({"color": "0000ff"}),
-            sent: json!({"category": {"color": "0000ff"}}),
+            // name renvoyé : absent, CategoryController renommerait la catégorie à vide dans les règles et alias
+            sent: json!({"category": {"color": "0000ff", "name": "web"}}),
         },
         Case {
             kind: "firewall.group.item",
@@ -164,7 +165,8 @@ fn cases() -> Vec<Case> {
             create: json!({"ifname": "IOT", "members": "opt2,opt3"}),
             created_field: "members",
             update: json!({"members": "lan"}),
-            sent: json!({"group": {"members": "lan"}}),
+            // ifname renvoyé : absent, GroupController::refactor viderait interface/source/destination des règles
+            sent: json!({"group": {"members": "lan", "ifname": "ADMIN"}}),
         },
     ]
 }

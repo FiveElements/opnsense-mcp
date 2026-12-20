@@ -57,6 +57,9 @@ const OVERRIDES: &[Override] = &[
     Override { aliases: &["interfaces.vip"], notes: APPLY_INTERFACE, ..Override::new("interfaces.vip_settings.item") },
     // ---- routes et passerelles ----
     Override {
+        // RoutesController::setrouteAction lit $_POST['route']['network'] : absent du patch, il planifie la
+        // suppression de la route (/tmp/delete_route_<uuid>.todo), recréée à l'apply (coupure brève).
+        preserve_fields: &["network"],
         notes: &["une route vers le réseau d'administration ou via une mauvaise passerelle peut couper l'accès"],
         ..Override::new("routes.routes.route")
     },
@@ -319,16 +322,33 @@ const RULES: &[Rule] = &[
     // ---- sans confirmation ----
     rule("core/system/dismiss_status", Free, "acquitte une notification système"),
     // ---- confirmation simple ----
-    rule("captiveportal/session/disconnect", Confirm, "déconnecte un client du portail captif"),
-    rule("captiveportal/voucher/*", Confirm, "expire ou supprime des vouchers du portail captif"),
-    rule("ids/service/update_rules", Confirm, "télécharge les jeux de règles IDS (redémarre Suricata)"),
-    rule("ids/service/reload_rules", Confirm, "recharge les règles IDS"),
-    rule("ids/settings/toggle_rule", Confirm, "active ou désactive des règles installées (sid) ; actif après apply"),
-    rule("ids/settings/set_rule", Confirm, "change l'action d'une règle installée (sid) ; actif après apply"),
-    rule("ids/settings/toggle_ruleset", Confirm, "active ou désactive des jeux de règles IDS ; actif après apply"),
-    rule("ids/settings/set_ruleset", Confirm, "règle un jeu de règles IDS ; actif après apply"),
-    rule("ids/settings/set_rulesetproperties", Confirm, "propriétés des jeux de règles IDS ; actif après apply"),
-    rule("trafficshaper/service/flushreload", Confirm, "vide et recharge le shaper (files d'attente réinitialisées)"),
+    // (portail captif, IDS et traffic shaper sont des modules critiques : ces actions descendent sous le défaut
+    // par exception documentée)
+    rule("captiveportal/session/disconnect", Confirm, "déconnecte un client du portail captif")
+        .relaxing("déconnecte un seul client du portail, qui peut se reconnecter"),
+    rule(
+        "captiveportal/voucher/drop_voucher_group",
+        Critical,
+        "supprime un groupe de vouchers (irréversible : clients du portail déconnectés)",
+    ),
+    rule("captiveportal/voucher/*", Confirm, "expire ou supprime des vouchers du portail captif")
+        .relaxing("vouchers individuels du portail (expiration, nettoyage des vouchers expirés)"),
+    rule("ids/service/update_rules", Confirm, "télécharge les jeux de règles IDS (redémarre Suricata)")
+        .relaxing("mise à jour des jeux de règles déjà choisis ; le mode IPS se règle par ids.settings (critique)"),
+    rule("ids/service/reload_rules", Confirm, "recharge les règles IDS")
+        .relaxing("recharge les règles déjà enregistrées, sans changer le mode ni les interfaces"),
+    rule("ids/settings/toggle_rule", Confirm, "active ou désactive des règles installées (sid) ; actif après apply")
+        .relaxing("enregistré seulement : l'apply IDS qui le charge est critique"),
+    rule("ids/settings/set_rule", Confirm, "change l'action d'une règle installée (sid) ; actif après apply")
+        .relaxing("enregistré seulement : l'apply IDS qui le charge est critique"),
+    rule("ids/settings/toggle_ruleset", Confirm, "active ou désactive des jeux de règles IDS ; actif après apply")
+        .relaxing("enregistré seulement : l'apply IDS qui le charge est critique"),
+    rule("ids/settings/set_ruleset", Confirm, "règle un jeu de règles IDS ; actif après apply")
+        .relaxing("enregistré seulement : l'apply IDS qui le charge est critique"),
+    rule("ids/settings/set_rulesetproperties", Confirm, "propriétés des jeux de règles IDS ; actif après apply")
+        .relaxing("enregistré seulement : l'apply IDS qui le charge est critique"),
+    rule("trafficshaper/service/flushreload", Confirm, "vide et recharge le shaper (files d'attente réinitialisées)")
+        .relaxing("recharge la configuration du shaper déjà enregistrée (files réinitialisées, pas de règle nouvelle)"),
     // ---- confirmation renforcée ----
     rule("core/firmware/update", Critical, "mise à jour : services redémarrés, redémarrage possible"),
     rule("core/firmware/upgrade", Critical, "mise à niveau majeure : redémarrage, échec = accès console nécessaire"),

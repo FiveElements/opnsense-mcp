@@ -60,10 +60,10 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   depuis les réservations) est vue comme une dérive.
 - **Pre-images et rollback** : avant chaque update/toggle/delete, l'objet brut (`get_*`, secrets compris, en mémoire
   seulement, `Debug` masqué, jamais sérialisé ni journalisé) ; après un create, l'uuid ; pour la suppression d'un objet
-  dont le kind porte une `cascade` (ex. surcharge d'hôte Unbound → alias), les objets supprimés avec lui. Si l'apply est refusé, si un write d'un lot échoue, ou sur `rollback_pending`,
+  dont le kind porte des `cascades` (ex. surcharge d'hôte Unbound → alias ; connexion IPsec → locals, remotes, children), les objets supprimés avec lui. Si l'apply est refusé, si un write d'un lot échoue, ou sur `rollback_pending`,
   les mutations sont rejouées en ordre inverse : `del` des créés, `set` de l'ancienne valeur (selects aplatis), `add` des
   supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les alias Unbound rattachés au nouveau
-  parent, via le champ `cascade.field`). Aucun apply après rollback. La sauvegarde de référence reste le filet de dernier recours.
+  parent, via le champ `Cascade::field`). Aucun apply après rollback. La sauvegarde de référence reste le filet de dernier recours.
 - **États** : `applied`, `partial` (write d'un lot en échec, précédents défaits), `not_loaded` (apply refusé par OPNsense,
   tout défait), `partial_rollback_failed` (un rejeu a échoué : les mutations concernées restent en attente, référence toujours
   protégée), `refused_stale`, `indeterminate` (réponse de l'apply perdue : rien n'est défait ni relancé), `api_unreachable`
@@ -78,7 +78,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - **Une cible par apply** : l'apply liste les autres cibles en attente (`pending_targets`, aussi dans la question) ; un lot
   (`OpnsenseService::transaction`, une seule confirmation pour tout le lot) est refusé s'il vise plusieurs cibles ou si des
   écritures non appliquées existent déjà.
-- **Registre** : tout est piloté par les champs de `KindSpec` (`cascade`, `preserve_fields`, `toggle_mode`, `crud`,
+- **Registre** : tout est piloté par les champs de `KindSpec` (`cascades`, `preserve_fields`, `toggle_mode`, `crud`,
   `search_command`), jamais par l'id. Un kind sans commande de recherche (`bind.domain.domain`,
   `proxy.settings.remote_blacklist`) n'a pas d'empreinte possible : ses écritures sont refusées (lecture incomplète).
 - **Outil `action`** : hors changeset (pas de pre-image ni de rollback : ses effets ne sont pas des CRUD de collection). Sa
@@ -95,7 +95,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   nom (`getHostOverrideAction` → `get_host_override`, noun `host_override`) ; un groupe devient un kind s'il a un `get` à paramètre
   qui appelle `getBase` (ou l'ancien style `getNodeByReference` + `array("clé" => …getNodes())`) et un `add` ou un `set`. Un verbe
   sans action du même nom est retrouvé par le chemin du modèle (`searchBase('jobs.job')` → `search_jobs`). On relève aussi :
-  sens du toggle (2e paramètre `$disabled` = inversé, absent = bascule), application (`apply` hérité de `FilterBaseController` →
+  sens du toggle (2e paramètre `$disabled` = inversé, absent **ou jamais lu dans le corps** = bascule, cas de HAProxy et du client ACME qui déclarent `$enabled` sans le passer à `toggleBase`), application (`apply` hérité de `FilterBaseController` →
   rechargement pf ; sinon `reconfigure` du contrôleur ; sinon `reconfigure` du contrôleur `service` du module), champs secrets
   (`PasswordField` ou nom reconnu par le `Redactor`) et séparateurs de liste autres que la virgule (`AliasContentField`,
   `<FieldSeparator>`), lus dans le XML du modèle. Chaque commande est vérifiée dans le catalogue embarqué. 208 kinds en 26.7.11.
@@ -110,12 +110,18 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `CRITICAL_WRITE_MODULES` (interfaces, routes, routing, trust) et par surcharge (Kea subnet et peer, WireGuard server, NAT, ACL
   Unbound, plages dnsmasq…). Delete est toujours confirmé ; désactiver ou basculer aussi.
 - **Comportements génériques du service** (aucun test sur l'identité d'un kind dans `app/service.rs`) : `system_rows` (lignes
-  générées en lecture seule, paramètre `scope`), `cascade` (compte des objets supprimés avec l'objet, cité dans la confirmation),
+  générées en lecture seule, paramètre `scope`), `cascades` (compte des objets supprimés avec l'objet, cité dans la confirmation),
   `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide), `secret_fields` (masqués en plus des noms
-  reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted`.
+  reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted` (un `toggle(enabled=…)` sur une bascule `Flip` lit
+  d'abord l'état, `KindSpec::enabled_state` : `enabled`, sinon `disabled` inversé ; rien n'est envoyé si l'état est déjà
+  le bon, refus si l'état est illisible), `exec_fields` (section « Exécution de commandes »).
+- **Alias courts et suggestions** : alias courts déclarés dans `OVERRIDES` (`caddy.reverse_proxy`, `acme.certificate`,
+  `routes.gateway`, `openvpn.instance`, `ipsec.*`, `haproxy.*`, `nginx.*`, `frr.*`…) ; un nom inconnu est refusé par
+  `unknown_kind_message`, avec les trois kinds les plus proches (`Registry::suggest` : distance d'édition sur l'id et les
+  alias, ou par segment avec préfixes acceptés).
 - **Surcharger un kind** (`domain/overrides.rs` ou le fichier du domaine) : ajouter
   `Override { champ: valeur, ..Override::new("module.controller.noun") }` à `OVERRIDES`. Champs : `aliases`, `description`,
-  `apply_risk`, `critical_writes`, `separators`, `secret_fields`, `system_rows`, `toggle_mode`, `cascade`, `preserve_fields`,
+  `apply_risk`, `critical_writes`, `separators`, `secret_fields`, `system_rows`, `toggle_mode`, `cascades`, `exec_fields`, `preserve_fields`,
   `read_only`, `apply_none`, `apply` (autre endpoint d'application), `notes` (montrées dans `list_kinds`). Un type sans contrôleur CRUD détectable s'ajoute dans
   `MANUAL` ; un type à retirer dans `DENIED_KINDS`. Le test `every_endpoint_exists_in_catalog` vérifie chaque chemin. Un
   comportement nouveau se code une fois dans le service, piloté par un champ de `KindSpec`, jamais par un id.
@@ -186,7 +192,28 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   chargement du registre, testée) ; `from_settings` garde `apply_risk.max(dérivé)`. Une règle d'action de domaine ne peut
   pas ouvrir un endpoint exclu des lectures (auth, sauvegardes, générateurs) sauf si elle est elle-même `forbidden`.
   **Exception explicite** : `relax: Some("raison")` sur `Override` ou `Rule::relaxing("raison")`, revue au cas par cas
-  (aucune en 26.7.11). Test : `domain_rules_never_relax_central_rules_silently`.
+  (règles d'action annotées : `find_references`, mise à jour et déplacement d'alias/règles, sessions IPsec, vouchers du
+  portail…). Une règle de domaine sans `relax` ne descend pas non plus sous le défaut critique de son module
+  (`module_default_risk`, `CRITICAL_APPLY_MODULES`) : `find_rule` la relève. Tests :
+  `domain_rules_never_relax_central_rules_silently`, `domain_rules_below_a_critical_module_default_are_justified`.
+  **Jamais assouplissable, même avec `relax`** : rouvrir un kind en lecture seule (apply, keygen, toggle), retirer un
+  champ secret (contrôlé après toutes les surcharges dans `Registry::build`), déclarer à état une bascule `Flip`,
+  retirer la confirmation des écritures d'un kind qui exécute des commandes.
+- **Exécution de commandes** (`ExecField`, `Exec::{Forbidden, ForbiddenValues, Critical}`, relevés dans le source
+  26.7.11) : décision : une commande, un script ou du code arbitraire exécuté par le pare-feu n'est jamais écrit par le
+  serveur (`Forbidden` : `path`/`start`/`stop` de Monit, `type=custom`, test `action=exec`, `nrpecommand` et
+  `arguments` NRPE, `command` d'un userparameter Zabbix, `content` d'un script Lua HAProxy, `remote_ssh_command` et
+  `type=configd_remote_ssh` du client ACME, `path` de relayd par `ACTION_EXEC_FIELDS`). Choisir une action configd dans
+  une liste fermée (`command`/`parameters` de cron, `configd` et `configd_generic_command` ACME), injecter des options
+  brutes (`customOptions` HAProxy) ou désigner un hôte de destination (`sftp_host`, `remote_ssh_host`) reste permis en
+  `Critical` : `critical_writes` et apply critique forcés, et `KindSpec::exec_notice` ajoute à la confirmation chaque
+  valeur envoyée **en entier** (secrets masqués, invisibles retirés). `KindSpec::check_write` refuse avant toute question
+  (create, update, settings) ; `actions::check_body` refuse le même champ dans le corps d'une action du module (un `set`
+  global écrit aussi les collections). Test : `no_kind_writes_a_command_field_without_critical_confirmation`.
+- **Valeurs écrites et texte montré** : `item::check_values` refuse contrôles (sauf tabulation, et retours ligne dans un
+  champ multi-ligne ou à séparateur `\n`), caractères invisibles et bidirectionnels (`text::is_invisible`) ; les pre-images
+  rejouées par un rollback n'y passent pas. Tout texte venu d'OPNsense ou de l'agent et montré à l'humain passe par
+  `text::for_human` (invisibles retirés, contrôles en espaces, troncature annoncée avec la longueur réelle).
 - **Intégration au changeset** (aucun chemin d'écriture propre à un domaine) :
   - *settings* : voir « Kinds settings » (empreinte par champ, pre-image partielle, rollback ciblé) ;
   - *keygen* : la clé est générée après la confirmation et injectée dans le corps envoyé ; la mutation journalisée garde
@@ -205,15 +232,18 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - WireGuard : `setClientAction` repart de `servers=[]` (préservé) ; `delClientAction` retire le pair des `peers` ;
   `privkey` d'instance obligatoire (`<generate>`). OpenVPN : `gen_key` accepte `secret`, `tls-auth`, `tls-crypt`,
   `tls-crypt-v2-server` ; clés statiques sans toggle. IPsec : `delConnectionAction` supprime locals, remotes et
-  children (la cascade comptée est celle des children) ; `get_connection` ajoute `uuid`/`org_uuid`.
-- Plugins : HAProxy, nginx, Caddy et FRR (BGP/OSPF/OSPFv3) en SafeDelete ; toggles FRR et frontend HAProxy = bascules ;
+  children (trois cascades, comptées et restaurées par un rollback) ; `get_connection` ajoute `uuid`/`org_uuid`.
+- Plugins : HAProxy, nginx, Caddy et FRR (BGP/OSPF/OSPFv3) en SafeDelete ; toggles FRR, HAProxy et client ACME = bascules (détectées par le générateur) ;
   client ACME en `search/get/add/update/del/toggle` nus ; ZeroTier écrit sans apply (`join`/`leave`) et renvoie
   `not_found`/`service_not_enabled` en `result` ; Telegraf, CrowdSec, ntopng n'ont que des réglages globaux.
 - Masquage : par nom, seulement si la valeur peut porter un secret. Restent affichés sous un nom évocateur : nombres et
   booléens (`dnscrypt.cert` des statistiques Unbound), arbres de compteurs, listes d'options d'un select (valeurs fermées :
   `d_nat.pass`, `key` de `limit_zone` nginx), communautés BGP (`ASN:n`, `ASN:a:b`, noms bien connus), variables nginx
   connues, `pass` = `pass`. Noms non secrets : `hash_algorithm`, `lagghash`, `removeprivateas`, `wpa_key_mgmt`,
-  `private` (membres d'un pont), `certificate` (référence de certificat). Les champs déclarés secrets par le modèle sont
+  `private` (membres d'un pont), `certificate` (référence de certificat). Ajoutés en 26.7.11 : `dns_namecheap_api`,
+  `dns_dnsexit_api` (surcharges : `_api` n'est pas un suffixe secret, `dns_ispconfig_api` est une URL), `dns_kas_authdata`,
+  `dns_netcup_pw` (suffixe `_pw`, fragment `authdata`), `auth_cookie` de Tor. Les champs `UpdateOnlyTextField` du source (`password`, `setupKey`, `api_key`, `basicauthpass`…)
+  sont tous déjà reconnus par leur nom. Les champs déclarés secrets par le modèle sont
   toujours masqués ; `<set>`/`<empty>` est calculé une seule fois (une valeur vide n'est jamais `<set>`). La détection par
   contenu (PEM, PEM en base64, clé base64 de 32 octets) s'applique partout, y compris sous ces noms. Les clés publiques
   WireGuard apparaissent masquées dans les diffs (détection par contenu) mais lisibles par `get`.
@@ -325,7 +355,6 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Audit des dernières modifications via `core/backup/backups/this`.
 - Kinds « settings » : détection par le générateur des `get`/`set` hérités ; settings et `<generate>` dans un lot.
 - Anti-lockout en lot : contrôle avant les écritures (simulation sur les objets du lot) plutôt qu'après.
-- Non-assouplissement : étendre `check_not_relaxed` aux autres champs (`read_only`, `secret_fields` retirés…).
 - Contrôles métier (plages DHCP hors pool…), `MANUAL` pour les contrôleurs atypiques (`bind/domain` à trois `add`,
   `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`).
 - Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff.

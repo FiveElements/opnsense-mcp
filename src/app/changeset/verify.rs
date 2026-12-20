@@ -8,7 +8,7 @@ use super::fingerprint::fetch_collection;
 use crate::{
     domain::{
         item,
-        kinds::{CrudVerb, KindSpec, ToggleMode},
+        kinds::{CrudVerb, KindSpec},
     },
     opnsense::{ApiError, OpnsenseApi},
 };
@@ -103,15 +103,12 @@ pub(crate) async fn verify_toggle(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    // Toggle inversé (firewall/d_nat) : l'état est porté par « disabled » (1 = désactivé).
-    let inverted = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Inverted);
-    let field = if inverted { "disabled" } else { "enabled" };
-    let (Some(now), Some(before)) = (now.get(field), before.get(field)) else {
-        return Verified::Unknown(format!("champ {field} absent"));
+    // État porté par « enabled », sinon par « disabled » (1 = désactivé : NAT de destination, passerelles).
+    let (Some(now), Some(before)) = (spec.enabled_state(&now), spec.enabled_state(&before)) else {
+        return Verified::Unknown("champ enabled/disabled absent".into());
     };
-    let (now, before) = (item::as_text(now), item::as_text(before));
     let applied = match enabled {
-        Some(e) => now == if e != inverted { "1" } else { "0" },
+        Some(e) => now == e,
         None => now != before,
     };
     if applied { Verified::Applied(None) } else { Verified::NotApplied }

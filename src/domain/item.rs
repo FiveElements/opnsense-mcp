@@ -145,6 +145,49 @@ fn normalize_into(
     Ok(())
 }
 
+/// Champs dont la valeur est multi-ligne par nature (PEM, clés statiques, contenus et options brutes) ; les champs
+/// dont le séparateur de liste est le retour ligne le sont aussi.
+const MULTILINE_FIELDS: &[&str] = &[
+    "content",
+    "crt_payload",
+    "prv_payload",
+    "csr_payload",
+    "crt",
+    "prv",
+    "csr",
+    "key",
+    "publicKey",
+    "privateKey",
+    "customOptions",
+    "ssl_customOptions",
+];
+
+/// Valeurs écrites par l'agent (patch normalisé) : refuse les caractères qui n'ont rien à faire dans une valeur de
+/// configuration, contrôles (sauf tabulation, et retours ligne dans un champ multi-ligne) et caractères invisibles
+/// ou bidirectionnels. OPNsense accepte sauts de ligne et caractères spéciaux par défaut (`TextField`) : un retour
+/// ligne recopié dans un fichier de configuration généré y ajouterait une directive. `newline_sep(champ)` : le
+/// séparateur de liste du champ est le retour ligne. Les pre-images rejouées par un rollback ne passent pas ici.
+pub fn check_values(patch: &Map<String, Value>, newline_sep: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    let mut all = Vec::new();
+    leaves(patch, "", &mut all);
+    for (full, v) in all {
+        let text = as_text(v);
+        let last = full.rsplit('.').next().unwrap_or(&full);
+        let multiline = newline_sep(&full) || MULTILINE_FIELDS.contains(&last);
+        let bad = text.chars().find(|&c| {
+            (c.is_control() && c != '\t' && !(multiline && (c == '\n' || c == '\r'))) || super::text::is_invisible(c)
+        });
+        if let Some(c) = bad {
+            return Err(format!(
+                "champ '{}' : caractère U+{:04X} refusé (contrôle, retour ligne hors champ multi-ligne, ou caractère invisible)",
+                super::text::for_human(&full, 80),
+                u32::from(c)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn leaf_text(field: &str, v: &Value, sep: &str) -> Result<String, String> {
     Ok(match v {
         Value::Array(items) => {

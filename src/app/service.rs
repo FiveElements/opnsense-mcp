@@ -295,12 +295,6 @@ const FETCH_CHUNK: u64 = 50;
 const NOISE_PREFIXES: &[&str] = &["sort_", "in_block_", "in_pass_", "out_block_", "out_pass_"];
 const NOISE_FIELDS: &[&str] = &["eval_match"];
 
-/// Services dont l'arrêt/redémarrage peut couper l'accès d'administration ou la journalisation.
-const PROTECTED_SERVICES: &[&str] = &["webgui", "configd", "pf", "filter", "openssh", "sshd", "login"];
-const PROTECTED_SERVICE_PREFIXES: &[&str] = &["syslog"];
-/// Services réseau critiques : confirmation avec avertissement renforcé.
-const CRITICAL_SERVICE_PREFIXES: &[&str] = &["unbound", "kea", "wireguard", "caddy", "dpinger"];
-
 /// Sondes de l'API après rechargement du pare-feu.
 const PROBE_ATTEMPTS: u32 = 3;
 #[cfg(not(test))]
@@ -973,6 +967,8 @@ impl OpnsenseService {
         patch: &Map<String, Value>,
     ) -> Result<(Map<String, Value>, Vec<String>), ServiceError> {
         let mut patch = item::normalize_patch(patch, &|f| spec.separator(f)).map_err(ServiceError::InvalidInput)?;
+        // Champs d'exécution de commandes interdits et caractères de contrôle refusés avant toute confirmation.
+        spec.check_write(&patch).map_err(ServiceError::InvalidInput)?;
         let ignored = item::strip_masked(&mut patch);
         Ok((patch, ignored))
     }
@@ -1090,29 +1086,45 @@ impl OpnsenseService {
             (Some(e), ToggleMode::Target) => Ok(path.arg(if e { "1" } else { "0" })?),
             // firewall/d_nat : le paramètre est « disabled » (1 = désactiver).
             (Some(e), ToggleMode::Inverted) => Ok(path.arg(if e { "0" } else { "1" })?),
-            (Some(_), ToggleMode::Flip) => {
-                Err(ServiceError::InvalidInput(format!("{} ne permet qu'une bascule : omettre 'enabled'", spec.id)))
-            }
-            (None, _) => Ok(path),
+            // bascule seule : l'état demandé est obtenu en lisant l'état courant (voir `flip_needed`)
+            (Some(_), ToggleMode::Flip) | (None, _) => Ok(path),
+        }
+    }
+
+    /// Toggle à bascule seule (`ToggleMode::Flip`, haproxy, acmeclient… : OPNsense inverse l'état sans lire de
+    /// paramètre) avec un état demandé : faut-il basculer ? `false` si l'objet y est déjà ; refus si l'état courant
+    /// est illisible (basculer à l'aveugle pourrait désactiver au lieu d'activer).
+    fn flip_needed(spec: &'static KindSpec, current: &Value, enabled: Option<bool>) -> Result<bool, ServiceError> {
+        let flip = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Flip);
+        match (flip, enabled) {
+            (true, Some(e)) => match spec.enabled_state(current) {
+                Some(state) => Ok(state != e),
+                None => Err(ServiceError::InvalidInput(format!(
+                    "{} : toggle à bascule seule et état actuel illisible ; omettre 'enabled' pour basculer",
+                    spec.id
+                ))),
+            },
+            _ => Ok(true),
         }
     }
 
     /// Objets supprimés en cascade avec `uuid` (champ `cascade` du kind : ex. alias d'une surcharge d'hôte
     /// Unbound), pre-images comprises. `None` si la liste n'a pas pu être lue.
     async fn cascade_children(&self, kind: KindId, uuid: &str) -> Option<Vec<CascadeChild>> {
-        let Some(cascade) = kind.spec().cascade else { return Some(vec![]) };
-        let child_spec = KindId::parse(cascade.kind)?.spec();
-        let rows = fingerprint::fetch_collection(&*self.api, child_spec).await.ok()?;
         let mut children = Vec::new();
-        for r in rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)) {
-            let Some(child) = r.get("uuid").and_then(Value::as_str) else { continue };
-            if let Some(pre) = fetch_raw(&*self.api, child_spec, child).await.ok()? {
-                children.push(CascadeChild {
-                    spec: child_spec,
-                    uuid: child.to_owned(),
-                    preimage: Preimage::new(pre),
-                    parent_field: cascade.field,
-                });
+        for cascade in &kind.spec().cascades {
+            let child_spec = KindId::parse(cascade.kind)?.spec();
+            let rows = fingerprint::fetch_collection(&*self.api, child_spec).await.ok()?;
+            for r in rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)) {
+                let Some(child) = r.get("uuid").and_then(Value::as_str) else { continue };
+                if let Some(pre) = fetch_raw(&*self.api, child_spec, child).await.ok()? {
+                    children.push(CascadeChild {
+                        spec: child_spec,
+                        uuid: child.to_owned(),
+                        preimage: Preimage::new(pre),
+                        parent_field: cascade.field,
+                    });
+                }
             }
         }
         Some(children)
@@ -1159,11 +1171,12 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 (format!(
-                    "Créer {} ({}) ? Champs : {}.{}",
+                    "Créer {} ({}) ? Champs : {}.{}{}",
                     spec.id,
                     summarize(&self.redactor.redact_fields(&Value::Object(op.sent.clone()), &spec.secret_fields)),
                     sanitize(&fields.join(", ")),
-                    Self::write_warning(spec)
+                    Self::write_warning(spec),
+                    spec.exec_notice(&op.sent)
                 ) + &keygen_warning(keygen))
                     .as_str(),
             )
@@ -1248,11 +1261,12 @@ impl OpnsenseService {
             self.require_confirmation(
                 confirmer,
                 &(format!(
-                    "Modifier {} {uuid} ({}) ? Champs : {}.{}",
+                    "Modifier {} {uuid} ({}) ? Champs : {}.{}{}",
                     spec.id,
                     self.summary(spec, &current),
                     sanitize(&fields.join(", ")),
-                    Self::write_warning(spec)
+                    Self::write_warning(spec),
+                    spec.exec_notice(&patch)
                 ) + &keygen_warning(keygen)),
             )
             .await?;
@@ -1302,7 +1316,7 @@ impl OpnsenseService {
         // Les règles automatiques/legacy n'ont pas d'objet MVC : refus ici, avant toute sauvegarde.
         let current = self.fetch_writable(spec, uuid).await?;
         let mut message = format!("Supprimer {} {uuid} ? {}", spec.id, self.summary(spec, &current));
-        if let Some(cascade) = spec.cascade {
+        for &cascade in &spec.cascades {
             message.push_str(&match self.count_cascade(cascade, uuid).await {
                 Some(0) => format!(" (aucun objet {} rattaché)", cascade.kind),
                 Some(n) => {
@@ -1383,6 +1397,21 @@ impl OpnsenseService {
         let path = Self::toggle_path(spec, uuid, enabled)?;
         let _guard = self.write_lock.lock().await;
         let current = self.fetch_writable(spec, uuid).await?;
+        if !Self::flip_needed(spec, &current, enabled)? {
+            return Ok(WriteOutcome {
+                kind: spec.id.as_str(),
+                action: "toggle",
+                uuid: Some(uuid.into()),
+                dry_run: false,
+                changes: vec![],
+                backup: None,
+                reference_backup: None,
+                ignored_fields: vec![],
+                response: Value::Null,
+                warnings: vec![],
+                next_step: "aucun changement : déjà dans l'état demandé".into(),
+            });
+        }
         // Désactiver (ou basculer sans savoir dans quel sens) peut couper un service : confirmation.
         if spec.critical_writes || enabled != Some(true) {
             self.require_confirmation(
@@ -2170,6 +2199,9 @@ impl OpnsenseService {
                 let spec = kind.spec();
                 let path = Self::toggle_path(spec, &uuid, enabled)?;
                 let current = self.fetch_writable(spec, &uuid).await?;
+                if !Self::flip_needed(spec, &current, enabled)? {
+                    return Ok((None, format!("{} {} : déjà dans l'état demandé", spec.id, sanitize(&uuid))));
+                }
                 let line = format!(
                     "{} {} {} ({})",
                     toggle_verb(enabled).to_lowercase(),
@@ -2231,7 +2263,7 @@ impl OpnsenseService {
         if let Some(id) = instance.filter(|s| !s.is_empty()) {
             path = path.arg(id)?;
         }
-        if action != ServiceAction::Start && is_protected_service(name) {
+        if action != ServiceAction::Start && crate::domain::actions::is_protected_service(name) {
             return Err(ServiceError::InvalidInput(format!(
                 "{} du service {} refusé : il peut couper l'accès d'administration ou la journalisation (utiliser la console)",
                 action.as_str(),
@@ -2240,8 +2272,7 @@ impl OpnsenseService {
         }
         let _guard = self.write_lock.lock().await;
         if action != ServiceAction::Start {
-            let lower = name.to_ascii_lowercase();
-            let warning = if CRITICAL_SERVICE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            let warning = if crate::domain::actions::is_critical_service(name) {
                 " ATTENTION : service réseau critique (DNS/DHCP/VPN/proxy/passerelles), coupure pour les clients."
             } else {
                 ""
@@ -2351,11 +2382,6 @@ fn system_rule_error(uuid: &str) -> ServiceError {
     ))
 }
 
-fn is_protected_service(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    PROTECTED_SERVICES.contains(&n.as_str()) || PROTECTED_SERVICE_PREFIXES.iter().any(|p| n.starts_with(p))
-}
-
 fn crud_path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ServiceError> {
     match &spec.crud {
         None => Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
@@ -2381,13 +2407,9 @@ fn split_service_id(row: &Value) -> (Value, Value) {
 }
 
 /// Neutralise une valeur venant d'OPNsense ou de l'agent avant de la montrer à l'humain qui confirme.
+/// Contrôles remplacés, caractères invisibles et bidirectionnels retirés, troncature annoncée (`domain::text`).
 fn sanitize(s: &str) -> String {
-    let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let mut out: String = clean.chars().take(80).collect();
-    if clean.chars().count() > 80 {
-        out.push('…');
-    }
-    out
+    crate::domain::text::for_human(s, 80)
 }
 
 /// Résumé court d'un objet pour les messages de confirmation.
@@ -2410,7 +2432,9 @@ mod unit {
     #[test]
     fn sanitize_strips_control_and_truncates() {
         assert_eq!(sanitize("a\nb\tc"), "a b c");
-        assert_eq!(sanitize(&"x".repeat(100)).chars().count(), 81);
+        assert_eq!(sanitize(&"x".repeat(100)), format!("{}… (100 caractères)", "x".repeat(80)));
+        // contrôles bidirectionnels et espaces de largeur nulle retirés du texte montré à l'humain
+        assert_eq!(sanitize("sans\u{200B} impact\u{202E}lmth.exe"), "sans impactlmth.exe");
     }
 
     #[test]
@@ -2422,6 +2446,7 @@ mod unit {
 
     #[test]
     fn protected_services() {
+        use crate::domain::actions::is_protected_service;
         for n in ["webgui", "configd", "pf", "filter", "openssh", "login", "syslog-ng", "SYSLOG"] {
             assert!(is_protected_service(n), "{n}");
         }

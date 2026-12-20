@@ -17,7 +17,7 @@
       "set": "update",
       "del": "del",
       "toggle": "toggle",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "acmeclient/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
@@ -40,7 +40,7 @@
       "set": "update",
       "del": "del",
       "toggle": "toggle",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "acmeclient/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
@@ -81,7 +81,7 @@
       "set": "update",
       "del": "del",
       "toggle": "toggle",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "acmeclient/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -100,7 +100,7 @@
       "set": "update",
       "del": "del",
       "toggle": "toggle",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "acmeclient/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
@@ -178,6 +178,7 @@
         "dns_namesilo_key",
         "dns_nederhost_key",
         "dns_netcup_key",
+        "dns_netcup_pw",
         "dns_njalla_token",
         "dns_nsone_key",
         "dns_nsupdate_key",
@@ -229,6 +230,7 @@
         "dns_hexonet_password",
         "dns_1984hosting_password",
         "dns_1984hosting_totp_secret",
+        "dns_kas_authdata",
         "dns_dnsmint_api_key",
         "dns_desec_token",
         "dns_infomaniak_token",
@@ -1233,7 +1235,7 @@
       "set": "set_action",
       "del": "del_action",
       "toggle": "toggle_action",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1252,7 +1254,7 @@
       "set": "set_backend",
       "del": "del_backend",
       "toggle": "toggle_backend",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1271,7 +1273,7 @@
       "set": "set_cpu",
       "del": "del_cpu",
       "toggle": "toggle_cpu",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1346,7 +1348,7 @@
       "set": "set_group",
       "del": "del_group",
       "toggle": "toggle_group",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1382,7 +1384,7 @@
       "set": "set_lua",
       "del": "del_lua",
       "toggle": "toggle_lua",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1401,7 +1403,7 @@
       "set": "setmailer",
       "del": "delmailer",
       "toggle": "togglemailer",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1437,7 +1439,7 @@
       "set": "setresolver",
       "del": "delresolver",
       "toggle": "toggleresolver",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1456,7 +1458,7 @@
       "set": "set_server",
       "del": "del_server",
       "toggle": "toggle_server",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure"
     },
@@ -1475,7 +1477,7 @@
       "set": "set_user",
       "del": "del_user",
       "toggle": "toggle_user",
-      "toggle_mode": "target",
+      "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
       "apply_kind": "reconfigure",
       "secret_fields": [
@@ -3706,7 +3708,10 @@
       "toggle": "togglehidservauth",
       "toggle_mode": "flip",
       "apply": "tor/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "secret_fields": [
+        "auth_cookie"
+      ]
     },
     {
       "id": "tor.hiddenservice.service",

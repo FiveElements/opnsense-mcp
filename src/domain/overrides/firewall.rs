@@ -113,6 +113,9 @@ const OVERRIDES: &[Override] = &[
     Override {
         aliases: &["firewall.category"],
         description: Some("Catégories (étiquettes) des règles et alias"),
+        // CategoryController::setItemAction compare le nom posté à l'ancien : absent (null), il « renomme » la
+        // catégorie à vide dans toutes les règles et alias qui la portent.
+        preserve_fields: &["name"],
         notes: &[
             "écriture effective immédiatement, sans apply ; pas de toggle",
             "suppression refusée si la catégorie est utilisée",
@@ -122,8 +125,14 @@ const OVERRIDES: &[Override] = &[
     Override {
         aliases: &["firewall.group"],
         description: Some("Groupes d'interfaces (règles communes à plusieurs interfaces)"),
+        // GroupController::setItemAction : un ifname absent du patch vaut null et déclenche Group::refactor(ancien,
+        // null), qui vide interface/source/destination de toutes les règles et NAT du groupe, sauvegardé aussitôt.
+        preserve_fields: &["ifname"],
+        // un groupe porte des règles de filtrage et de NAT : chaque écriture est confirmée
+        critical_writes: Some(true),
         notes: &[
-            "ifname : nom du groupe ; members : interfaces (liste) ; pas de toggle",
+            "ifname : nom du groupe (renvoyé tel quel à chaque update, sinon OPNsense viderait les règles du groupe) ; members : interfaces (liste) ; pas de toggle",
+            "renommer un groupe (ifname) réécrit toutes les règles et NAT qui le référencent, immédiatement",
             "suppression refusée si le groupe est utilisé",
             "apply = firewall/group/reconfigure : enregistre les interfaces puis recharge tout le pare-feu, après contrôle anti-lockout",
         ],
@@ -142,20 +151,22 @@ const RULES: &[Rule] = &[
     ),
     rule("diagnostics/firewall/del_state", Confirm, "coupe une connexion (état pf)"),
     rule("diagnostics/firewall/flush_sources", Confirm, "vide la table des sources pf (limites de connexions)"),
-    // ---- tables d'alias (effet immédiat) ----
-    rule("firewall/alias_util/find_references", Free, "lecture : alias contenant une adresse (body {ip})"),
+    // ---- tables d'alias (effet immédiat, hors changeset et hors anti-lockout) ----
+    rule("firewall/alias_util/find_references", Free, "lecture : alias contenant une adresse (body {ip})")
+        .relaxing("lecture seule (recherche des alias qui contiennent une IP), POST exigé par OPNsense"),
     rule(
         "firewall/alias_util/add",
-        Confirm,
-        "ajoute une adresse à un alias : table pf immédiate, enregistrée dans la configuration pour host/network",
+        Critical,
+        "ajoute une adresse à un alias : table pf modifiée immédiatement (hors changeset, sans contrôle anti-lockout), enregistrée pour host/network",
     ),
     rule(
         "firewall/alias_util/delete",
-        Confirm,
-        "retire une adresse d'un alias : table pf immédiate, enregistrée pour host/network ; perte d'accès si l'alias autorise l'administration",
+        Critical,
+        "retire une adresse d'un alias : table pf modifiée immédiatement (hors changeset, sans contrôle anti-lockout) ; perte d'accès si l'alias autorise l'administration",
     ),
     rule("firewall/alias_util/flush", Critical, "vide une table pf : perte d'accès si elle autorise l'administration"),
-    rule("firewall/alias/update", Confirm, "rafraîchit les alias GeoIP ou bogons (téléchargements)"),
+    rule("firewall/alias/update", Confirm, "rafraîchit les alias GeoIP ou bogons (téléchargements)")
+        .relaxing("rafraîchit le contenu des alias externes déjà configurés, sans changer les règles"),
     rule("firewall/alias/import", Critical, "importe ou remplace des alias en masse"),
     // ---- règles et NAT ----
     rule(
@@ -167,10 +178,17 @@ const RULES: &[Rule] = &[
         "firewall/*/move_rule_before",
         Confirm,
         "réordonne des règles (la sémantique change ; actif après apply)",
-    ),
-    rule_post("firewall/*/toggle_rule_log", Free, "journalisation d'une règle (actif après apply)"),
+    )
+    .relaxing("enregistré seulement : l'apply du pare-feu qui le charge est critique et passe l'anti-lockout"),
+    rule_post(
+        "firewall/*/toggle_rule_log",
+        Confirm,
+        "journalisation d'une règle (configuration écrite hors changeset, actif après apply)",
+    )
+    .relaxing("ne change pas le verdict des règles, seulement leur journalisation ; actif après apply critique"),
     rule_post("firewall/*/upload_rules", Critical, "importe des règles en masse (CSV)"),
-    rule("firewall/filter/flush_inspect_cache", Free, "remet à zéro les compteurs des règles"),
+    rule("firewall/filter/flush_inspect_cache", Free, "remet à zéro les compteurs des règles")
+        .relaxing("remet à zéro des compteurs de statistiques, sans effet sur le trafic"),
     rule(
         "firewall/migration/flush",
         Critical,
@@ -178,6 +196,10 @@ const RULES: &[Rule] = &[
     ),
     rule("firewall/migration/flush_outbound", Critical, "supprime toutes les règles legacy de NAT sortant"),
 ];
+
+/// Tables pf internes ou statiques d'OPNsense (`static_aliases/core.json`, alias générés `__*`) : bloquées avant
+/// l'anti-lockout (sshlockout, virusprot, à la priorité 1, port de la WebGUI compris) ou réservées au système.
+const PROTECTED_TABLES: &[&str] = &["sshlockout", "virusprot", "bogons", "bogonsv6"];
 
 /// Préfixe minimal d'un filtre `kill_states` (au-delà, `flush_states`, critique).
 const MIN_KILL_PREFIX_V4: u8 = 16;
@@ -205,6 +227,9 @@ fn only_keys(body: Option<&Map<String, Value>>, allowed: &[&str]) -> Result<(), 
 
 fn alias_arg(path: &ApiPath) -> Result<(), String> {
     match path.args() {
+        [name] if PROTECTED_TABLES.iter().any(|t| t.eq_ignore_ascii_case(name)) || name.starts_with("__") => Err(
+            format!("{path} : table interne d'OPNsense (sshlockout, virusprot, bogons, __*) : modification refusée"),
+        ),
         [name]
             if !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
         {
@@ -371,14 +396,16 @@ mod tests {
         assert_eq!(risk("diagnostics/firewall/flush_states"), Ok((ActionRisk::Critical, "POST")));
         assert_eq!(risk("diagnostics/firewall/kill_states"), Ok((ActionRisk::Confirm, "POST")));
         assert_eq!(risk("diagnostics/firewall/del_state/ab/cd"), Ok((ActionRisk::Confirm, "POST")));
-        assert_eq!(risk("firewall/alias_util/add/BLOCK"), Ok((ActionRisk::Confirm, "POST")));
-        assert_eq!(risk("firewall/alias_util/delete/BLOCK"), Ok((ActionRisk::Confirm, "POST")));
+        // effet pf immédiat, hors changeset et hors anti-lockout : critique
+        assert_eq!(risk("firewall/alias_util/add/BLOCK"), Ok((ActionRisk::Critical, "POST")));
+        assert_eq!(risk("firewall/alias_util/delete/BLOCK"), Ok((ActionRisk::Critical, "POST")));
         assert_eq!(risk("firewall/alias_util/flush/BLOCK"), Ok((ActionRisk::Critical, "POST")));
         assert_eq!(risk("firewall/alias_util/find_references"), Ok((ActionRisk::None, "POST")));
         assert_eq!(risk("firewall/source_nat/set"), Ok((ActionRisk::Critical, "POST")));
         // POST exigé par OPNsense malgré le catalogue
         assert_eq!(risk("firewall/d_nat/move_rule_before/a/b"), Ok((ActionRisk::Confirm, "POST")));
-        assert_eq!(risk("firewall/filter/toggle_rule_log/u/1"), Ok((ActionRisk::None, "POST")));
+        // écrit la configuration hors changeset : confirmé
+        assert_eq!(risk("firewall/filter/toggle_rule_log/u/1"), Ok((ActionRisk::Confirm, "POST")));
         assert_eq!(risk("firewall/npt/upload_rules"), Ok((ActionRisk::Critical, "POST")));
         assert_eq!(risk("firewall/migration/flush"), Ok((ActionRisk::Critical, "POST")));
         // CRUD et apply renvoyés vers les outils de kind ; lectures vers api_get/api_search
