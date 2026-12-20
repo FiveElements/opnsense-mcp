@@ -56,6 +56,25 @@ pub enum ServiceError {
         state: ChangesetState,
         report: Box<ApplyReport>,
     },
+    /// Une opération d'un lot (outil `batch`) a échoué : les écritures du lot déjà faites sont défaites, rien n'est
+    /// appliqué. Les écritures en attente d'avant le lot sont conservées.
+    #[error(
+        "lot interrompu à l'opération {index}/{total} : {message} — {}{}",
+        batch_state(*state),
+        reference_hint(reference.as_deref())
+    )]
+    BatchFailed {
+        index: usize,
+        total: usize,
+        message: String,
+        /// Code de l'erreur d'origine.
+        cause: &'static str,
+        /// Erreur OPNsense d'origine (validations comprises), si elle existe.
+        api: Option<Value>,
+        reference: Option<String>,
+        state: ChangesetState,
+        report: Box<ApplyReport>,
+    },
     /// Endpoint d'un plugin absent (HTTP 404) : le plugin n'est pas installé sur l'instance.
     #[error(
         "{kind} : le module « {module} » ne répond pas (HTTP 404) — plugin {package} non installé ? L'installer depuis System > Firmware > Plugins, ou ne pas utiliser ce type"
@@ -86,6 +105,15 @@ pub enum ServiceError {
     Cancelled,
     #[error("{0}")]
     Unexpected(String),
+}
+
+fn batch_state(state: ChangesetState) -> &'static str {
+    match state {
+        ChangesetState::Partial => {
+            "les écritures du lot déjà faites ont été défaites (état d'avant le lot), rien n'est appliqué"
+        }
+        _ => "ROLLBACK INCOMPLET du lot : voir mutations[].rollback, rien n'est appliqué",
+    }
 }
 
 fn reference_hint(reference: Option<&str>) -> String {
@@ -123,6 +151,7 @@ impl ServiceError {
             ServiceError::Indeterminate { .. } => "indeterminate",
             ServiceError::NotApplied { .. } => "not_applied",
             ServiceError::ApplyFailed { .. } => "apply_failed",
+            ServiceError::BatchFailed { .. } => "batch_failed",
             ServiceError::ModuleMissing { .. } => "module_missing",
             ServiceError::LockoutRefused(_) => "lockout_refused",
             ServiceError::ConcurrentModification { .. } => "concurrent_modification",
@@ -171,6 +200,23 @@ impl ServiceError {
                     json!({ "error": self.to_string(), "status": state.as_str(), "reference_backup": reference });
                 if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {
                     for (k, val) in src.iter().filter(|(k, _)| k.as_str() != "error") {
+                        o.insert(k.clone(), val.clone());
+                    }
+                }
+                merge_report(&mut v, report);
+                v
+            }
+            ServiceError::BatchFailed { index, cause, api, reference, state, report, .. } => {
+                let mut v = json!({
+                    "error": self.to_string(),
+                    "code": "batch_failed",
+                    "status": state.as_str(),
+                    "failed_index": index,
+                    "cause": cause,
+                    "reference_backup": reference,
+                });
+                if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {
+                    for (k, val) in src.iter().filter(|(k, _)| !matches!(k.as_str(), "error" | "code" | "status")) {
                         o.insert(k.clone(), val.clone());
                     }
                 }

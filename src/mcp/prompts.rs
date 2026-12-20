@@ -28,26 +28,6 @@ pub struct AddDeviceArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct PublishServiceArgs {
-    /// Nom d'hôte DNS (sans domaine)
-    pub hostname: String,
-    /// Domaine local
-    pub domain: String,
-    /// IP cible
-    pub target_ip: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct WireguardPeerArgs {
-    /// Nom du pair
-    pub name: String,
-    /// Nom ou uuid de l'instance WireGuard
-    pub server: String,
-    /// Adresse tunnel du pair, ex. 10.10.0.5/32
-    pub tunnel_address: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RotatePskArgs {
     /// Nom du pair WireGuard
     pub peer: String,
@@ -75,35 +55,6 @@ Ne jamais faire update du champ content : une liste recopiée de travers perdrai
             ),
             None => "Pas d'alias de pare-feu à modifier.".into(),
         },
-    )
-}
-
-pub fn publish_service(a: &PublishServiceArgs) -> String {
-    format!(
-        "Objectif : publier {h}.{d} vers {ip}.\n\
-1. search(kind=\"unbound.host_override\", phrase=\"{h}\") : éviter les doublons.\n\
-2. search(kind=\"kea.reservation\", phrase=\"{ip}\") : s'assurer que {ip} est réservée (sinon proposer une réservation).\n\
-3. create(kind=\"unbound.host_override\", item={{hostname: \"{h}\", domain: \"{d}\", rr: \"A\", server: \"{ip}\", description}}, dry_run=true), puis dry_run=false.\n\
-4. apply(kind=\"unbound.host_override\") — l'utilisateur devra confirmer.\n\
-5. Si un reverse proxy (Caddy) est utilisé, indiquer la configuration à ajouter ; ne pas la modifier sans demande explicite.",
-        h = a.hostname,
-        d = a.domain,
-        ip = a.target_ip,
-    )
-}
-
-pub fn wireguard_peer(a: &WireguardPeerArgs) -> String {
-    format!(
-        "Objectif : ajouter le pair WireGuard {n} sur l'instance {s} (adresse {t}).\n\
-- La clé privée du pair est générée côté appareil (ou via le Peer generator de l'interface OPNsense) et n'est JAMAIS stockée ni affichée ici ; seule sa clé publique est demandée à l'utilisateur.\n\
-- PSK : psk: \"<generate>\" (généré par OPNsense après confirmation de l'utilisateur, jamais renvoyé) ; ne jamais écrire de PSK dans la conversation. Keepalive 25.\n\
-1. search(kind=\"wireguard.server\", phrase=\"{s}\") pour obtenir l'uuid de l'instance.\n\
-2. create(kind=\"wireguard.client\", item={{name: \"{n}\", pubkey, psk: \"<generate>\", tunneladdress: \"{t}\", keepalive: \"25\", servers: \"<uuid instance>\" (chaîne, uuids séparés par des virgules)}}, dry_run=true), puis dry_run=false (l'utilisateur confirme la génération).\n\
-3. apply(kind=\"wireguard.client\"), puis vérifier la resource opnsense://status/wireguard après la première connexion.\n\
-Le PSK n'est jamais relu (<set>) : l'utilisateur le récupère lui-même dans l'interface OPNsense (VPN > WireGuard > Peers) pour configurer l'appareil, hors de cette conversation.",
-        n = a.name,
-        s = a.server,
-        t = a.tunnel_address,
     )
 }
 
@@ -145,9 +96,8 @@ mod tests {
     #[test]
     fn psk_prompts_never_route_secrets_through_the_conversation() {
         let rotate = rotate_psk(&RotatePskArgs { peer: "p".into() });
-        let peer =
-            wireguard_peer(&WireguardPeerArgs { name: "n".into(), server: "s".into(), tunnel_address: "t".into() });
-        for t in [&rotate, &peer] {
+        let peer = crate::mcp::skills::SKILLS.iter().find(|s| s.name == "wireguard-peer").map(|s| s.text.to_owned());
+        for t in [&rotate, &peer.unwrap_or_default()] {
             assert!(t.contains("psk: \"<generate>\""), "{t}");
             assert!(!t.contains("wg genpsk") && !t.contains("<nouveau>"), "{t}");
         }
@@ -171,15 +121,7 @@ mod tests {
 
     #[test]
     fn prompts_reference_existing_kinds() {
-        let texts = [
-            publish_service(&PublishServiceArgs {
-                hostname: "h".into(),
-                domain: "d".into(),
-                target_ip: "1.2.3.4".into(),
-            }),
-            wireguard_peer(&WireguardPeerArgs { name: "n".into(), server: "s".into(), tunnel_address: "t".into() }),
-            rotate_psk(&RotatePskArgs { peer: "p".into() }),
-        ];
+        let texts = [rotate_psk(&RotatePskArgs { peer: "p".into() })];
         for t in texts {
             for cap in t.split("kind=\"").skip(1) {
                 let id = cap.split('"').next().unwrap();

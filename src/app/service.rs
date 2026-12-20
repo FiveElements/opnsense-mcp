@@ -4,6 +4,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod batch;
 pub(crate) mod settings;
 
 use serde::Serialize;
@@ -2103,8 +2104,18 @@ impl OpnsenseService {
     /// objet, son état d'avant notre première écriture). Le changeset est mis à jour après chaque objet : il ne garde
     /// que ce qui reste à défaire (une interruption ne laisse jamais une écriture défaite marquée en attente). Fermé
     /// si tout est défait.
-    async fn rollback_target(&self, target: &str, report: &mut ApplyReport, ok: ChangesetState) -> ChangesetState {
-        let mutations = self.changesets(|m| m.get(target).map(|c| c.mutations.clone())).unwrap_or_default();
+    /// Défait les écritures non appliquées de `target` à partir de la `from`-ième (0 : toutes ; un lot en échec ne
+    /// défait que les siennes, les écritures antérieures restent en attente).
+    async fn rollback_target(
+        &self,
+        target: &str,
+        report: &mut ApplyReport,
+        ok: ChangesetState,
+        from: usize,
+    ) -> ChangesetState {
+        let all = self.changesets(|m| m.get(target).map(|c| c.mutations.clone())).unwrap_or_default();
+        let kept: Vec<Mutation> = all.iter().take(from).cloned().collect();
+        let mutations: Vec<Mutation> = all.into_iter().skip(from).collect();
         let mut steps: Vec<Option<changeset::RollbackStep>> = vec![None; mutations.len()];
         let mut all = Vec::new();
         let mut done = BTreeSet::new();
@@ -2118,11 +2129,10 @@ impl OpnsenseService {
             }
             all.push(undo.step);
             residuals.extend(undo.residual);
-            let remaining: Vec<Mutation> = mutations
+            let remaining: Vec<Mutation> = kept
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| !done.contains(i))
-                .map(|(_, m)| m.clone())
+                .cloned()
+                .chain(mutations.iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, m)| m.clone()))
                 .chain(residuals.iter().cloned())
                 .collect();
             self.changesets(|m| {
@@ -2235,7 +2245,7 @@ impl OpnsenseService {
             );
             ChangesetState::Indeterminate
         } else if self.changesets(|m| m.get(&target).is_some_and(|c| !c.mutations.is_empty())) {
-            let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded).await;
+            let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded, 0).await;
             if !reconfigure {
                 state
             } else if state != ChangesetState::NotLoaded {
@@ -2487,7 +2497,7 @@ impl OpnsenseService {
         )
         .await?;
         let mut report = ApplyReport::default();
-        let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded).await;
+        let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded, 0).await;
         self.finish_report(Some(&reference), &mut report).await;
         Ok(ApplyOutcome {
             kind: spec.id.as_str(),

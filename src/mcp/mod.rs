@@ -8,6 +8,7 @@ mod mrtr;
 mod prompts;
 mod resources;
 mod server;
+mod skills;
 mod tasks;
 
 pub use confirm::PeerConfirmer;

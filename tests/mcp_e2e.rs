@@ -104,8 +104,9 @@ async fn tools_are_few_and_correctly_annotated() {
     let client = connect(server).await;
     let tools = client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    // 16 outils génériques pour ~2500 endpoints : kinds (7), lectures (api_get, api_search), actions, état.
-    assert!(tools.len() <= 16, "surface d'outils compacte: {names:?}");
+    // 17 outils génériques pour ~2500 endpoints : kinds (7) et leur lot (batch), lectures (api_get, api_search),
+    // actions, état.
+    assert!(tools.len() <= 17, "surface d'outils compacte: {names:?}");
     for t in &tools {
         let ann = t.annotations.as_ref().unwrap_or_else(|| panic!("{} sans annotations", t.name));
         let read_only = ann.read_only_hint == Some(true);
@@ -122,7 +123,7 @@ async fn tools_are_few_and_correctly_annotated() {
                 | "api_search"
         );
         assert_eq!(read_only, expected_ro, "{}", t.name);
-        if matches!(t.name.as_ref(), "delete" | "apply" | "update" | "service_control" | "action") {
+        if matches!(t.name.as_ref(), "delete" | "apply" | "update" | "service_control" | "action" | "batch") {
             assert_eq!(ann.destructive_hint, Some(true), "{}", t.name);
         }
         // Chaque apply recharge le service ; update avec "<generate>" crée une nouvelle clé : jamais idempotents.
@@ -143,7 +144,18 @@ async fn tools_are_few_and_correctly_annotated() {
     }
     let prompts = client.list_all_prompts().await.unwrap();
     assert_eq!(prompts.len(), 9);
-    for name in ["open-port", "block-host", "reserve-ip", "dns-override", "block-domain"] {
+    for name in [
+        "block-host",
+        "reserve-ip",
+        "block-domain",
+        "add-device",
+        "rotate-psk",
+        // skills servis aussi en prompts (repli)
+        "firewall-change",
+        "port-forward",
+        "dns-dhcp-host",
+        "wireguard-peer",
+    ] {
         assert!(prompts.iter().any(|p| p.name == name), "prompt {name}");
     }
     client.cancel().await.unwrap();
@@ -862,6 +874,7 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
     let TaskPayload::InputRequired { input_requests } = &waiting.payload else { panic!("{waiting:?}") };
     let req = serde_json::to_value(&input_requests["confirm-0"]).unwrap();
     assert!(req["params"]["message"].as_str().unwrap().contains("pare-feu"), "{req}");
+    assert_eq!(req["params"]["requestedSchema"]["properties"], json!({}), "formulaire sans champ : {req}");
     assert_eq!(backup_count(dir.path()), 0, "rien avant l'accord");
     // L'observateur échantillonne le statut toutes les 100 ms : attendre la notification input_required (et non une
     // durée fixe, sensible à la charge des runners) avant de répondre.
@@ -875,7 +888,8 @@ async fn firewall_apply_runs_as_a_task_with_in_task_confirmation() {
         .peer()
         .update_task(UpdateTaskParams::new(
             id.clone(),
-            InputResponses::from([("confirm-0".to_owned(), json!({"action": "accept", "content": {"confirm": true}}))]),
+            // Accepter sans rien remplir vaut accord, dans une tâche comme ailleurs.
+            InputResponses::from([("confirm-0".to_owned(), json!({"action": "accept"}))]),
         ))
         .await
         .unwrap();
