@@ -367,11 +367,11 @@ async fn cycle(c: &Case) {
         .on(c.apply, json!({"status": "ok"}));
     let (svc, api, backups) = service(api);
 
-    // search : POST paginé par 50
+    // search : POST de lecture (post_read) paginé par 50
     let page = svc.search(kind, &SearchOptions::default()).await.unwrap();
     assert_eq!((page.total, page.rows.len()), (1, 1), "{}", c.kind);
     let call = &api.calls()[0];
-    assert_eq!((call.method, call.path.as_str()), ("POST", path("search").as_str()));
+    assert_eq!((call.method, call.path.as_str()), (crate::opnsense::fake::POST_READ, path("search").as_str()));
     assert_eq!(call.body.as_ref().unwrap()["rowCount"], 50);
 
     // get : selects aplatis

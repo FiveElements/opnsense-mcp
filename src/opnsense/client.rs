@@ -103,6 +103,12 @@ impl std::fmt::Debug for HttpClient {
 
 impl HttpClient {
     pub fn new(opts: HttpClientOptions) -> Result<Self, ApiError> {
+        Self::with_pool_idle_timeout(opts, POOL_IDLE_TIMEOUT)
+    }
+
+    /// Comme [`Self::new`], avec la durée de garde des connexions inactives du pool en paramètre (tests : délai
+    /// court, pour reproduire une connexion keep-alive fermée par le serveur sans attendre).
+    fn with_pool_idle_timeout(opts: HttpClientOptions, idle: Duration) -> Result<Self, ApiError> {
         validate_base_url(&opts.base_url)?;
         if opts.insecure && opts.ca_cert.is_some() {
             return Err(ApiError::Transport(
@@ -119,8 +125,8 @@ impl HttpClient {
             ));
         }
         let pin = opts.cert_sha256.as_deref().map(super::pin::parse_fingerprint).transpose()?;
-        let http = Self::builder(&opts, pin, false)?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
-        let fresh = Self::builder(&opts, pin, true)?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        let http = Self::builder(&opts, pin, Some(idle))?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        let fresh = Self::builder(&opts, pin, None)?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
         let endpoint = reqwest::Url::parse(&opts.base_url).ok().and_then(|u| {
             let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_owned();
             Some((host, u.port_or_known_default()?))
@@ -136,24 +142,26 @@ impl HttpClient {
         })
     }
 
-    /// Constructeur reqwest commun ; `fresh` : aucune connexion réutilisée (sondes).
+    /// Constructeur reqwest commun ; `pool_idle` : durée de garde des connexions inactives du pool, `None` : aucune
+    /// connexion réutilisée (client `fresh` des sondes et des nouveaux essais).
     fn builder(
         opts: &HttpClientOptions,
         pin: Option<[u8; 32]>,
-        fresh: bool,
+        pool_idle: Option<Duration>,
     ) -> Result<reqwest::ClientBuilder, ApiError> {
+        let fresh = pool_idle.is_none();
         let mut builder = reqwest::Client::builder()
             .timeout(opts.timeout)
             .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
             // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
-        if fresh {
+        if let Some(idle) = pool_idle {
+            builder = builder.pool_idle_timeout(idle);
+        } else {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::CONNECTION, reqwest::header::HeaderValue::from_static("close"));
             builder = builder.pool_max_idle_per_host(0).default_headers(headers);
-        } else {
-            builder = builder.pool_idle_timeout(POOL_IDLE_TIMEOUT);
         }
         if let Some(fingerprint) = pin {
             builder = builder.tls_backend_preconfigured(super::pin::client_config(fingerprint));
@@ -562,6 +570,110 @@ mod tests {
         let search = ApiPath::new("firewall", "alias", "search_item");
         assert!(local_client(url).post_read(&search, None).await.is_ok());
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Requêtes reçues par [`closes_idle_connections`] : (numéro de connexion, en-tête `Connection: close` présent).
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>;
+
+    /// Serveur keep-alive à la lighttpd : une connexion restée inactive plus de `idle` est fermée par le serveur au
+    /// moment où la requête suivante arrive, sans réponse (la course réelle : le client réutilise une connexion que le
+    /// serveur ferme). Compte les connexions acceptées et note les requêtes servies.
+    fn closes_idle_connections(idle: Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, Seen) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served: Seen = std::sync::Arc::default();
+        let (accepted, log) = (count.clone(), served.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let mut last = std::time::Instant::now();
+                    loop {
+                        let (mut length, mut close, mut line) = (0usize, false, String::new());
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                            close |= lower.starts_with("connection: close");
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0u8; length];
+                        let _ = reader.read_exact(&mut body);
+                        if last.elapsed() > idle {
+                            return; // délai d'inactivité du serveur dépassé : fermée sans réponse
+                        }
+                        log.lock().unwrap().push((n, close));
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                        if stream.write_all(resp.as_bytes()).is_err() || close {
+                            return;
+                        }
+                        last = std::time::Instant::now();
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), count, served)
+    }
+
+    fn client_with_idle(base_url: String, idle: Duration) -> HttpClient {
+        let opts = HttpClientOptions { base_url, ..opts() };
+        HttpClient::with_pool_idle_timeout(HttpClientOptions { timeout: Duration::from_secs(5), ..opts }, idle).unwrap()
+    }
+
+    /// Garde du pool inférieure au keep-alive de lighttpd (5 s) : sinon une écriture part sur une connexion que la
+    /// WebGUI vient de fermer et revient `indeterminate` (bug homelab 4).
+    #[test]
+    fn pool_idle_timeout_is_below_the_webgui_keep_alive() {
+        assert!(POOL_IDLE_TIMEOUT < Duration::from_secs(5), "{POOL_IDLE_TIMEOUT:?}");
+    }
+
+    /// Non-régression du keep-alive : une connexion inactive au-delà de la garde du pool n'est pas réutilisée, et
+    /// l'écriture suivante (jamais retentée) part sur une connexion neuve.
+    #[tokio::test]
+    async fn stale_pooled_connection_is_not_reused_for_a_write() {
+        let (url, count, served) = closes_idle_connections(Duration::from_millis(400));
+        let client = client_with_idle(url, Duration::from_millis(100));
+        let path = ApiPath::new("core", "system", "status");
+        client.get(&path).await.unwrap();
+        client.get(&path).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "keep-alive tant que la connexion est active");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        client.post(&ApiPath::new("firewall", "alias", "add_item"), None).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "écriture sur une connexion neuve");
+        assert_eq!(*served.lock().unwrap(), vec![(0, false), (0, false), (1, false)]);
+    }
+
+    /// Témoin du test précédent (il n'est pas vacant) : sans garde courte, la connexion périmée est réutilisée.
+    /// L'écriture revient `indeterminate` sans nouvel essai ; la lecture est retentée une fois sur le client `fresh`
+    /// (`Connection: close`), seul à ouvrir une connexion neuve.
+    #[tokio::test]
+    async fn stale_pooled_connection_breaks_writes_and_reads_retry_on_the_fresh_client() {
+        let (url, count, served) = closes_idle_connections(Duration::from_millis(400));
+        let client = client_with_idle(url, Duration::from_secs(60));
+        let path = ApiPath::new("core", "system", "status");
+        client.get(&path).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let err = client.post(&ApiPath::new("firewall", "alias", "add_item"), None).await.unwrap_err();
+        assert!(err.is_indeterminate(), "{err:?}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "écriture jamais retentée");
+
+        client.get(&path).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(client.get(&path).await.unwrap(), serde_json::json!({}));
+        let served = served.lock().unwrap().clone();
+        assert_eq!(served.last(), Some(&(count.load(std::sync::atomic::Ordering::SeqCst) - 1, true)), "{served:?}");
     }
 
     /// Écriture dont l'envoi échoue : jamais retentée, issue inconnue (vérifiée par relecture plus haut).

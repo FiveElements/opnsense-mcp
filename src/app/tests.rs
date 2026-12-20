@@ -156,7 +156,7 @@ async fn update_backs_up_then_posts_wrapped_body() {
             "GET core/backup/download/this".to_string(),
             // Première écriture non appliquée : révision de référence, puis empreinte de la collection.
             "GET core/backup/backups/this".to_string(),
-            "POST kea/dhcpv4/search_reservation".to_string(),
+            "POST_READ kea/dhcpv4/search_reservation".to_string(),
             format!("POST kea/dhcpv4/set_reservation/{UUID}"),
         ]
     );
@@ -1245,7 +1245,12 @@ async fn api_search_accepts_searches_the_catalog_marks_get_only() {
         assert_eq!(page.rows_per_page, 50);
     }
     let calls = api.calls();
-    assert!(calls.iter().all(|c| c.method == "POST" && c.body.as_ref().unwrap()["rowCount"] == 50), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.method == crate::opnsense::fake::POST_READ && c.body.as_ref().unwrap()["rowCount"] == 50),
+        "{calls:?}"
+    );
     // point 6 : le journal des requêtes DNS est lisible, par pages de 50
     assert_eq!(calls[1].path, "unbound/overview/search_queries");
 }

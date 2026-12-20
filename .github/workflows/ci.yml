@@ -34,8 +34,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # Sur les trois OS : le code #[cfg(windows)] (ACL de backup.rs…) et #[cfg(unix)] n'est linté que là où il compile.
   clippy:
-    runs-on: ubuntu-latest
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,16 +90,34 @@ jobs:
           tool: cargo-llvm-cov
       - run: cargo llvm-cov --locked --no-report
       # shell: bash explicite = pipefail : sans lui, tee masquerait l'échec du seuil.
-      - name: Seuil global (lignes)
-        shell: bash
-        run: cargo llvm-cov report --summary-only --fail-under-lines 85 | tee -a "$GITHUB_STEP_SUMMARY"
-      # service.rs et service/{lockout,settings}.rs exclus ; service/batch.rs (lot transactionnel) compté.
-      - name: Seuil des modules transactionnels (src/app/changeset, src/app/service/batch.rs)
+      # Code de test exclu (src/app/tests_*.rs, faux OPNsense) : couvert à ~99 %, il gonflerait le total.
+      - name: Seuil global (lignes, hors code de test)
         shell: bash
         run: |
-          cargo llvm-cov report --summary-only --fail-under-lines 80 \
-            --ignore-filename-regex 'src[/\\](domain|mcp|opnsense|main\.rs|config\.rs|backup\.rs|lib\.rs|app[/\\](service\.rs|service[/\\](lockout|settings)\.rs|tests|error|progress|confirm|mod))' \
+          cargo llvm-cov report --summary-only --fail-under-lines 85 \
+            --ignore-filename-regex 'src[/\\](app[/\\]tests_[^/\\]+|opnsense[/\\]fake)[.]rs$' \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      # Seuil PAR FICHIER (pas d'agrégat : un fichier bien couvert ne masque pas un autre à l'abandon) pour chaque fichier
+      # de src/app/changeset et pour service/batch.rs. Les fichiers listés dans REQ doivent figurer au rapport (un
+      # renommage ne fait pas disparaître le contrôle en silence).
+      - name: Seuil par fichier des modules transactionnels (80 % des lignes chacun)
+        shell: bash
+        env:
+          REQ: >-
+            ["src/app/changeset/verify.rs", "src/app/changeset/rollback.rs", "src/app/changeset/fingerprint.rs",
+            "src/app/changeset/revisions.rs", "src/app/changeset/mod.rs", "src/app/service/batch.rs"]
+        run: |
+          cargo llvm-cov report --json --summary-only > "$RUNNER_TEMP/cov.json"
+          jq -r --argjson min 80 --arg re '/src/app/(changeset/[^/]+|service/batch)[.]rs$' --argjson req "$REQ" '
+            [.data[0].files[] | {f: (.filename | gsub("\\\\"; "/")), p: .summary.lines.percent}] as $all
+            | ($all | map(select(.f | test($re)))) as $hits
+            | ($req | map(. as $w | select(all($hits[]; .f | endswith($w) | not))) | map("ABSENT \(.)")[]),
+              ($hits[] | "\(if .p < $min then "ECHEC" else "ok" end) \(.f | sub(".*/src/"; "src/")) \(.p * 10 | floor / 10) %")
+          ' "$RUNNER_TEMP/cov.json" | tee "$RUNNER_TEMP/cov.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -Eq '^(ABSENT|ECHEC) ' "$RUNNER_TEMP/cov.txt"; then
+            echo "::error::seuil de couverture par fichier non atteint (80 %) ou fichier transactionnel absent du rapport"
+            exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

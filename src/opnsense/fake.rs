@@ -52,6 +52,29 @@ impl Fault {
     }
 }
 
+/// Adresse source de test : une coquille (`"192.0.2.10/24"`) fait échouer le test au lieu de simuler en silence une
+/// source inconnue (chemin de repli de l'anti-lockout).
+fn test_source(source: &str) -> std::net::IpAddr {
+    source.parse().expect("adresse source de test invalide")
+}
+
+/// Méthode enregistrée pour un [`OpnsenseApi::post_read`] : distincte de `"POST"`, pour qu'un test puisse vérifier
+/// qu'une écriture ne passe jamais par la voie des lectures (que le client réel peut retenter).
+pub const POST_READ: &str = "POST_READ";
+
+/// `post_read` réservé aux lectures : recherche d'un kind, recherche ou journal admis par `Catalog::is_safe_search`.
+/// Une écriture envoyée par cette voie pourrait être rejouée par le nouvel essai du client réel : le faux la refuse
+/// en paniquant, ce qui fait échouer le test.
+fn assert_read_only(path: &ApiPath) {
+    let log = (path.module(), path.controller()) == ("diagnostics", "log");
+    let search = ["search", "query"].iter().any(|p| path.command().starts_with(p));
+    let kind_search = || {
+        let base = ApiPath::new(path.module(), path.controller(), path.command());
+        KindId::all().filter_map(|k| k.spec().search_path()).any(|p| p == base)
+    };
+    assert!(log || search || kind_search(), "post_read réservé aux lectures (recherches, journaux) : {path}");
+}
+
 /// GET avec paramètres de requête : (chemin, paramètres).
 pub type QueryCall = (String, Vec<(String, String)>);
 
@@ -80,8 +103,7 @@ impl FakeApi {
     }
     /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
     pub fn from_source(mut self, source: &str) -> Self {
-        // Une coquille ferait passer le test par le chemin « source inconnue » sans le dire.
-        self.source = Some(source.parse().expect("adresse source de test invalide"));
+        self.source = Some(test_source(source));
         self
     }
     pub fn on(self, path: &str, response: Value) -> Self {
@@ -159,6 +181,11 @@ impl OpnsenseApi for FakeApi {
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
         self.wait(path).await;
         self.respond("POST", path, body)
+    }
+    async fn post_read(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        assert_read_only(path);
+        self.wait(path).await;
+        self.respond(POST_READ, path, body)
     }
     /// Sonde après un apply critique : l'API répond (`status: ok`) tant qu'aucune réponse (ou panne) n'est programmée.
     async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
@@ -255,8 +282,7 @@ impl ModelApi {
     }
     /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
     pub fn from_source(mut self, source: &str) -> Self {
-        // Une coquille ferait passer le test par le chemin « source inconnue » sans le dire.
-        self.source = Some(source.parse().expect("adresse source de test invalide"));
+        self.source = Some(test_source(source));
         self
     }
 
@@ -360,8 +386,9 @@ impl ModelApi {
         self.calls.lock().unwrap().clone()
     }
 
+    /// Chemins de tous les POST, écritures (`post`) et lectures (`post_read`) confondues.
     pub fn posts(&self) -> Vec<String> {
-        self.calls().into_iter().filter(|c| c.method == "POST").map(|c| c.path).collect()
+        self.calls().into_iter().filter(|c| c.method == "POST" || c.method == POST_READ).map(|c| c.path).collect()
     }
 
     fn respond(&self, method: &'static str, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
@@ -647,6 +674,10 @@ impl OpnsenseApi for ModelApi {
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
         self.respond("POST", path, body)
     }
+    async fn post_read(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+        assert_read_only(path);
+        self.respond(POST_READ, path, body)
+    }
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
     }
@@ -655,5 +686,32 @@ impl OpnsenseApi for ModelApi {
     }
     fn source_address(&self, _ip: std::net::IpAddr, _port: u16) -> Option<std::net::IpAddr> {
         self.source
+    }
+}
+
+#[cfg(test)]
+mod fake_guards {
+    use super::*;
+
+    /// Une écriture envoyée par la voie des lectures (retentée par le client réel) fait échouer le test.
+    #[tokio::test]
+    #[should_panic(expected = "post_read réservé aux lectures")]
+    async fn post_read_refuses_a_write() {
+        let _ = ModelApi::new().post_read(&ApiPath::new("firewall", "alias", "add_item"), None).await;
+    }
+
+    /// Les lectures passent et sont enregistrées à part des POST d'écriture.
+    #[tokio::test]
+    async fn post_read_is_recorded_apart_from_writes() {
+        let api = FakeApi::new().on("firewall/alias/search_item", json!({"rows": [], "total": 0}));
+        api.post_read(&ApiPath::new("firewall", "alias", "search_item"), None).await.unwrap();
+        assert_eq!(api.paths(), vec!["POST_READ firewall/alias/search_item"]);
+    }
+
+    /// Une coquille dans l'adresse source d'un test échoue au lieu de simuler une source inconnue.
+    #[test]
+    #[should_panic(expected = "adresse source de test invalide")]
+    fn from_source_rejects_an_invalid_address() {
+        let _ = FakeApi::new().from_source("192.0.2.10/24");
     }
 }
