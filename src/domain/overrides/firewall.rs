@@ -30,7 +30,7 @@ use crate::{
 pub const DOMAIN: Domain =
     Domain { overrides: OVERRIDES, rules: RULES, check_body: Some(check_body), ..Domain::new("firewall") };
 
-const APPLY_FILTER: &str = "apply recharge TOUT le pare-feu (règles, NAT, alias en attente) après un contrôle anti-lockout : refus si une règle coupe certainement l'accès à l'API, confirmation renforcée si elle le peut";
+const APPLY_FILTER: &str = "apply recharge TOUT le pare-feu (règles, NAT, alias en attente) après un contrôle anti-lockout : refus si les modifications en attente coupent certainement l'accès à l'API, confirmation renforcée si elles le peuvent";
 
 const OVERRIDES: &[Override] = &[
     Override {

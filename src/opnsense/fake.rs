@@ -63,6 +63,8 @@ pub struct FakeApi {
     /// Paramètres de requête des GET (`get_query`), par appel : (chemin, paramètres).
     pub queries: Mutex<Vec<QueryCall>>,
     endpoint: Option<(String, u16)>,
+    /// Adresse source du MCP vers l'API (contrôle anti-lockout) ; `None` = inconnue.
+    source: Option<std::net::IpAddr>,
     /// Délai de réponse par chemin (OPNsense lent : lecture d'un gros journal).
     delays: Mutex<HashMap<String, std::time::Duration>>,
 }
@@ -74,6 +76,11 @@ impl FakeApi {
     /// Hôte et port de l'API vus par ce client (contrôle anti-lockout).
     pub fn at(mut self, host: &str, port: u16) -> Self {
         self.endpoint = Some((host.into(), port));
+        self
+    }
+    /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
+    pub fn from_source(mut self, source: &str) -> Self {
+        self.source = source.parse().ok();
         self
     }
     pub fn on(self, path: &str, response: Value) -> Self {
@@ -166,6 +173,9 @@ impl OpnsenseApi for FakeApi {
     fn endpoint(&self) -> Option<(String, u16)> {
         self.endpoint.clone()
     }
+    fn source_address(&self, _ip: std::net::IpAddr, _port: u16) -> Option<std::net::IpAddr> {
+        self.source
+    }
 }
 
 // ---------- faux à état ----------
@@ -215,6 +225,8 @@ pub struct ModelApi {
     model: Mutex<Model>,
     pub calls: Mutex<Vec<Call>>,
     endpoint: Option<(String, u16)>,
+    /// Adresse source du MCP vers l'API (contrôle anti-lockout) ; `None` = inconnue.
+    source: Option<std::net::IpAddr>,
 }
 
 impl Default for ModelApi {
@@ -228,12 +240,17 @@ impl ModelApi {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut model = Model { base_time: now.saturating_sub(7200), ..Default::default() };
         model.statics.insert("core/backup/download/this".into(), json!(MODEL_XML));
-        Self { model: Mutex::new(model), calls: Mutex::new(vec![]), endpoint: None }
+        Self { model: Mutex::new(model), calls: Mutex::new(vec![]), endpoint: None, source: None }
     }
 
     /// Hôte et port de l'API vus par ce client (contrôle anti-lockout).
     pub fn at(mut self, host: &str, port: u16) -> Self {
         self.endpoint = Some((host.into(), port));
+        self
+    }
+    /// Adresse source locale du MCP vers l'API (contrôle anti-lockout restreint au chemin du MCP).
+    pub fn from_source(mut self, source: &str) -> Self {
+        self.source = source.parse().ok();
         self
     }
 
@@ -489,5 +506,8 @@ impl OpnsenseApi for ModelApi {
     }
     fn endpoint(&self) -> Option<(String, u16)> {
         self.endpoint.clone()
+    }
+    fn source_address(&self, _ip: std::net::IpAddr, _port: u16) -> Option<std::net::IpAddr> {
+        self.source
     }
 }

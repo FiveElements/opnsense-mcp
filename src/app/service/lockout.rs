@@ -4,19 +4,95 @@
 //! d'interfaces, les états pf des connexions d'administration en cours (interface d'arrivée et adresse des clients),
 //! les règles de filtrage (automatiques comprises, dans l'ordre d'évaluation de pf), les port-forwards et le NAT 1:1.
 //! Un nom d'hôte dans `OPNSENSE_URL` est résolu. Toute lecture impossible rend le contrôle incomplet (signalé).
+//!
+//! L'adresse source locale du MCP vers l'API ([`OpnsenseApi::source_address`]) restreint l'évaluation au chemin du MCP.
+//! L'état de départ (avant les écritures en attente) est reconstitué en défaisant nos mutations en attente sur les
+//! règles relues ; il est inconnu (contrôle prudent : tout refus certain refuse) si une mutation ne se défait pas avec
+//! certitude ou si la configuration a changé hors du MCP (dérive, révision d'un autre compte).
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use super::{KindSpec, MAX_ROWS, OpnsenseService, sanitize};
 use crate::{
-    app::ServiceError,
+    app::{
+        ServiceError,
+        changeset::{ApplyReport, Mutation, Preimage, WriteAction},
+    },
     domain::{
+        item,
         kinds::KindId,
-        lockout::{self, ApiTarget, Arrival, Finding, Ruleset, Severity},
+        lockout::{self, ApiTarget, Arrival, Finding, Ruleset},
     },
     opnsense::ApiPath,
 };
+
+/// Types simulés (règles relues) : leurs mutations en attente sont défaites pour retrouver l'état de départ.
+const SIMULATED: [&str; 3] = ["firewall.filter.rule", "firewall.d_nat.rule", "firewall.one_to_one.rule"];
+
+/// Types dont une mutation en attente change la simulation sans pouvoir être défaite ici (appartenance aux groupes).
+const UNDOABLE_NOT: [&str; 1] = ["firewall.group.item"];
+
+/// Ligne de recherche d'avant une mutation : la ligne courante (si elle existe) recouverte par la pre-image aplatie.
+/// Ordre pf recalculé d'après la séquence et l'interface d'avant ; un champ imbriqué de la pre-image (`source`)
+/// remplace les champs pointés de la ligne (`source.network`).
+fn preimage_row(pre: &Preimage, uuid: &str, current: Option<&Value>) -> Value {
+    let mut row = current.and_then(Value::as_object).cloned().unwrap_or_default();
+    row.remove("sort_order");
+    row.remove("prio_group");
+    if let Value::Object(old) = item::flatten(pre.value()) {
+        for (k, v) in old {
+            if v.is_object() {
+                let prefix = format!("{k}.");
+                row.retain(|key, _| !key.starts_with(&prefix));
+            }
+            row.insert(k, v);
+        }
+    }
+    row.insert("uuid".into(), Value::String(uuid.into()));
+    Value::Object(row)
+}
+
+/// Lignes d'un type avant nos écritures en attente : `rows` relues, mutations de `kind` défaites en ordre inverse.
+/// `None` si l'une ne se défait pas avec certitude (issue indéterminée, uuid ou pre-image absente, ligne introuvable).
+fn undo(rows: &[Value], kind: &str, mutations: &[Mutation]) -> Option<Vec<Value>> {
+    let mut rows = rows.to_vec();
+    for m in mutations.iter().rev().filter(|m| m.spec.id.as_str() == kind) {
+        if !m.certain {
+            return None;
+        }
+        let uuid = m.uuid.as_deref()?;
+        let pos = rows.iter().position(|r| r.get("uuid").and_then(Value::as_str) == Some(uuid));
+        match m.action {
+            WriteAction::Create => {
+                rows.remove(pos?);
+            }
+            WriteAction::Delete => {
+                if pos.is_some() || m.recreated.is_some() {
+                    return None;
+                }
+                rows.push(preimage_row(m.preimage.as_ref()?, uuid, None));
+            }
+            WriteAction::Update | WriteAction::Toggle => {
+                let p = pos?;
+                rows[p] = preimage_row(m.preimage.as_ref()?, uuid, Some(&rows[p]));
+            }
+        }
+    }
+    Some(rows)
+}
+
+/// Règles (filtrage, port-forwards, NAT 1:1) d'avant les écritures en attente `mutations`.
+fn rules_before(view: &LockoutView, mutations: &[Mutation]) -> Option<[Vec<Value>; 3]> {
+    if mutations.iter().any(|m| UNDOABLE_NOT.contains(&m.spec.id.as_str())) {
+        return None;
+    }
+    Some([
+        undo(&view.filter, SIMULATED[0], mutations)?,
+        undo(&view.d_nat, SIMULATED[1], mutations)?,
+        undo(&view.one_to_one, SIMULATED[2], mutations)?,
+    ])
+}
 
 /// Règles citées au plus dans un message (confirmation ou refus).
 const MAX_LISTED: usize = 5;
@@ -81,6 +157,8 @@ impl OpnsenseService {
             }
         }
         let ip = target.address;
+        // Adresse source locale du MCP vers l'API (sans trafic) : restreint l'évaluation à son chemin.
+        let source = ip.and_then(|ip| self.api.source_address(ip, port));
         let info_path = ApiPath::new("interfaces", "overview", "interfaces_info");
         let (info, groups, states, filter, d_nat, one_to_one) = tokio::join!(
             self.api.get(&info_path),
@@ -109,19 +187,30 @@ impl OpnsenseService {
         if let Some(ip) = ip {
             target.interfaces = lockout::interfaces_with_address(&interfaces, ip);
             target.groups = lockout::groups_of(&groups, &target.interfaces);
-            match states {
-                Some(states) => {
-                    let (arrival, clients) = lockout::admin_flows(&states, &interfaces, ip, port);
-                    target.arrival = arrival
-                        .into_iter()
-                        .map(|i| Arrival {
-                            groups: lockout::groups_of(&groups, std::slice::from_ref(&i)),
-                            interface: i,
-                        })
-                        .collect();
-                    target.clients = clients;
+            let own =
+                source.map(|s| lockout::mcp_arrival(states.as_deref(), &interfaces, ip, port, s)).unwrap_or_default();
+            if let (Some(s), false) = (source, own.is_empty()) {
+                target.arrival = own
+                    .into_iter()
+                    .map(|i| Arrival { groups: lockout::groups_of(&groups, std::slice::from_ref(&i)), interface: i })
+                    .collect();
+                target.clients = vec![s];
+                target.observed = true;
+            } else {
+                match states {
+                    Some(states) => {
+                        let (arrival, clients) = lockout::admin_flows(&states, &interfaces, ip, port);
+                        target.arrival = arrival
+                            .into_iter()
+                            .map(|i| Arrival {
+                                groups: lockout::groups_of(&groups, std::slice::from_ref(&i)),
+                                interface: i,
+                            })
+                            .collect();
+                        target.clients = clients;
+                    }
+                    None => gaps.push("connexions d'administration (états pf)"),
                 }
-                None => gaps.push("connexions d'administration (états pf)"),
             }
         }
         target.all_groups =
@@ -140,25 +229,54 @@ impl OpnsenseService {
     }
 
     /// Avertissement à ajouter à la confirmation d'un apply qui recharge pf (vide si rien n'est suspect).
-    /// `Err(LockoutRefused)` si l'accès à l'API serait **certainement** coupé : rien n'est demandé ni appliqué.
-    pub(super) async fn lockout_guard(&self, spec: &'static KindSpec) -> Result<String, ServiceError> {
+    /// `Err(LockoutRefused)` si les écritures en attente couperaient **certainement** l'accès à l'API (ou si l'état de
+    /// départ est inconnu) : rien n'est demandé ni appliqué. Un blocage déjà présent avant elles, hors du chemin du
+    /// MCP, n'est qu'un avertissement.
+    pub(super) async fn lockout_guard(
+        &self,
+        spec: &'static KindSpec,
+        report: &ApplyReport,
+    ) -> Result<String, ServiceError> {
         let Some(view) = self.lockout_view().await else { return Ok(String::new()) };
         let target = &view.target;
-        let findings = lockout::analyze(
+        // Configuration changée hors du MCP depuis sa première écriture : état de départ inconnu.
+        let foreign = !report.drift.is_empty() || !report.foreign_revisions.is_empty();
+        let mutations: Vec<Mutation> = self.changesets(|m| {
+            m.values()
+                .flat_map(|c| c.mutations.iter())
+                .filter(|m| SIMULATED.contains(&m.spec.id.as_str()) || UNDOABLE_NOT.contains(&m.spec.id.as_str()))
+                .cloned()
+                .collect()
+        });
+        let before = if foreign { None } else { rules_before(&view, &mutations) };
+        let assessment = lockout::assess(
             target,
+            before.as_ref().map(|[f, d, o]| Ruleset { filter: f, d_nat: d, one_to_one: o }).as_ref(),
             &Ruleset { filter: &view.filter, d_nat: &view.d_nat, one_to_one: &view.one_to_one },
         );
-        let (certain, possible): (Vec<&Finding>, Vec<&Finding>) =
-            findings.iter().partition(|f| f.severity == Severity::Certain);
         let api = sanitize(&format!("{}:{}", target.host, target.port));
-        if !certain.is_empty() {
+        if !assessment.refused.is_empty() {
+            let refused: Vec<&Finding> = assessment.refused.iter().collect();
+            let origin = if before.is_none() {
+                " (état d'avant les écritures en attente inconnu : contrôle prudent)"
+            } else {
+                ""
+            };
             return Err(ServiceError::LockoutRefused(format!(
-                "apply de {} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}) : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
+                "apply de {} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}){origin} : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
                 spec.id,
-                listed(&certain)
+                listed(&refused)
             )));
         }
+        let possible: Vec<&Finding> = assessment.possible.iter().collect();
         let mut warning = String::new();
+        if !assessment.preexisting.is_empty() {
+            let pre: Vec<&Finding> = assessment.preexisting.iter().collect();
+            warning.push_str(&format!(
+                " Accès à l'API {api} déjà bloqué avant ces modifications, qui ne l'aggravent pas : {}.",
+                listed(&pre)
+            ));
+        }
         if !possible.is_empty() {
             let arrival: Vec<String> = if target.arrival.is_empty() {
                 target.interfaces.clone()
@@ -199,5 +317,77 @@ impl OpnsenseService {
             text.push_str(" Contrôle anti-lockout incomplet (règles de filtrage illisibles).");
         }
         (text, !found.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn mutation(kind: &str, action: WriteAction, uuid: Option<&str>, pre: Option<Value>) -> Mutation {
+        let mut m = Mutation::new(KindId::of(kind).spec(), action, uuid.map(str::to_owned), true);
+        m.preimage = pre.map(Preimage::new);
+        m
+    }
+
+    fn uuids(rows: &[Value]) -> Vec<&str> {
+        rows.iter().filter_map(|r| r.get("uuid").and_then(Value::as_str)).collect()
+    }
+
+    #[test]
+    fn pending_mutations_are_undone_in_reverse_order() {
+        let rule = "firewall.filter.rule";
+        let rows = vec![
+            json!({"uuid": "a", "action": "block", "interface": "lan", "sort_order": "400000.1"}),
+            json!({"uuid": "new", "action": "block"}),
+        ];
+        let select = json!({"pass": {"value": "Pass", "selected": 1}, "block": {"value": "Block", "selected": 0}});
+        let muts = vec![
+            mutation(rule, WriteAction::Update, Some("a"), Some(json!({"action": select, "interface": "lan"}))),
+            mutation(rule, WriteAction::Create, Some("new"), None),
+            mutation(rule, WriteAction::Delete, Some("gone"), Some(json!({"action": "pass", "interface": "opt4"}))),
+            // autre type : ignoré
+            mutation("firewall.alias", WriteAction::Create, Some("x"), None),
+        ];
+        let before = undo(&rows, rule, &muts).unwrap();
+        assert_eq!(uuids(&before), ["a", "gone"]);
+        assert_eq!(before[0]["action"], "pass", "pre-image aplatie");
+        assert!(before[0].get("sort_order").is_none(), "ordre recalculé");
+        assert_eq!(before[1]["interface"], "opt4");
+        // champ imbriqué de la pre-image (port-forward) : remplace les champs pointés de la ligne
+        let nat = vec![json!({"uuid": "r", "destination.port": "8443"})];
+        let m = [mutation(
+            "firewall.d_nat.rule",
+            WriteAction::Toggle,
+            Some("r"),
+            Some(json!({"destination": {"port": "443"}})),
+        )];
+        let before = undo(&nat, "firewall.d_nat.rule", &m).unwrap();
+        assert!(before[0].get("destination.port").is_none());
+        assert_eq!(before[0]["destination"]["port"], "443");
+    }
+
+    #[test]
+    fn uncertain_pending_mutations_make_the_start_state_unknown() {
+        let rule = "firewall.filter.rule";
+        let rows = vec![json!({"uuid": "a"})];
+        let mut uncertain = mutation(rule, WriteAction::Update, Some("a"), Some(json!({})));
+        uncertain.certain = false;
+        for m in [
+            uncertain,
+            mutation(rule, WriteAction::Create, None, None),
+            mutation(rule, WriteAction::Create, Some("absent"), None),
+            mutation(rule, WriteAction::Update, Some("a"), None),
+            mutation(rule, WriteAction::Delete, Some("a"), Some(json!({}))),
+        ] {
+            assert!(undo(&rows, rule, std::slice::from_ref(&m)).is_none(), "{m:?}");
+        }
+        let view =
+            LockoutView { target: ApiTarget::default(), filter: rows, d_nat: vec![], one_to_one: vec![], gaps: vec![] };
+        assert!(rules_before(&view, &[]).is_some());
+        let group = mutation("firewall.group.item", WriteAction::Update, Some("g"), Some(json!({})));
+        assert!(rules_before(&view, &[group]).is_none(), "appartenance aux groupes changée");
     }
 }

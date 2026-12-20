@@ -30,6 +30,12 @@ pub trait OpnsenseApi: Send + Sync {
     fn endpoint(&self) -> Option<(String, u16)> {
         None
     }
+    /// Adresse source locale que ce client utilise pour joindre l'API `ip`:`port` (choix de route du système, sans
+    /// trafic) : contrôle anti-lockout restreint au chemin du MCP. `None` si inconnue (proxy, échec) : le contrôle
+    /// évalue alors toutes les interfaces d'arrivée observées.
+    fn source_address(&self, _ip: std::net::IpAddr, _port: u16) -> Option<std::net::IpAddr> {
+        None
+    }
     /// Sonde d'accessibilité de l'API après un rechargement du pare-feu, sur une **nouvelle** connexion TCP et TLS.
     ///
     /// Un rechargement pf ne purge pas les états : une connexion keep-alive déjà établie continue de passer alors
@@ -73,6 +79,8 @@ pub struct HttpClient {
     base: String,
     /// Hôte et port de `OPNSENSE_URL`.
     endpoint: Option<(String, u16)>,
+    /// Un proxy d'environnement est configuré : l'adresse source vue par OPNsense est celle du proxy.
+    proxied: bool,
     key: SecretString,
     secret: SecretString,
 }
@@ -112,6 +120,7 @@ impl HttpClient {
             fresh,
             base: format!("{}/api", opts.base_url.trim_end_matches('/')),
             endpoint,
+            proxied: proxy_configured(|k| std::env::var_os(k)),
             key: opts.api_key,
             secret: opts.api_secret,
         })
@@ -332,10 +341,32 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// Variables de proxy lues par reqwest : l'une d'elles, non vide, fait passer les requêtes par un proxy (`NO_PROXY`
+/// ignoré : prudence).
+fn proxy_configured(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
+}
+
+/// Adresse locale choisie par le système pour joindre `ip`:`port` : socket UDP « connecté » (aucun paquet envoyé).
+fn local_source(ip: std::net::IpAddr, port: u16) -> Option<std::net::IpAddr> {
+    let any: std::net::IpAddr =
+        if ip.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((ip, port)).ok()?;
+    let local = socket.local_addr().ok()?.ip();
+    (!local.is_unspecified()).then_some(local)
+}
+
 #[async_trait]
 impl OpnsenseApi for HttpClient {
     fn endpoint(&self) -> Option<(String, u16)> {
         self.endpoint.clone()
+    }
+
+    fn source_address(&self, ip: std::net::IpAddr, port: u16) -> Option<std::net::IpAddr> {
+        if self.proxied { None } else { local_source(ip, port) }
     }
 
     async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
@@ -552,5 +583,15 @@ mod tests {
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("S3cr3t"));
         assert_eq!(c.url(&ApiPath::new("core", "system", "status")), "https://fw/api/core/system/status");
+    }
+
+    #[test]
+    fn source_address_is_the_local_route_unless_a_proxy_is_set() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(local_source(lo, 443), Some(lo));
+        let none = |_: &str| None;
+        assert!(!proxy_configured(none));
+        assert!(!proxy_configured(|_: &str| Some(std::ffi::OsString::new())), "variable vide");
+        assert!(proxy_configured(|k: &str| (k == "https_proxy").then(|| "http://proxy:3128".into())));
     }
 }

@@ -3,6 +3,20 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## Unreleased
+
+### Corrections
+
+- **Anti-lockout : faux positif `lockout_refused`** : un blocage déjà en place (refus par défaut, `sshlockout`,
+  `virusprot`… sur une interface où la WebGUI est volontairement fermée) faisait refuser tout apply qui recharge pf. Le
+  contrôle compare désormais la simulation pf **avant** (écritures en attente du MCP défaites d'après leurs pre-images)
+  et **après** : seul un refus certain introduit par les écritures en attente est refusé ; un blocage pré-existant n'est
+  qu'un avertissement dans la confirmation. L'évaluation se limite à l'interface par laquelle le MCP joint l'API quand
+  elle est déterminable (adresse source locale sans trafic, ignorée derrière un proxy : états pf de cette source, à
+  défaut réseau d'interface qui la contient). Prudence conservée : état de départ inconnu (mutation indéterminée, groupe
+  d'interfaces modifié, dérive, révision d'un autre compte) → comportement précédent ; blocage déjà enregistré sur le
+  chemin actuel du MCP (modification non appliquée hors MCP) → refusé. Sonde sur connexion neuve après apply inchangée.
+
 ## [0.3.1](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.0...v0.3.1) (2026-12-20)
 
 ### Fonctionnalités

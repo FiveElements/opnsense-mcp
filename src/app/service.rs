@@ -2332,7 +2332,7 @@ impl OpnsenseService {
         let mut steps = Steps::new(progress, 3 + if probe { PROBE_ATTEMPTS } else { 0 });
         let reference = self.reference(spec);
         // Avant toute question : refus si pf couperait certainement l'accès à l'API, avertissement s'il le peut.
-        let lockout = if filter { self.lockout_guard(spec).await? } else { String::new() };
+        let lockout = if filter { self.lockout_guard(spec, &report).await? } else { String::new() };
         if spec.apply_needs_confirmation {
             let message = self.apply_message(spec, loaded, &report, &lockout);
             self.require_confirmation(confirmer, &message).await?;

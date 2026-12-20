@@ -13,8 +13,16 @@
 //! - port-forward (`d_nat`) qui redirige ce port de cette adresse ailleurs ; NAT 1:1 dont l'adresse externe est celle
 //!   de l'API.
 //!
-//! Un verdict **certain** de refus (tous les critères connus) fait refuser l'apply ; un verdict **possible** (alias,
-//! source restreinte, interface inconnue, aucune règle automatique lue…) exige une confirmation renforcée.
+//! Un verdict **certain** de refus (tous les critères connus) fait refuser l'apply **s'il est introduit par les
+//! écritures en attente** : la simulation est faite avant (état de départ, nos écritures défaites) et après
+//! ([`assess`]) ; un refus déjà présent avant n'est qu'un avertissement, sauf sur le chemin par lequel le MCP joint
+//! l'API en ce moment (la configuration enregistrée contredit alors celle chargée : refus prudent). Un verdict
+//! **possible** (alias, source restreinte, interface inconnue, aucune règle automatique lue…) exige une confirmation
+//! renforcée.
+//!
+//! Chemin évalué : quand l'adresse source du MCP est connue, seule l'interface par laquelle il joint l'API (états pf
+//! de cette source, à défaut interface dont le réseau la contient, [`mcp_arrival`]) ; sinon toutes les interfaces
+//! d'arrivée observées, comme avant.
 use std::net::IpAddr;
 
 use serde::Serialize;
@@ -48,6 +56,8 @@ pub struct ApiTarget {
     pub clients: Vec<IpAddr>,
     /// Réseaux des interfaces (`lan` → 192.168.1.0/24), pour les sources et destinations « réseau d'interface ».
     pub networks: Vec<(String, IpAddr, u8)>,
+    /// `true` : `arrival` est le chemin par lequel le MCP lui-même joint l'API en ce moment ([`mcp_arrival`]).
+    pub observed: bool,
 }
 
 impl ApiTarget {
@@ -614,6 +624,78 @@ pub fn analyze(target: &ApiTarget, rules: &Ruleset<'_>) -> Vec<Finding> {
     out
 }
 
+/// Constats répartis selon l'effet des écritures en attente ([`assess`]).
+#[derive(Debug, Default)]
+pub struct Assessment {
+    /// Refus certain introduit par les écritures en attente, ou dont l'origine ne peut être établie : apply refusé.
+    pub refused: Vec<Finding>,
+    /// Refus certain déjà présent avant les écritures en attente, hors du chemin du MCP : avertissement seulement.
+    pub preexisting: Vec<Finding>,
+    /// Refus possible : confirmation renforcée.
+    pub possible: Vec<Finding>,
+}
+
+/// Compare la simulation avant (`before` : état de départ, `None` = inconnu) et après les écritures en attente.
+/// Refus certain après : refusé s'il est nouveau, si l'état de départ est inconnu, ou s'il était déjà là sur le chemin
+/// par lequel le MCP joint l'API (`observed` : contradiction avec la connexion en cours, une modification non appliquée
+/// faite hors du MCP la couperait) ; sinon pré-existant. Filtrage : comparé sur le verdict (refus certain avant ou
+/// non) ; NAT : règle par règle (uuid).
+pub fn assess(target: &ApiTarget, before: Option<&Ruleset<'_>>, after: &Ruleset<'_>) -> Assessment {
+    let before = before.map(|b| analyze(target, b));
+    let mut out = Assessment::default();
+    for mut f in analyze(target, after) {
+        if f.severity == Severity::Possible {
+            out.possible.push(f);
+            continue;
+        }
+        let already = before.as_ref().map(|b| {
+            b.iter().any(|o| {
+                o.severity == Severity::Certain
+                    && o.kind == f.kind
+                    && (f.kind == "firewall.filter.rule" || o.uuid == f.uuid)
+            })
+        });
+        match already {
+            Some(true) if !target.observed => out.preexisting.push(f),
+            Some(true) => {
+                f.reason.push_str(
+                    " ; déjà dans la configuration enregistrée alors que le MCP joint l'API par ce chemin (modification non appliquée faite hors du MCP ?)",
+                );
+                out.refused.push(f);
+            }
+            _ => out.refused.push(f),
+        }
+    }
+    out
+}
+
+/// Interfaces par lesquelles le MCP lui-même joint l'API, d'après son adresse source `source` : interfaces d'arrivée
+/// des états pf de cette source (`states`, si lus), à défaut interfaces dont le réseau contient `source`. Vide :
+/// indéterminable (NAT, proxy, réseau inconnu…).
+pub fn mcp_arrival(
+    states: Option<&[Value]>,
+    interfaces: &[Value],
+    ip: IpAddr,
+    port: u16,
+    source: IpAddr,
+) -> Vec<String> {
+    if let Some(states) = states {
+        let own: Vec<Value> =
+            states.iter().filter(|s| text(s, "src_addr").parse::<IpAddr>().ok() == Some(source)).cloned().collect();
+        let (arrival, _) = admin_flows(&own, interfaces, ip, port);
+        if !arrival.is_empty() {
+            return arrival;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (id, net, bits) in networks_of(interfaces) {
+        if cidr_contains(net, bits, source) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Interfaces OPNsense (`identifier`) qui portent l'adresse `ip`, d'après `interfaces/overview/interfaces_info`.
 pub fn interfaces_with_address(rows: &[Value], ip: IpAddr) -> Vec<String> {
     let has = |r: &Value| {
@@ -1018,5 +1100,98 @@ mod tests {
             analyze_filter(&resolved, &with_allow(block(json!({"destination_net": "192.168.1.1"}))))[0].severity,
             Severity::Certain
         );
+    }
+
+    /// Rapport de la session de tests v0.3.1 : refus par défaut, sshlockout… sur une interface WireGuard où la WebGUI
+    /// est volontairement bloquée, sans écriture en attente qui la touche : déjà présent avant, simple avertissement.
+    #[test]
+    fn preexisting_block_on_another_interface_is_not_refused() {
+        let wg = ApiTarget { arrival: vec![Arrival { interface: "opt4".into(), groups: vec![] }], ..lan() };
+        let sshlockout =
+            block(json!({"uuid": "auto-ssh", "is_automatic": true, "interface": "", "destination_port": "",
+            "destination_net": "any", "source_net": "sshlockout", "sequence": "1"}));
+        let rows = [sshlockout, allow_lan(), default_deny()];
+        let rs = Ruleset { filter: &rows, ..Default::default() };
+        let a = assess(&wg, Some(&rs), &rs);
+        assert!(a.refused.is_empty(), "{:?}", a.refused);
+        assert!(a.preexisting.iter().any(|f| f.uuid == "auto-deny"), "{:?}", a.preexisting);
+        // état de départ inconnu : prudence, refusé comme avant
+        assert!(!assess(&wg, None, &rs).refused.is_empty());
+        // le MCP joint l'API par lan : opt4 n'est pas évaluée, rien à signaler
+        let mcp =
+            ApiTarget { arrival: vec![Arrival { interface: "lan".into(), groups: vec![] }], observed: true, ..lan() };
+        let a = assess(&mcp, Some(&rs), &rs);
+        assert!(a.refused.is_empty() && a.preexisting.is_empty(), "{a:?}");
+        assert!(a.possible.iter().all(|f| f.uuid == "auto-ssh"), "{a:?}");
+    }
+
+    #[test]
+    fn new_rule_blocking_the_mcp_interface_is_refused_and_another_interface_is_not() {
+        let mcp = ApiTarget {
+            arrival: vec![Arrival { interface: "lan".into(), groups: vec![] }],
+            clients: vec!["192.168.1.20".parse().unwrap()],
+            observed: true,
+            ..lan()
+        };
+        let before = [allow_lan(), default_deny()];
+        let before = Ruleset { filter: &before, ..Default::default() };
+        let after = with_allow(block(json!({})));
+        let a = assess(&mcp, Some(&before), &Ruleset { filter: &after, ..Default::default() });
+        assert_eq!(a.refused.len(), 1);
+        assert_eq!(a.refused[0].uuid, "u-block");
+        assert!(!a.refused[0].reason.contains("déjà"), "{}", a.refused[0].reason);
+        let other = with_allow(block(json!({"interface": "opt4"})));
+        let a = assess(&mcp, Some(&before), &Ruleset { filter: &other, ..Default::default() });
+        assert!(a.refused.is_empty() && a.preexisting.is_empty(), "{a:?}");
+        // blocage déjà enregistré sur le chemin du MCP : contradiction avec la connexion en cours, refusé
+        let a = assess(
+            &mcp,
+            Some(&Ruleset { filter: &after, ..Default::default() }),
+            &Ruleset { filter: &after, ..Default::default() },
+        );
+        assert_eq!(a.refused.len(), 1);
+        assert!(a.refused[0].reason.contains("déjà dans la configuration enregistrée"), "{}", a.refused[0].reason);
+    }
+
+    #[test]
+    fn port_forwards_are_compared_rule_by_rule() {
+        let rdr = |uuid: &str| {
+            json!({"uuid": uuid, "interface": "lan", "protocol": "tcp", "source.network": "any",
+                "destination.network": "lanip", "destination.port": "443", "target": "192.168.1.50"})
+        };
+        let pass = [allow_lan(), default_deny()];
+        let old = [rdr("r-old")];
+        let both = [rdr("r-old"), rdr("r-new")];
+        let before = Ruleset { filter: &pass, d_nat: &old, ..Default::default() };
+        let after = Ruleset { filter: &pass, d_nat: &both, ..Default::default() };
+        let a = assess(&lan(), Some(&before), &after);
+        assert_eq!(a.refused.iter().map(|f| f.uuid.as_str()).collect::<Vec<_>>(), ["r-new"]);
+        assert_eq!(a.preexisting.iter().map(|f| f.uuid.as_str()).collect::<Vec<_>>(), ["r-old"]);
+        // possible : confirmation renforcée, quel que soit l'état de départ
+        let alias = [block(json!({"destination_net": "MON_ALIAS"})), allow_lan(), default_deny()];
+        let a = assess(&lan(), None, &Ruleset { filter: &alias, ..Default::default() });
+        assert_eq!(a.possible.len(), 1);
+        assert!(a.refused.is_empty());
+    }
+
+    #[test]
+    fn mcp_arrival_from_its_own_states_then_from_subnets() {
+        let ifaces = vec![
+            json!({"identifier": "lan", "device": "igb1", "addr4": "192.168.1.1/24"}),
+            json!({"identifier": "opt4", "device": "wg1", "addr4": "10.8.0.1/24"}),
+        ];
+        let api: IpAddr = "192.168.1.1".parse().unwrap();
+        let states = vec![
+            json!({"iface": "wg1", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1", "dst_port": "443"}),
+            json!({"iface": "igb1", "direction": "in", "src_addr": "192.168.1.20", "dst_addr": "192.168.1.1", "dst_port": "443"}),
+        ];
+        let at = |s: &str, st: Option<&[Value]>| mcp_arrival(st, &ifaces, api, 443, s.parse().unwrap());
+        assert_eq!(at("10.8.0.2", Some(&states)), ["opt4"]);
+        assert_eq!(at("192.168.1.20", Some(&states)), ["lan"]);
+        // aucun état de cette source (ou états illisibles) : réseau d'interface contenant l'adresse
+        assert_eq!(at("192.168.1.30", Some(&states)), ["lan"]);
+        assert_eq!(at("10.8.0.9", None), ["opt4"]);
+        // hors de tout réseau connu (NAT, routé) : indéterminable
+        assert!(at("172.16.5.5", Some(&states)).is_empty());
     }
 }

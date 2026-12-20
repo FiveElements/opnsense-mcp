@@ -399,8 +399,14 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   groupes 300000, interface 400000 puis `sequence`), première règle `quick` qui correspond, sinon dernière non `quick`, sinon
   **refus par défaut** ; une règle `pass` supprimée ou désactivée qui laissait entrer l'admin donne donc un refus certain.
   Interface d'arrivée = celle des états observés (VPN, autre VLAN), à défaut celle qui porte l'adresse de l'API ; source
-  comparée aux clients observés et aux réseaux d'interface. Certain → `lockout_refused`, impossible à contourner par une
-  confirmation ; incertain (alias, source non résolue…) → avertissement dans la confirmation renforcée ; lecture impossible ou
+  comparée aux clients observés et aux réseaux d'interface. Chemin du MCP : son adresse source locale vers l'API
+  (`OpnsenseApi::source_address`, socket UDP connecté sans trafic ; inconnue derrière un proxy) restreint l'évaluation à
+  l'interface d'arrivée de ses propres états pf, à défaut à l'interface dont le réseau la contient. **Avant/après**
+  (`lockout::assess`) : l'état de départ est reconstitué en défaisant les mutations en attente du MCP (pre-images) sur les
+  règles relues ; un refus certain n'est refusé que s'il est nouveau, ou si l'état de départ est inconnu (mutation
+  indéterminée, groupes modifiés, dérive ou révision d'un autre compte), ou s'il bloquait déjà le chemin actuel du MCP
+  (contradiction : modification non appliquée hors MCP). Un blocage pré-existant ailleurs n'est qu'un avertissement.
+  Certain et nouveau → `lockout_refused`, impossible à contourner par une confirmation ; incertain (alias, source non résolue…) → avertissement dans la confirmation renforcée ; lecture impossible ou
   aucune règle automatique lue (réponse inattendue) → contrôle déclaré incomplet ou seulement « possible ».
 - **`alias_util`** (effet immédiat sur une table pf, hors changeset) : table système (`sshlockout`, `virusprot`, `bogons`,
   `bogonsv6`, `__*`) ou alias cité par une règle du trafic d'administration → critique, avec les règles citées dans la

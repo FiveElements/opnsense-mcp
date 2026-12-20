@@ -353,6 +353,8 @@ fn lockout_api(filter: Vec<Value>, d_nat: Vec<Value>) -> FakeApi {
         "direction": "in", "description": "Default deny / state violation rule"}));
     FakeApi::new()
         .at("192.168.1.1", 443)
+        // le MCP joint l'API depuis le LAN : chemin évalué = lan
+        .from_source("192.168.1.20")
         .on(
             "interfaces/overview/interfaces_info",
             json!({"rows": [
@@ -694,4 +696,124 @@ async fn alias_search_drops_volatile_fields_outside_full() {
     for f in volatile {
         assert!(full.rows[0].get(f).is_some(), "{f} gardé avec full");
     }
+}
+
+// ---------- anti-lockout : avant/après et chemin du MCP ----------
+
+/// OPNsense avec une interface WireGuard (opt4) où la WebGUI est volontairement bloquée (refus par défaut, sshlockout),
+/// un état pf d'un pair WireGuard vers l'API, et aucune écriture en attente qui touche opt4.
+fn wireguard_blocked_api(source: Option<&str>) -> FakeApi {
+    let filter = vec![
+        json!({"uuid": "auto-ssh", "is_automatic": true, "enabled": "1", "action": "block", "quick": "1",
+            "interface": "", "direction": "in", "source_net": "sshlockout", "destination_net": "any",
+            "description": "sshlockout"}),
+        json!({"uuid": "allow-lan", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan",
+            "direction": "in", "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "sequence": "1000",
+            "description": "Default allow LAN to any rule"}),
+        json!({"uuid": "auto-deny", "is_automatic": true, "action": "block", "quick": "0", "interface": "",
+            "direction": "in", "description": "Default deny / state violation rule"}),
+    ];
+    let api = FakeApi::new()
+        .at("192.168.1.1", 443)
+        .on(
+            "interfaces/overview/interfaces_info",
+            json!({"rows": [
+                {"identifier": "lan", "device": "igb1", "addr4": "192.168.1.1/24"},
+                {"identifier": "opt4", "device": "wg1", "addr4": "10.8.0.1/24"}
+            ], "total": 2}),
+        )
+        .on("firewall/group/search_item", json!({"rows": [], "total": 0}))
+        .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
+        .on("firewall/d_nat/search_rule", json!({"rows": [], "total": 0}))
+        .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
+        .on(
+            "diagnostics/firewall/query_states",
+            json!({"rows": [{"iface": "wg1", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1",
+                "dst_port": "443"}], "total": 1}),
+        )
+        .on("firewall/alias/reconfigure", json!({"status": "ok"}))
+        .on("core/system/status", json!({"status": "ok"}));
+    match source {
+        Some(s) => api.from_source(s),
+        None => api,
+    }
+}
+
+/// Blocage pré-existant sur une autre interface, chemin du MCP indéterminé : l'apply n'est plus refusé
+/// (lockout_refused à tort en v0.3.1), le blocage est seulement signalé dans la confirmation.
+#[tokio::test]
+async fn preexisting_block_on_another_interface_no_longer_refuses_the_apply() {
+    let (svc, api, _) = service(wireguard_blocked_api(None));
+    let human = yes();
+    let out = svc.apply(KindId::of("firewall.alias"), &human).await.unwrap();
+    assert_eq!(out.status, "applied");
+    let asked = &human.asked()[0];
+    assert!(asked.contains("déjà bloqué avant ces modifications") && asked.contains("opt4"), "{asked}");
+    assert!(api.paths().contains(&"POST firewall/alias/reconfigure".to_owned()));
+}
+
+/// Chemin du MCP connu (adresse source dans le réseau du LAN) : opt4 n'est pas évaluée du tout.
+#[tokio::test]
+async fn only_the_interface_used_by_the_mcp_is_evaluated() {
+    let (svc, _, _) = service(wireguard_blocked_api(Some("192.168.1.20")));
+    let human = yes();
+    svc.apply(KindId::of("firewall.alias"), &human).await.unwrap();
+    let asked = &human.asked()[0];
+    assert!(!asked.contains("opt4") && !asked.contains("déjà bloqué"), "{asked}");
+}
+
+/// Pare-feu à état, MCP sur le LAN : une nouvelle règle qui ne bloque qu'une autre interface est appliquée ; une
+/// nouvelle règle qui bloque l'interface du MCP fait refuser l'apply.
+#[tokio::test]
+async fn new_rule_is_judged_on_the_mcp_interface() {
+    let model = || {
+        let rule = KindId::of("firewall.rule").spec();
+        let api = ModelApi::new()
+            .at("192.168.1.1", 443)
+            .from_source("192.168.1.20")
+            .collection(rule)
+            .collection(KindId::of("firewall.group.item").spec())
+            .collection(KindId::of("firewall.d_nat").spec())
+            .collection(KindId::of("firewall.one_to_one").spec())
+            .row(
+                rule,
+                "allow-lan",
+                json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+                    "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "sequence": "1000"}),
+            )
+            .on(
+                "interfaces/overview/interfaces_info",
+                json!({"rows": [
+                    {"identifier": "lan", "addr4": "192.168.1.1/24"},
+                    {"identifier": "opt4", "addr4": "10.8.0.1/24"}
+                ], "total": 2}),
+            )
+            .on("core/system/status", json!({"status": "ok"}))
+            .on("firewall/filter/apply", json!({"status": "OK"}));
+        let api = Arc::new(api);
+        let svc = OpnsenseService::new(
+            api.clone(),
+            Arc::new(MemoryBackupStore::default()),
+            ServicePolicy { allow_writes: true, redact_pubkeys: false },
+        );
+        (svc, api)
+    };
+    let create = |interface: &str| {
+        let mut item = block_admin(interface, "(self)").as_object().unwrap().clone();
+        item.remove("uuid");
+        item
+    };
+    let (svc, api) = model();
+    svc.create(KindId::of("firewall.rule"), create("opt4"), false, &yes()).await.unwrap();
+    let out = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap();
+    assert_eq!(out.status, "applied");
+    assert!(api.posts().iter().any(|p| p == "firewall/filter/apply"));
+
+    let (svc, api) = model();
+    svc.create(KindId::of("firewall.rule"), create("lan"), false, &yes()).await.unwrap();
+    let human = yes();
+    let err = svc.apply(KindId::of("firewall.rule"), &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(err.to_string().contains("interface lan") && !err.to_string().contains("inconnu"), "{err}");
+    assert!(human.asked().is_empty() && !api.posts().iter().any(|p| p == "firewall/filter/apply"));
 }
