@@ -77,9 +77,9 @@ in
       tcp.succeed(f"test -r /proc/{pid}/cmdline && test -r /proc/{pid}/environ")
       tcp.succeed(f"test \"$(stat -c %u /proc/{pid})\" -ne 0")
       tcp.succeed("test \"$(stat -c %a /var/lib/private/opnsense-mcp)\" = 700")
-      # grep -c écrit 0 sans correspondance ; rien (échec) si le fichier est illisible.
-      tcp.succeed(f"grep -a -c '${token}' /proc/{pid}/cmdline | grep -qx 0")
-      tcp.succeed(f"grep -a -c -e '${token}' -e test-secret /proc/{pid}/environ | grep -qx 0")
+      # Code de grep : 0 trouvé, 1 absent, 2 illisible. Seul « absent » passe (pipefail exclut grep -c | grep -qx 0).
+      tcp.succeed(f"grep -a -q '${token}' /proc/{pid}/cmdline; test $? -eq 1")
+      tcp.succeed(f"grep -a -q -e '${token}' -e test-secret /proc/{pid}/environ; test $? -eq 1")
       print(tcp.succeed("systemd-analyze security opnsense-mcp.service --no-pager | tail -n 1"))
 
     with subtest("Socket Unix : 0660, groupe des clients, aucun port TCP"):
