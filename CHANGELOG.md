@@ -36,6 +36,9 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 - `captiveportal/voucher/list_vouchers` n'est plus lisible par `api_get` (identifiants des vouchers) : seulement par
   `action`, avec confirmation.
 
+- **Installation** : `cargo binstall` (`[package.metadata.binstall]` vers les binaires de la release) et section
+  « Installation » du README (binaire vérifié par sha256 et attestation, cargo-binstall, compilation, NixOS).
+
 ### Corrections
 
 - **Confirmations** : le formulaire n'a plus de champ ; *Accepter* vaut accord, *Refuser* ou *Annuler* refus

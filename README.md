@@ -16,6 +16,27 @@ Serveur [MCP](https://modelcontextprotocol.io) en Rust (SDK officiel `rmcp` 3.16
 - **MCP 2026-07-28** (dernière révision) et compatibilité 2025-06-18 / 2025-11-25 (les révisions antérieures, sans élicitation, ne sont pas proposées) : voir [Protocole MCP](#protocole-mcp).
 - **Modèle de menace** : l'agent ne doit avoir ni shell ni accès aux fichiers sur l'hôte du serveur, la clé API reste hors de `.mcp.json` et les sauvegardes sont en clair : voir [Modèle de menace](#modèle-de-menace) et [SECURITY.md](SECURITY.md).
 
+## Installation
+
+**1. Binaire de la release (recommandé).** Télécharger `opnsense-mcp-<target>[.exe]` et son `.sha256` depuis
+[les releases](https://github.com/FiveElements/opnsense-mcp/releases), puis vérifier l'empreinte et la provenance :
+
+```sh
+sha256sum -c opnsense-mcp-x86_64-unknown-linux-gnu.sha256
+gh attestation verify opnsense-mcp-x86_64-unknown-linux-gnu --owner FiveElements
+```
+
+**2. cargo-binstall.** `cargo binstall opnsense-mcp --git https://github.com/FiveElements/opnsense-mcp` récupère le même
+binaire sans compiler (`[package.metadata.binstall]`). binstall ne vérifie pas l'attestation : la vérifier à part
+(`gh attestation verify` ci-dessus).
+
+**3. Compilation.** `cargo install --git https://github.com/FiveElements/opnsense-mcp --tag vX.Y.Z --locked`.
+`cargo install --git` n'applique pas `rust-toolchain.toml` : il faut Rust ≥ 1.100 déjà installé. `aws-lc-rs` (TLS)
+compile du C : un compilateur C est nécessaire (cmake et clang seulement sur les cibles peu courantes).
+
+**NixOS** : le binaire `gnu` tourne avec `programs.nix-ld.enable = true` ; sinon passer par la compilation, ou par le
+flake du dépôt quand il sera disponible.
+
 ## Outils
 
 | Outil | Rôle | Annotations |

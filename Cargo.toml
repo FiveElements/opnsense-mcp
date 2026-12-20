@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["mcp", "opnsense", "firewall", "llm"]
 categories = ["command-line-utilities", "network-programming"]
 
+# cargo binstall : récupère le binaire nu de la release GitHub (assets opnsense-mcp-<target>[.exe]) sans compiler.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"
+pkg-fmt = "bin"
+
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
