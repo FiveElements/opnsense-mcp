@@ -184,6 +184,17 @@ async fn assert_polling_stops(opn: &MockServer, msg: &str) {
     panic!("{msg}");
 }
 
+/// Attend la première lecture de la sonde (attente sur l'état, comme [`assert_polling_stops`]).
+async fn wait_for_reads(opn: &MockServer) {
+    for _ in 0..200 {
+        if service_reads(opn).await >= 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("aucune lecture de la sonde après l'abonnement");
+}
+
 async fn wait_for(mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {
@@ -305,8 +316,7 @@ async fn session_end_stops_polling() {
     mount_services(&opn, services(true), 1, services(true)).await;
     let client = connect(server, Observer::default()).await;
     client.subscribe(SubscribeRequestParams::new(SERVICES)).await.unwrap();
-    tokio::time::sleep(POLL * 3).await;
-    assert!(service_reads(&opn).await >= 1);
+    wait_for_reads(&opn).await;
     client.cancel().await.unwrap();
     assert_polling_stops(&opn, "fin de session : plus de sonde").await;
 }

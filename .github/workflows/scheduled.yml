@@ -14,7 +14,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # Version d'OPNsense des données embarquées et commit de opnsense/docs (collecteur) qui les reproduit à l'octet.
+  # core et plugins sont lus au commit du tag (un tag peut être déplacé ; le commit, non).
   OPNSENSE_TAG: "26.7.11"
+  CORE_COMMIT: 92892df20aa292957c5609b75c0d7c2bfd29ada6
+  PLUGINS_COMMIT: 79dbe8caaa0445850861a360923566638a10ec7f
   DOCS_COMMIT: a3dfcddcbea12ae5c4340d1e71c3c82f01860da6
 
 jobs:
@@ -42,15 +45,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Sources OPNsense et documentation épinglées
         run: |
-          git clone -q --depth 1 --branch "$OPNSENSE_TAG" https://github.com/opnsense/core "$RUNNER_TEMP/src/core"
-          git clone -q --depth 1 --branch "$OPNSENSE_TAG" https://github.com/opnsense/plugins "$RUNNER_TEMP/src/plugins"
-          git init -q "$RUNNER_TEMP/docs"
-          git -C "$RUNNER_TEMP/docs" fetch -q --depth 1 https://github.com/opnsense/docs "$DOCS_COMMIT"
-          git -C "$RUNNER_TEMP/docs" checkout -q FETCH_HEAD
-      - name: Collecteur d'endpoints (dépendances épinglées)
+          fetch() { # dépôt, commit, destination
+            git init -q "$3"
+            git -C "$3" fetch -q --depth 1 "https://github.com/opnsense/$1" "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+          fetch core "$CORE_COMMIT" "$RUNNER_TEMP/src/core"
+          fetch plugins "$PLUGINS_COMMIT" "$RUNNER_TEMP/src/plugins"
+          fetch docs "$DOCS_COMMIT" "$RUNNER_TEMP/docs"
+      - name: Collecteur d'endpoints (dépendances épinglées par empreinte)
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q -r examples/collect_api_endpoints.requirements.txt
+          "$RUNNER_TEMP/venv/bin/pip" install -q --require-hashes --only-binary :all: -r examples/collect_api_endpoints.requirements.txt
           cd "$RUNNER_TEMP/docs"
           find source/development/api/core source/development/api/plugins -name '*.rst' ! -name firmware.rst -delete
           "$RUNNER_TEMP/venv/bin/python" collect_api_endpoints.py "$RUNNER_TEMP/src/core/src" --repo core

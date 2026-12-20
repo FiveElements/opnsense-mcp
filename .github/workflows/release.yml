@@ -99,7 +99,8 @@ jobs:
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.TAG }}
-          generate_release_notes: true
+          # Pas de generate_release_notes : il remplacerait le corps du brouillon (section du CHANGELOG écrite par
+          # release-please) par la liste des PR. Sans body ni generate_release_notes, le corps existant est conservé.
           files: dist/*
           # Brouillon créé par release-please : publié seulement ici, assets et attestations en place.
           draft: false

@@ -3,6 +3,28 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## Unreleased
+
+### Corrections
+
+- **Tests et CI (audit v0.3.2).**
+  - Non-régression du keep-alive : un serveur de test ferme, comme lighttpd, une connexion restée inactive au moment
+    où la requête suivante arrive. Une écriture après la garde du pool part sur une connexion neuve ; le témoin sans
+    garde courte montre l'écriture `indeterminate` et la lecture retentée sur le client `Connection: close`.
+  - Couverture : seuil de 80 % **par fichier** pour `src/app/changeset/*` et `service/batch.rs` (un fichier attendu
+    absent du rapport fait échouer la CI) au lieu d'un agrégat ; le seuil global de 85 % exclut le code de test
+    (`src/app/tests_*.rs`, faux OPNsense).
+  - Notes de release : le corps écrit par release-please (section du CHANGELOG) n'est plus remplacé par les notes
+    générées par GitHub à la publication.
+  - Faux OPNsense : `post_read` enregistré à part (`POST_READ`) et réservé aux lectures (une écriture par cette voie,
+    que le client réel peut retenter, fait échouer le test) ; une adresse source de test invalide fait échouer le test
+    au lieu de simuler une source inconnue.
+  - Test bout en bout du binaire en stdio (initialize, tools/list, lecture), exécuté aussi sous Windows et macOS.
+  - Clippy sur Linux, Windows et macOS ; `timeout-minutes` sur tous les jobs restants ; job planifié `data` :
+    dépendances Python installées avec `--require-hashes`, sources core et plugins lues au commit du tag.
+  - Attente sur l'état au lieu d'un délai fixe dans `mcp_events` ; en-tête de l'auto-merge Dependabot à jour
+    (`flake-check` aussi requis).
+
 ## [0.3.2](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.1...v0.3.2) (2026-12-20)
 
 ### Corrections
