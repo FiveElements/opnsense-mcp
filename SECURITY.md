@@ -25,7 +25,10 @@ hypothèses, à respecter au déploiement :
    lire `MCP_HTTP_TOKEN` et répondre lui-même aux confirmations : la signature HMAC des confirmations MRTR prouve que
    la question vient du serveur, pas qu'un humain y a répondu. Dans ce cas, faire tourner le serveur sous un **compte
    système distinct**, dans un conteneur ou sur un autre hôte (transport HTTP, jeton hors de portée de l'agent), ou
-   refuser à l'agent l'accès au shell et aux fichiers.
+   refuser à l'agent l'accès au shell et aux fichiers. Le module NixOS (`services.opnsense-mcp`, section NixOS du
+   README) applique ce modèle : compte éphémère `DynamicUser`, clé API et jeton remis par `LoadCredential=` (absents de
+   l'environnement et de la ligne de commande, lus via `MCP_HTTP_TOKEN_FILE`/`$CREDENTIALS_DIRECTORY`), état en 0700,
+   et en option un socket Unix réservé à un groupe de comptes clients.
 2. **La clé API reste hors de la configuration du client** (`.mcp.json`, souvent dans le dépôt de l'agent) :
    `OPNSENSE_API_KEY_FILE` (fichier `apikey.txt` téléchargé depuis OPNsense, `chmod 600`, refusé sous Unix s'il est
    lisible par d'autres comptes), ou variables d'environnement définies hors du projet (`"${OPNSENSE_API_SECRET}"` dans
@@ -53,7 +56,7 @@ Ni le serveur ni l'API OPNsense ne doivent être exposés sur Internet. Le trans
 - Contournement d'une confirmation humaine (élicitation, MRTR, tâches) ou du mode lecture seule, dans le cadre du
   modèle de menace ci-dessus.
 - Contournement des listes de refus d'`api_get`, d'`api_search` et d'`action`.
-- Exposition du transport HTTP au-delà de la boucle locale, ou contournement du jeton Bearer et de la validation
-  d'`Origin`.
+- Exposition du transport HTTP au-delà de la boucle locale ou, sur socket Unix, au-delà du propriétaire et du groupe
+  du socket ; contournement du jeton Bearer et de la validation d'`Origin`.
 
 Hors périmètre : un agent qui dispose déjà d'un shell ou d'un accès aux fichiers sous le compte du serveur (hypothèse 1).

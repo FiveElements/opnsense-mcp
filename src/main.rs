@@ -8,6 +8,7 @@ use opnsense_mcp::{
     domain::{catalog::Catalog, kinds::Registry},
     mcp::{OpnsenseMcp, http},
     opnsense::{HttpClient, HttpClientOptions},
+    systemd,
 };
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
@@ -37,7 +38,14 @@ async fn main() -> anyhow::Result<()> {
     let http_token = match cfg.transport {
         Transport::Http => {
             http::validate_origins(&cfg.allowed_origins)?;
-            Some(http::validate(cfg.bind, cfg.http_token.as_ref())?.clone())
+            let token = cfg.http_token().map_err(anyhow::Error::msg)?;
+            Some(match &cfg.unix_socket {
+                Some(path) => {
+                    check_unix_socket(path)?;
+                    http::validate_token(token.as_ref())?.clone()
+                }
+                None => http::validate(cfg.bind, token.as_ref())?.clone(),
+            })
         }
         Transport::Stdio => None,
     };
@@ -78,7 +86,7 @@ fn build_server(cfg: &Config) -> anyhow::Result<OpnsenseMcp> {
         base_url: cfg.url.clone(),
         api_key,
         api_secret,
-        ca_cert: cfg.ca_cert.clone(),
+        ca_cert: cfg.ca_cert(),
         cert_sha256: cfg.cert_sha256.clone(),
         insecure: cfg.insecure,
         timeout: Duration::from_secs(cfg.timeout_secs),
@@ -156,17 +164,48 @@ async fn serve_stdio(server: OpnsenseMcp) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Socket Unix d'écoute : Unix seulement, chemin absolu (jamais relatif au répertoire courant du client).
+fn check_unix_socket(path: &std::path::Path) -> anyhow::Result<()> {
+    if !cfg!(unix) {
+        anyhow::bail!("MCP_HTTP_UNIX_SOCKET n'est pris en charge que sous Unix");
+    }
+    if !path.is_absolute() {
+        anyhow::bail!("MCP_HTTP_UNIX_SOCKET doit être un chemin absolu (reçu {})", path.display());
+    }
+    Ok(())
+}
+
+/// Prévient systemd (`Type=notify`) que le port ou le socket est ouvert ; sans `NOTIFY_SOCKET`, rien.
+fn notify_ready() {
+    match systemd::notify_ready() {
+        Ok(true) => tracing::debug!("systemd notifié (READY=1)"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "notification systemd (NOTIFY_SOCKET) impossible"),
+    }
+}
+
 async fn serve_http(server: OpnsenseMcp, cfg: &Config, token: config::SecretString) -> anyhow::Result<()> {
     let ct = tokio_util::sync::CancellationToken::new();
     let router = http::router(server, token, &cfg.allowed_origins, ct.child_token());
+    let shutdown = async move {
+        shutdown_signal().await;
+        tracing::info!("signal d'arrêt reçu");
+        ct.cancel();
+    };
+    #[cfg(unix)]
+    if let Some(path) = &cfg.unix_socket {
+        let listener =
+            opnsense_mcp::listen::bind_unix(path).with_context(|| format!("écoute sur {}", path.display()))?;
+        tracing::info!(socket = %path.display(), "MCP streamable HTTP sur /mcp (socket Unix)");
+        notify_ready();
+        let served = axum::serve(listener, router).with_graceful_shutdown(shutdown).await;
+        let _ = std::fs::remove_file(path);
+        served?;
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(bind = %cfg.bind, "MCP streamable HTTP sur /mcp");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("signal d'arrêt reçu");
-            ct.cancel();
-        })
-        .await?;
+    notify_ready();
+    axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
     Ok(())
 }

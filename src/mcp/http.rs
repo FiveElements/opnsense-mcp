@@ -18,7 +18,7 @@ use crate::config::SecretString;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HttpConfigError {
-    #[error("le mode HTTP exige MCP_HTTP_TOKEN (au moins 32 caractères)")]
+    #[error("le mode HTTP exige MCP_HTTP_TOKEN ou MCP_HTTP_TOKEN_FILE (au moins 32 caractères)")]
     MissingToken,
     #[error(
         "MCP_HTTP_TOKEN trop prévisible (au moins {MIN_DISTINCT_CHARS} caractères distincts) : générer un jeton aléatoire, ex. openssl rand -hex 32"
@@ -47,6 +47,11 @@ pub fn validate(bind: SocketAddr, token: Option<&SecretString>) -> Result<&Secre
     if ip != IpAddr::V4(Ipv4Addr::LOCALHOST) && ip != IpAddr::V6(Ipv6Addr::LOCALHOST) {
         return Err(HttpConfigError::NonLoopback(bind));
     }
+    validate_token(token)
+}
+
+/// Vérifie le jeton porteur (longueur, diversité) ; seul contrôle en écoute sur socket Unix, où l'adresse est un chemin.
+pub fn validate_token(token: Option<&SecretString>) -> Result<&SecretString, HttpConfigError> {
     let t = token.filter(|t| t.expose().len() >= MIN_TOKEN_LEN).ok_or(HttpConfigError::MissingToken)?;
     let distinct: std::collections::BTreeSet<char> = t.expose().chars().collect();
     if distinct.len() < MIN_DISTINCT_CHARS {
@@ -141,6 +146,10 @@ mod tests {
         assert_eq!(validate("127.0.0.1:1".parse().unwrap(), Some(&short)), Err(HttpConfigError::MissingToken));
         let weak = SecretString::new("ab".repeat(20));
         assert_eq!(validate("127.0.0.1:1".parse().unwrap(), Some(&weak)), Err(HttpConfigError::WeakToken));
+        // Socket Unix : pas d'adresse, mais le jeton reste exigé.
+        assert!(validate_token(Some(&token)).is_ok());
+        assert_eq!(validate_token(None), Err(HttpConfigError::MissingToken));
+        assert_eq!(validate_token(Some(&weak)), Err(HttpConfigError::WeakToken));
     }
 
     #[test]

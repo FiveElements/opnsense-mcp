@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "opnsense": {
+      "type": "stdio",
+      "command": "opnsense-mcp",
+      "args": [],
+      "env": {
+        "OPNSENSE_URL": "https://firewall.example.internal",
+        "OPNSENSE_API_KEY_FILE": "${HOME}/.config/opnsense-mcp/apikey.txt"
+      }
+    }
+  }
+}
