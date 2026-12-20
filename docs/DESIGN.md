@@ -25,7 +25,7 @@
   lecteur de journaux `diagnostics/log/<module>/<scope>` (`__call` : POST paginé ; `/clear` efface).
 - NAT (`d_nat`, `source_nat`, `one_to_one`, `npt`) hérite de `FilterBaseController` : son `apply` est le rechargement pf du
   filtre (`Apply::FirewallReload`) ; `search_rule` y mêle aussi des règles automatiques (`is_automatic`, uuid `automatic_…`).
-- Pare-feu : plus de `savepoint`/`cancel_rollback`/`revert` ; `firewall/filter/apply` recharge simplement. D'où : confirmation **avant**, sauvegarde, apply, vérification que l'API répond.
+- Pare-feu : plus de `savepoint`/`cancel_rollback`/`revert` ; `firewall/filter/apply` recharge simplement. D'où : confirmation **avant**, sauvegarde, apply, vérification que l'API répond (connexion neuve).
 - `search_rule` mêle règles utilisateur et règles automatiques/legacy (`is_automatic`, `legacy`) : ces dernières sont en lecture seule (paramètre `scope`).
 - `wireguard/service/show` : un pair runtime sans `name` n'existe plus en configuration → changement en attente d'apply.
 - `core/backup/download/this` renvoie la dernière révision de `/conf/backup`.
@@ -59,25 +59,56 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   connu : une écriture qui change le libellé affiché dans une autre collection de la même cible (ex. CIDR d'un subnet vu
   depuis les réservations) est vue comme une dérive.
 - **Pre-images et rollback** : avant chaque update/toggle/delete, l'objet brut (`get_*`, secrets compris, en mémoire
-  seulement, `Debug` masqué, jamais sérialisé ni journalisé) ; après un create, l'uuid ; pour la suppression d'un objet
-  dont le kind porte une `cascade` (ex. surcharge d'hôte Unbound → alias), les objets supprimés avec lui. Si l'apply est refusé, si un write d'un lot échoue, ou sur `rollback_pending`,
-  les mutations sont rejouées en ordre inverse : `del` des créés, `set` de l'ancienne valeur (selects aplatis), `add` des
-  supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les alias Unbound rattachés au nouveau
-  parent, via le champ `cascade.field`). Aucun apply après rollback. La sauvegarde de référence reste le filet de dernier recours.
-- **États** : `applied`, `partial` (write d'un lot en échec, précédents défaits), `not_loaded` (apply refusé par OPNsense,
-  tout défait), `partial_rollback_failed` (un rejeu a échoué : les mutations concernées restent en attente, référence toujours
-  protégée), `refused_stale`, `indeterminate` (réponse de l'apply perdue : rien n'est défait ni relancé), `api_unreachable`
-  (pare-feu). Chaque mutation : `succeeded` / `failed` / `not_attempted` / `indeterminate`, et son `rollback`.
+  seulement, `Debug` masqué, jamais sérialisé ni journalisé) et les valeurs envoyées ; après un create, l'uuid ; pour la
+  suppression d'un objet dont le kind porte une `cascade` (ex. surcharge d'hôte Unbound → alias), les objets rattachés, lus
+  **avant** la question (liste illisible → suppression refusée) et relus après l'accord (changés → `concurrent_modification`).
+  Si l'apply est refusé, ou sur `apply(rollback_pending=true)`, le rollback est planifié **par objet** (`changeset::plan` :
+  mutations groupées par kind et uuid, dernier objet touché d'abord) et chaque objet revient à son état d'avant notre
+  **première** écriture (`undo_group`) : création puis suppression du même objet → rien à faire (pas de fantôme) ; update puis
+  delete → recréé avec les valeurs d'avant l'update ; `del` d'un créé ; `set` de l'ancienne valeur (selects aplatis) seulement si
+  l'objet a encore nos valeurs (sinon un tiers l'a modifié : `rollback_failed` « non restauré », rien n'est écrasé) ; `add` des
+  supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les objets rattachés au nouveau
+  parent, via `cascade.field`). Une recréation partielle (parent recréé, enfants non) laisse une mutation résiduelle avec le
+  nouvel uuid et les enfants restants : un nouveau rollback est idempotent. Le changeset est mis à jour **après chaque objet**
+  (une interruption ne laisse jamais une écriture défaite marquée en attente). Après un rollback complet d'un `reconfigure`
+  refusé (qui a pu arrêter le service avant d'échouer), le reconfigure est **relancé** une fois avec la configuration restaurée ;
+  pas de relance pour le pare-feu (pf garde l'ancien jeu de règles) ni quand la relance rechargerait aussi des règles en attente.
+  La sauvegarde de référence reste le filet de dernier recours.
+- **États** : `applied`, `not_loaded` (apply refusé par OPNsense, tout défait, service relancé), `service_maybe_stopped`
+  (tout défait mais relance en échec ou impossible), `partial_rollback_failed` (un rejeu a échoué : les mutations
+  concernées restent en attente, référence toujours protégée), `refused_stale`, `indeterminate` (réponse de l'apply perdue :
+  rien n'est défait ni relancé), `api_unreachable` (sondes en échec après un rechargement de pf ou un apply critique). Chaque
+  mutation : `succeeded` / `failed` / `not_attempted` / `indeterminate`, et son `rollback`.
+- **Objets écrasés** : à l'apply, un objet modifié par nous qui n'a plus ni nos valeurs ni celles d'avant est une dérive
+  `own_write_overwritten` (l'apply chargerait la valeur d'un tiers).
+- **Processus arrêté** : les changesets sont en mémoire. À la première écriture ou au premier apply, les marqueurs `.keep`
+  sans changeset (`BackupStore::pinned`) sont signalés (avertissement et question d'apply) s'ils ont moins de 7 jours (un autre
+  processus vivant peut les utiliser), levés au-delà.
+- **Tâches MCP** : l'opération d'une tâche tourne dans sa propre tâche tokio (`tasks::detached`) : l'expiration de la tâche
+  MCP (TTL 10 min, `sweep_expired` de rmcp) n'interrompt jamais un apply ou un rollback entre deux écritures.
 - **Erreurs indéterminées** (`ApiError::is_indeterminate`) : après un POST d'écriture, délai dépassé ou corps interrompu
   (`Interrupted`), réponse illisible ou trop grande (`Decode`) et 502/503/504 ne valent pas échec : l'objet est relu (update :
-  champs envoyés vs pre-image ; toggle : `enabled`, ou `disabled` pour un toggle `Inverted` ; delete : existence ; create : collection relue comparée aux uuid connus,
-  départage par les champs envoyés) avant toute autre action. Résultat : écriture confirmée (avertissement), `NotApplied`
+  champs envoyés vs pre-image ; toggle : `enabled`, ou `disabled` pour un toggle `Inverted` ou un modèle qui ne porte que
+  `disabled` ; delete : existence ; create : collection relue comparée aux uuid présents **juste avant le POST** (relecture
+  fraîche), un nouvel objet n'étant adopté que si au moins un champ envoyé comparable a notre valeur — un ajout simultané d'un
+  tiers n'est jamais pris pour le nôtre, donc jamais supprimé par un rollback) avant toute autre action. Résultat : écriture confirmée (avertissement), `NotApplied`
   (vérifié absent, nouvel essai possible) ou `Indeterminate` (enregistrée comme incertaine, prise en compte par la dérive et le
   rollback). Aucun POST n'est retenté. `Connect` (rien n'est parti) et tout refus explicite (validations, 4xx, 500) sont des
   échecs certains.
-- **Une cible par apply** : l'apply liste les autres cibles en attente (`pending_targets`, aussi dans la question) ; un lot
-  (`OpnsenseService::transaction`, une seule confirmation pour tout le lot) est refusé s'il vise plusieurs cibles ou si des
-  écritures non appliquées existent déjà.
+- **Cibles chargées** : un apply charge sa cible, et aussi la cible `firewall/filter/apply` (règles, NAT) quand il recharge pf
+  (`KindSpec::reloads_filter`, voir Pare-feu) : `loaded_targets`, contrôle de dérive, liste dans la question, fermeture après
+  succès. Les autres cibles en attente sont listées (`pending_targets`). Le lot transactionnel (`transaction`) est **retiré** :
+  jamais exposé en MCP, il contournait la confirmation par écriture et l'anti-lockout avant écriture.
+- **Confirmations** : create (types `critical_writes`, modules critiques ou apply qui recharge pf), update critique, toggle
+  (désactivation, bascule, activation dans un module critique ; déjà dans l'état demandé → aucune écriture), delete et apply
+  montrent les **valeurs** masquées (`champ : «avant» → «après»`, `sanitize` retire contrôles, bidi, largeur nulle et
+  séparateurs de ligne). La question d'apply liste **exactement** les mutations chargées (cible et cibles chargées, 15 lignes
+  au plus) et une **empreinte salée** (SHA-256, sel aléatoire du processus) de leur contenu exact, secrets compris : liée au
+  message, donc à l'accord MRTR, elle change dès que le contenu change. La suppression porte l'empreinte de l'objet et de ses
+  rattachés. Une requête annulée (`notifications/cancelled`, `tasks/cancel`) avant le premier effet ne fait rien, même avec
+  un accord (`Confirmer::is_cancelled`, erreur `cancelled`). Le verrou d'écriture s'attend 60 s au plus (`busy`).
+- **Erreurs typées** : champ `code` stable (`declined`, `busy`, `cancelled`, `lockout_refused`, `concurrent_modification`,
+  `protected_service`, `api_error` avec `path` pour `action` et `service_control`…).
 - **Registre** : tout est piloté par les champs de `KindSpec` (`cascade`, `preserve_fields`, `toggle_mode`, `crud`,
   `search_command`), jamais par l'id. Un kind sans commande de recherche (`bind.domain.domain`,
   `proxy.settings.remote_blacklist`) n'a pas d'empreinte possible : ses écritures sont refusées (lecture incomplète).
@@ -163,7 +194,6 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   "value": v}`, collections exclues) : une modification extérieure d'un autre champ est une dérive (`Stale`) au moment de
   l'apply. La pre-image est **partielle** (anciennes valeurs des seuls champs modifiés, imbriquées) : le rollback la renvoie
   par `set` (sans uuid) et ne touche pas aux autres champs ; la vérification après réponse perdue compare feuille à feuille.
-  Refusé dans un lot `transaction` (pas d'uuid, pas de rejeu partiel sûr dans un lot).
 - Outils MCP : `uuid` devient optionnel dans `get` et `update` ; obligatoire (et validé) pour les autres kinds,
   refusé pour un kind settings.
 
@@ -191,11 +221,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   - *settings* : voir « Kinds settings » (empreinte par champ, pre-image partielle, rollback ciblé) ;
   - *keygen* : la clé est générée après la confirmation et injectée dans le corps envoyé ; la mutation journalisée garde
     comme pre-image l'objet **avant** l'écriture (pour un update, l'ancienne clé ; pour un create, rien), jamais la clé
-    générée ; un rollback restaure l'ancienne clé. Refusé dans un lot (`<generate>` dans `transaction` = `InvalidInput`) ;
-  - *anti-lockout* : `lockout_checked` est appelé par `firewall_locked` et `reconfigure_locked` (module `firewall`).
-    En interactif, avant la question (refus certain = rien n'est appliqué, les écritures restent en attente). Dans un lot,
-    le contrôle a lieu après les écritures et avant le rechargement : refus → `apply_failed` défait le lot ; risque
-    possible → avertissement dans `report.warnings` (pas de seconde confirmation) ;
+    générée ; un rollback restaure l'ancienne clé ;
+  - *anti-lockout* : `lockout_guard` est appelé par `apply_locked` pour tout apply qui recharge pf, avant la question (refus
+    certain = `lockout_refused`, rien n'est appliqué, les écritures restent en attente) ;
   - *plugin absent* : `module_missing` convertit un 404 du groupe `plugins` à toutes les étapes (`pre_write`, `commit`,
     reconfigure).
 - **Tests** : `FakeApi::with_defaults()` (recherche vide pour chaque kind, liste de révisions, sauvegarde) et `ModelApi`
@@ -254,16 +282,29 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Règles automatiques : filtre (`legacy`/`is_automatic`), `d_nat` (uuid `automatic_<fournisseur>_<n>`, dont l'anti-lockout
   `nordr`), `source_nat` (`automatic_<if>` ; règles manuelles actives seulement en mode hybride/avancé) ; `one_to_one` et
   `npt` n'en ont pas. Toutes en lecture seule via `system_rows`.
+- **Applies qui rechargent pf** (`overrides::RELOADS_FILTER_APPLY`, vérifié dans le source 26.7.11) : `firewall/*/apply`,
+  `firewall/alias|group/reconfigure` (`filter reload`), `dnsmasq`, `captiveportal`, `ipsec` (`invokeFirewallReload()` →
+  `filter reload skip_alias`), `interfaces/assignment/reconfigure`, `tor` (reconfigure → start → reload), `wireguard`
+  (rechargement quand une instance est recréée), `routes`/`routing` (`rc.routing_configure` → `filter_configure_sync`). Le
+  proxy n'en fait pas partie (`invokeFirewallReload` non surchargé). Ces applies sont critiques et ont le traitement du
+  pare-feu : anti-lockout avant la question, confirmation renforcée listant les écritures pare-feu chargées, sauvegarde, sondes.
+- **Sondes** : après un apply qui recharge pf ou un apply critique, `OpnsenseApi::probe` sur une **connexion neuve** à chaque
+  essai (client sans connexion persistante, `Connection: close`) : une connexion gardée ouverte survit à un nouveau jeu de
+  règles grâce à l'état pf et ne prouve rien.
 - **Anti-lockout** : l'anti-lockout d'OPNsense ne couvre que l'interface principale et peut être désactivé ; aucun `savepoint`
-  en 26.7.11. Avant chaque rechargement pf (`firewall_apply`, `reconfigure` du module `firewall`), et **avant** la question à
-  l'humain (message identique aux deux tours MRTR), `lockout_guard` relit `interfaces/overview/interfaces_info`, les groupes, le
-  filtre, `d_nat` et `one_to_one` (pages de 50 lignes). `OpnsenseApi::endpoint` donne l'hôte et le port de l'URL (un client
-  sans URL saute le contrôle). `lockout::analyze` (pur) relève les règles block/reject entrantes sur l'interface de l'API, un de
-  ses groupes ou flottantes, qui visent l'adresse (`any`, `(self)`, `<if>ip`, réseau, IP/CIDR) et le port (nombre, plage, nom
-  connu) en TCP ; les redirections et NAT 1:1 de l'adresse de l'API. Certain → refus (`Rien n'a été appliqué`), impossible à
-  contourner par une confirmation ; incertain (alias, source restreinte, règle non `quick`, pass antérieure…) → avertissement
-  dans la confirmation renforcée ; lecture impossible → contrôle déclaré incomplet. La règle anti-lockout automatique
-  (filtre ou NAT) supprime l'alerte. Non couvert : contenu des alias, SSH, adresse source du client.
+  en 26.7.11. **Avant** la question à l'humain, `lockout_view` lit en parallèle `interfaces_info`, les groupes, les états pf
+  vers l'API (`diagnostics/firewall/query_states` : interface d'arrivée réelle et adresses des clients d'administration), le
+  filtre (règles automatiques comprises), `d_nat` et `one_to_one` ; un nom d'hôte dans l'URL est résolu.
+  `lockout::analyze` (pur) **simule pf** pour le trafic d'administration : ordre réel (`sort_order`, sinon flottantes 200000,
+  groupes 300000, interface 400000 puis `sequence`), première règle `quick` qui correspond, sinon dernière non `quick`, sinon
+  **refus par défaut** ; une règle `pass` supprimée ou désactivée qui laissait entrer l'admin donne donc un refus certain.
+  Interface d'arrivée = celle des états observés (VPN, autre VLAN), à défaut celle qui porte l'adresse de l'API ; source
+  comparée aux clients observés et aux réseaux d'interface. Certain → `lockout_refused`, impossible à contourner par une
+  confirmation ; incertain (alias, source non résolue…) → avertissement dans la confirmation renforcée ; lecture impossible ou
+  aucune règle automatique lue (réponse inattendue) → contrôle déclaré incomplet ou seulement « possible ».
+- **`alias_util`** (effet immédiat sur une table pf, hors changeset) : table système (`sshlockout`, `virusprot`, `bogons`,
+  `bogonsv6`, `__*`) ou alias cité par une règle du trafic d'administration → critique, avec les règles citées dans la
+  question ; corps exact montré (refus au-delà de 1500 caractères) ; l'action inverse est proposée dans `undo`.
 - Générateur : les types `BooleanField`, `OptionField`, `IntegerField`… ne sont plus marqués secrets d'après leur nom
   (`NON_SECRET_TYPES` ; faux positifs comme `d_nat.pass`), ni la liste de communautés BGP de FRR
   (`NAME_ONLY_FALSE_POSITIVES`). À l'exécution, le `Redactor` masque par nom selon la valeur (voir Masquage).
@@ -323,13 +364,12 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - `firewall_explain` : résoudre une ligne du journal (rid/label) vers sa règle, automatique comprise.
 - Abonnements : passerelles/failover (`routes/gateway/status`) ; progression de create/update/toggle et de `service_control`.
 - Audit des dernières modifications via `core/backup/backups/this`.
-- Kinds « settings » : détection par le générateur des `get`/`set` hérités ; settings et `<generate>` dans un lot.
-- Anti-lockout en lot : contrôle avant les écritures (simulation sur les objets du lot) plutôt qu'après.
+- Kinds « settings » : détection par le générateur des `get`/`set` hérités.
 - Non-assouplissement : étendre `check_not_relaxed` aux autres champs (`read_only`, `secret_fields` retirés…).
 - Contrôles métier (plages DHCP hors pool…), `MANUAL` pour les contrôleurs atypiques (`bind/domain` à trois `add`,
   `proxy/settings` PAC enveloppé dans `pac`, `zerotier/network`, `core/snapshots`).
-- Pare-feu : analyser le contenu des alias et les changements d'alias pour l'anti-lockout ; mode du NAT sortant avec diff.
-- Outils MCP pour `transaction` (lot) et `rollback_pending` (déjà dans le service, non exposés).
+- Pare-feu : résoudre le contenu des alias dans la simulation anti-lockout ; mode du NAT sortant avec diff.
+- Persistance des changesets sur disque (aujourd'hui : signalement puis levée des `.keep` orphelins).
 - Champ unique par kind (registre) pour retrouver un create indéterminé sans relire toute la collection.
 - `action` et changesets : actions marquées « configuration » dans `RULES` (`set` de réglages, `revert_backup`) intégrées à
   la logique de cibles (référence prise avant, empreintes des collections du module) ; après `core/backup/revert_backup`,

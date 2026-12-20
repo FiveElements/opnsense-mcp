@@ -14,10 +14,9 @@ use super::{
     Confirmation, Confirmer, ServiceError,
     changeset::{
         self, ApplyReport, CascadeChild, Changeset, ChangesetState, DriftItem, FingerprintReport, Mutation,
-        MutationReport, MutationStatus, PendingTarget, Preimage, RollbackStatus, Snapshot, Verified, WriteAction,
-        fetch_raw,
+        MutationReport, MutationStatus, PendingTarget, Preimage, Snapshot, Verified, WriteAction, fetch_raw,
         fingerprint::{self, Expectations, read_total},
-        revisions, rollback_all, verify_create, verify_delete, verify_toggle, verify_update,
+        plan, revisions, undo_group, verify_create, verify_delete, verify_toggle, verify_update,
     },
     progress::{EventLevel, NoProgress, ProgressSink, Steps},
 };
@@ -27,7 +26,8 @@ use crate::{
         actions::{self, ActionPolicy, ActionRisk},
         catalog::Catalog,
         item::{self, FieldChange},
-        kinds::{Apply, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
+        kinds::{Apply, CRITICAL_APPLY_MODULES, Crud, CrudVerb, Endpoint3, KeyGen, KindId, KindSpec, Risk, ToggleMode},
+        lockout::is_invisible,
         redact::Redactor,
     },
     opnsense::{ApiError, ApiPath, OpnsenseApi},
@@ -129,26 +129,8 @@ pub struct ApplyOptions {
     /// Charger aussi les changements faits hors de ce MCP depuis la première écriture non appliquée
     /// (sinon refus `refused_stale`). La dérive est montrée à l'humain dans la confirmation.
     pub accept_drift: bool,
-}
-
-/// Opération d'un lot transactionnel ([`OpnsenseService::transaction`]).
-#[derive(Debug, Clone)]
-pub enum BatchOp {
-    Create { kind: KindId, item: Map<String, Value> },
-    Update { kind: KindId, uuid: String, patch: Map<String, Value> },
-    Delete { kind: KindId, uuid: String },
-    Toggle { kind: KindId, uuid: String, enabled: Option<bool> },
-}
-
-impl BatchOp {
-    pub fn kind(&self) -> KindId {
-        match self {
-            BatchOp::Create { kind, .. }
-            | BatchOp::Update { kind, .. }
-            | BatchOp::Delete { kind, .. }
-            | BatchOp::Toggle { kind, .. } => *kind,
-        }
-    }
+    /// Défaire les écritures non appliquées de la cible au lieu d'appliquer ([`OpnsenseService::rollback_pending`]).
+    pub rollback_pending: bool,
 }
 
 /// Écriture prête à envoyer (validée, confirmée), avec ce qu'il faut pour la vérifier et la défaire.
@@ -165,6 +147,8 @@ struct WriteOp {
     /// Objet brut avant écriture (update, toggle, delete). Jamais journalisé.
     preimage: Option<Value>,
     cascade: Vec<CascadeChild>,
+    /// Ligne montrée à l'humain (valeurs masquées) dans les confirmations, puis dans celle de l'apply.
+    shown: String,
 }
 
 enum Executed {
@@ -232,6 +216,9 @@ pub struct ActionOutcome {
     /// modifie la configuration peut les charger, ou faire apparaître une dérive au prochain apply.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_targets: Vec<PendingTarget>,
+    /// Action inverse (`alias_util` add ↔ delete), quand elle existe : l'effet est immédiat, sans apply ni rollback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
     pub next_step: String,
 }
 
@@ -299,7 +286,38 @@ const NOISE_FIELDS: &[&str] = &["eval_match"];
 const PROTECTED_SERVICES: &[&str] = &["webgui", "configd", "pf", "filter", "openssh", "sshd", "login"];
 const PROTECTED_SERVICE_PREFIXES: &[&str] = &["syslog"];
 /// Services réseau critiques : confirmation avec avertissement renforcé.
-const CRITICAL_SERVICE_PREFIXES: &[&str] = &["unbound", "kea", "wireguard", "caddy", "dpinger"];
+const CRITICAL_SERVICE_PREFIXES: &[&str] = &[
+    "unbound",
+    "kea",
+    "dnsmasq",
+    "wireguard",
+    "openvpn",
+    "strongswan",
+    "ipsec",
+    "tailscale",
+    "zerotier",
+    "caddy",
+    "dpinger",
+];
+
+/// Tables pf gérées par OPNsense lui-même (blocages automatiques, listes de bogons) : les modifier à la main
+/// (`alias_util`) est une opération critique.
+const SYSTEM_TABLES: &[&str] = &["sshlockout", "virusprot", "bogons", "bogonsv6"];
+
+/// Corps d'action montré à l'humain au plus (caractères) : au-delà, l'action est refusée.
+const MAX_SHOWN_BODY: usize = 1500;
+
+/// Mutations en attente listées au plus dans une confirmation d'apply.
+const MAX_LISTED_MUTATIONS: usize = 15;
+
+/// Âge au-delà duquel une protection `.keep` sans changeset (processus arrêté) est levée.
+const ORPHAN_PIN_SECS: u64 = 7 * 24 * 3600;
+
+/// Attente maximale du verrou d'écriture (une autre écriture attend peut-être une confirmation humaine).
+#[cfg(not(test))]
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Sondes de l'API après rechargement du pare-feu.
 const PROBE_ATTEMPTS: u32 = 3;
@@ -321,6 +339,8 @@ pub struct OpnsenseService {
     changesets: std::sync::Mutex<HashMap<String, Changeset>>,
     /// Compte OPNsense des écritures de ce processus, appris de la révision créée par sa première écriture.
     mcp_user: std::sync::Mutex<Option<String>>,
+    /// Protections `.keep` orphelines (processus précédent arrêté avec des écritures non appliquées) déjà traitées.
+    orphans_checked: std::sync::atomic::AtomicBool,
 }
 
 impl OpnsenseService {
@@ -333,7 +353,44 @@ impl OpnsenseService {
             write_lock: Mutex::new(()),
             changesets: std::sync::Mutex::new(HashMap::new()),
             mcp_user: std::sync::Mutex::new(None),
+            orphans_checked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Verrou d'écriture, attendu au plus [`LOCK_WAIT`] : une autre écriture peut attendre une réponse humaine.
+    async fn lock_writes(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ServiceError> {
+        tokio::time::timeout(LOCK_WAIT, self.write_lock.lock()).await.map_err(|_| ServiceError::Busy)
+    }
+
+    /// Première écriture du processus : les sauvegardes encore protégées (`.keep`) viennent d'un processus arrêté
+    /// avec des écritures non appliquées (changesets perdus). Au-delà de 7 jours la protection est levée ; plus
+    /// récentes, elles sont signalées (un autre processus vivant peut les utiliser).
+    async fn orphan_pins(&self) -> Vec<String> {
+        if self.orphans_checked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return vec![];
+        }
+        let pins = match self.backups.pinned().await {
+            Ok(p) => p,
+            Err(e) => return vec![format!("sauvegardes protégées illisibles ({e})")],
+        };
+        let ours: BTreeSet<String> = self.changesets(|m| m.values().map(|c| c.reference.file.clone()).collect());
+        let mut recent = Vec::new();
+        for (file, age) in pins.into_iter().filter(|(f, _)| !ours.contains(f)) {
+            if age > ORPHAN_PIN_SECS {
+                if let Err(e) = self.backups.unpin(&file).await {
+                    tracing::warn!(error = %e, file, "protection orpheline non levée");
+                }
+            } else {
+                recent.push(file);
+            }
+        }
+        if recent.is_empty() {
+            return vec![];
+        }
+        vec![format!(
+            "écritures non appliquées d'un processus précédent (arrêté ?) ou d'une autre instance : sauvegarde(s) de référence {} ; ce processus ne connaît pas ces écritures : un apply les chargera sans pouvoir les défaire",
+            recent.join(", ")
+        )]
     }
 
     pub fn policy(&self) -> ServicePolicy {
@@ -566,16 +623,40 @@ impl OpnsenseService {
         if policy.method == "GET" && body.as_ref().is_some_and(|b| !b.is_empty()) {
             return Err(ServiceError::InvalidInput(format!("{path} n'accepte que GET : pas de corps")));
         }
-        let ActionPolicy { risk, reason, method } = policy;
+        let ActionPolicy { mut risk, mut reason, method } = policy;
+        // alias_util add/delete/flush : effet immédiat sur une table pf. Table système (blocages automatiques, bogons)
+        // ou alias cité par les règles du trafic d'administration : critique.
+        let alias_util = matches!(
+            (path.module(), path.controller(), path.command()),
+            ("firewall", "alias_util", "add" | "delete" | "flush")
+        );
+        let alias = if alias_util { path.args().first().cloned() } else { None };
+        if let Some(a) = &alias
+            && (SYSTEM_TABLES.contains(&a.to_ascii_lowercase().as_str()) || a.starts_with("__"))
+        {
+            risk = ActionRisk::Critical;
+            reason = format!("{reason} ; table système d'OPNsense ({})", sanitize(a));
+        }
+        let undo = match (path.command(), &alias, body.as_ref().and_then(|b| b.get("address")).and_then(Value::as_str))
+        {
+            ("add", Some(a), Some(addr)) => {
+                Some(format!("action firewall/alias_util/delete/{a} body {{\"address\": \"{}\"}}", sanitize(addr)))
+            }
+            ("delete", Some(a), Some(addr)) => {
+                Some(format!("action firewall/alias_util/add/{a} body {{\"address\": \"{}\"}}", sanitize(addr)))
+            }
+            _ => None,
+        };
         let base = ActionOutcome {
             path: path.to_string(),
             risk,
-            reason,
+            reason: reason.clone(),
             method,
             dry_run,
             backup: None,
             response: Value::Null,
             pending_targets: self.pending_targets(""),
+            undo,
             next_step: String::new(),
         };
         if dry_run {
@@ -589,12 +670,35 @@ impl OpnsenseService {
             return Err(ServiceError::WritesDisabled);
         }
         actions::check_body(&path, body.as_ref()).map_err(ServiceError::InvalidInput)?;
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_writes().await?;
+        let mut lockout_note = String::new();
+        if let Some(a) = &alias {
+            let (note, admin) = self.alias_lockout(a).await;
+            if admin {
+                risk = ActionRisk::Critical;
+            }
+            lockout_note = note;
+        }
         if risk >= ActionRisk::Confirm {
             let level = if risk == ActionRisk::Critical { "ACTION CRITIQUE. " } else { "" };
-            let keys = body.as_ref().map(|b| b.keys().cloned().collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let shown_body =
-                if keys.is_empty() { String::new() } else { format!(" Paramètres : {}.", sanitize(&keys)) };
+            // Corps exact (masqué) : l'humain voit ce qui sera envoyé ; trop long pour être lu, l'action est refusée.
+            let shown_body = match &body {
+                Some(b) if !b.is_empty() => {
+                    let redacted = self.redactor.redact(&Value::Object(b.clone()));
+                    let text: String = canonical_text(&redacted);
+                    if text.chars().count() > MAX_SHOWN_BODY {
+                        return Err(ServiceError::InvalidInput(format!(
+                            "corps de l'action trop long pour être montré à l'utilisateur ({} caractères, {MAX_SHOWN_BODY} au plus) : rien n'a été exécuté",
+                            text.chars().count()
+                        )));
+                    }
+                    format!(
+                        " Corps : {}.",
+                        text.chars().map(|c| if is_invisible(c) { ' ' } else { c }).collect::<String>()
+                    )
+                }
+                _ => String::new(),
+            };
             // Recalculé sous le verrou : aucune écriture ne peut s'intercaler entre la question et l'appel.
             let pending = self.pending_targets("");
             let pending_note = if pending.is_empty() {
@@ -611,19 +715,31 @@ impl OpnsenseService {
             };
             self.require_confirmation(
                 confirmer,
-                &format!("{level}Exécuter {} ({}) ?{shown_body}{pending_note}", sanitize(&base.path), base.reason),
+                &format!(
+                    "{level}Exécuter {} ({}) ?{shown_body}{lockout_note}{pending_note}{}",
+                    sanitize(&base.path),
+                    reason,
+                    if base.undo.is_some() {
+                        " Effet immédiat (sans apply) ; l'inverse est proposé dans undo."
+                    } else {
+                        ""
+                    }
+                ),
             )
             .await?;
         }
         let backup = if risk >= ActionRisk::Confirm { Some(self.backup().await?) } else { None };
+        let at = |e: ApiError| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) };
         let resp = match method {
-            "GET" => self.api.get(&path).await?,
+            "GET" => self.api.get(&path).await.map_err(at)?,
             _ => {
                 let body = body.map(Value::Object);
-                self.api.post(&path, body.as_ref()).await?
+                self.api.post(&path, body.as_ref()).await.map_err(at)?
             }
         };
         Ok(ActionOutcome {
+            risk,
+            reason,
             backup,
             response: self.redactor.redact(&resp),
             next_step: "action exécutée ; une modification de configuration (set, import…) peut demander une reconfiguration du module".into(),
@@ -813,6 +929,18 @@ impl OpnsenseService {
     /// l'écriture a eu lieu. Aucun POST n'est retenté.
     async fn execute(&self, target: &str, op: &WriteOp) -> Executed {
         let spec = op.spec;
+        // Création : uuid présents juste avant le POST (relecture fraîche) ; un objet apparu ensuite et qui n'a pas nos
+        // valeurs n'est jamais pris pour le nôtre.
+        let known = if op.action == WriteAction::Create {
+            match fingerprint::fetch_collection(&*self.api, spec).await {
+                Ok(rows) => {
+                    rows.iter().filter_map(|r| r.get("uuid").and_then(Value::as_str)).map(str::to_owned).collect()
+                }
+                Err(_) => self.known_uuids(target, spec),
+            }
+        } else {
+            BTreeSet::new()
+        };
         let action = op.action.as_str();
         match self.api.post(&op.path, op.body.as_ref()).await {
             Ok(resp) => {
@@ -825,12 +953,10 @@ impl OpnsenseService {
                 let uuid = match op.action {
                     WriteAction::Create => match resp.get("uuid").and_then(Value::as_str) {
                         Some(u) => Some(u.to_owned()),
-                        None => {
-                            match verify_create(&*self.api, spec, &self.known_uuids(target, spec), &op.sent).await {
-                                Verified::Applied(u) => u,
-                                _ => None,
-                            }
-                        }
+                        None => match verify_create(&*self.api, spec, &known, &op.sent).await {
+                            Verified::Applied(u) => u,
+                            _ => None,
+                        },
                     },
                     _ => op.uuid.clone(),
                 };
@@ -841,9 +967,7 @@ impl OpnsenseService {
                 let uuid = op.uuid.as_deref().unwrap_or_default();
                 let pre = op.preimage.as_ref().unwrap_or(&Value::Null);
                 let verified = match op.action {
-                    WriteAction::Create => {
-                        verify_create(&*self.api, spec, &self.known_uuids(target, spec), &op.sent).await
-                    }
+                    WriteAction::Create => verify_create(&*self.api, spec, &known, &op.sent).await,
                     WriteAction::Update => verify_update(&*self.api, spec, uuid, &op.sent, pre).await,
                     WriteAction::Toggle => verify_toggle(&*self.api, spec, uuid, op.enabled, pre).await,
                     WriteAction::Delete => verify_delete(&*self.api, spec, uuid).await,
@@ -870,14 +994,12 @@ impl OpnsenseService {
     }
 
     fn record(&self, target: &str, op: WriteOp, uuid: Option<String>, certain: bool) {
-        let mutation = Mutation {
-            spec: op.spec,
-            action: op.action,
-            uuid,
-            preimage: op.preimage.map(Preimage::new),
-            cascade: op.cascade,
-            certain,
-        };
+        let mut mutation = Mutation::new(op.spec, op.action, uuid, certain);
+        mutation.preimage = op.preimage.map(Preimage::new);
+        mutation.sent = (!op.sent.is_empty()).then(|| Preimage::new(Value::Object(op.sent)));
+        mutation.enabled = op.enabled;
+        mutation.cascade = op.cascade;
+        mutation.shown = op.shown;
         self.changesets(|m| {
             if let Some(c) = m.get_mut(target) {
                 c.mutations.push(mutation);
@@ -932,6 +1054,7 @@ impl OpnsenseService {
                 self.record(&target, op, uuid.clone(), true);
                 let mut warnings: Vec<String> = note.into_iter().collect();
                 warnings.extend(self.after_first_write(&target).await);
+                warnings.extend(self.orphan_pins().await);
                 Ok(Committed { uuid, response: self.redactor.redact(&response), warnings })
             }
             Executed::Failed(e) => {
@@ -947,6 +1070,8 @@ impl OpnsenseService {
 
     async fn require_confirmation(&self, confirmer: &dyn Confirmer, message: &str) -> Result<(), ServiceError> {
         match confirmer.confirm(message).await {
+            // Annulée pendant la question : rien n'est fait, même avec un accord.
+            Confirmation::Approved if confirmer.is_cancelled() => Err(ServiceError::Cancelled),
             Confirmation::Approved => Ok(()),
             Confirmation::Declined => Err(ServiceError::Declined),
             Confirmation::Unavailable(why) => Err(ServiceError::ConfirmationUnavailable(why)),
@@ -1051,6 +1176,7 @@ impl OpnsenseService {
             enabled: None,
             preimage: None,
             cascade: vec![],
+            shown: format!("créer {} : {}", spec.id, changes_line(&changes)),
         };
         Ok((op, changes, ignored))
     }
@@ -1076,6 +1202,7 @@ impl OpnsenseService {
             enabled: None,
             preimage: Some(current.clone()),
             cascade: vec![],
+            shown: format!("modifier {} {}", spec.id, sanitize(uuid)),
         })
     }
 
@@ -1153,18 +1280,14 @@ impl OpnsenseService {
             });
         }
         self.ensure_writable(spec)?;
-        let _guard = self.write_lock.lock().await;
-        if spec.critical_writes || keygen.is_some() {
-            let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+        let _guard = self.lock_writes().await?;
+        // Création d'un objet d'un module critique (règle de filtrage, NAT, interface, route, VPN…) : confirmée,
+        // valeurs comprises (masquées).
+        if spec.critical_writes || keygen.is_some() || critical_module(spec) {
             self.require_confirmation(
                 confirmer,
-                (format!(
-                    "Créer {} ({}) ? Champs : {}.{}",
-                    spec.id,
-                    summarize(&self.redactor.redact_fields(&Value::Object(op.sent.clone()), &spec.secret_fields)),
-                    sanitize(&fields.join(", ")),
-                    Self::write_warning(spec)
-                ) + &keygen_warning(keygen))
+                (format!("Créer {} ? Valeurs : {}.{}", spec.id, changes_line(&changes), Self::write_warning(spec))
+                    + &keygen_warning(keygen))
                     .as_str(),
             )
             .await?;
@@ -1176,6 +1299,7 @@ impl OpnsenseService {
             let key = spec.crud.as_ref().map_or("item", |c| c.body_key.as_str());
             op.body = Some(json!({ key: op.sent.clone() }));
             changes = self.diff(spec, &Value::Object(Map::new()), &op.sent);
+            op.shown = format!("créer {} : {}", spec.id, changes_line(&changes));
         }
         let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
         let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
@@ -1212,7 +1336,7 @@ impl OpnsenseService {
             self.ensure_writable(spec)?;
         }
         // Verrou avant la lecture : l'état lu (diff, servers réinjectés, pre-image) est celui qui sera écrit.
-        let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
         let current = self.fetch_writable(spec, uuid).await?;
         item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
         let keygen = keygen_request(spec, &patch)?;
@@ -1244,14 +1368,14 @@ impl OpnsenseService {
             return Ok(WriteOutcome { next_step, ..base });
         }
         if spec.critical_writes || keygen.is_some() {
-            let fields: Vec<&str> = base.changes.iter().map(|c| c.field.as_str()).collect();
             self.require_confirmation(
                 confirmer,
                 &(format!(
-                    "Modifier {} {uuid} ({}) ? Champs : {}.{}",
+                    "Modifier {} {} ({}) ? Changements : {}.{}",
                     spec.id,
+                    sanitize(uuid),
                     self.summary(spec, &current),
-                    sanitize(&fields.join(", ")),
+                    changes_line(&base.changes),
                     Self::write_warning(spec)
                 ) + &keygen_warning(keygen)),
             )
@@ -1264,7 +1388,8 @@ impl OpnsenseService {
             self.generate_keys(spec, kg, Some(&current), &mut patch).await?;
             base.changes = self.diff(spec, &current, &patch);
         }
-        let op = Self::prepare_update(kind, uuid, patch, &current)?;
+        let mut op = Self::prepare_update(kind, uuid, patch, &current)?;
+        op.shown = format!("modifier {} {} : {}", spec.id, sanitize(uuid), changes_line(&base.changes));
         let (backup, reference) = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
         let done = self.commit(op).await.map_err(|e| module_missing(spec, e))?;
         Ok(WriteOutcome {
@@ -1298,40 +1423,71 @@ impl OpnsenseService {
         let mut steps = Steps::new(progress, 4);
         self.ensure_writable(spec)?;
         let path = crud_path(spec, CrudVerb::Del)?.arg(uuid)?;
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_writes().await?;
         // Les règles automatiques/legacy n'ont pas d'objet MVC : refus ici, avant toute sauvegarde.
-        let current = self.fetch_writable(spec, uuid).await?;
-        let mut message = format!("Supprimer {} {uuid} ? {}", spec.id, self.summary(spec, &current));
-        if let Some(cascade) = spec.cascade {
-            message.push_str(&match self.count_cascade(cascade, uuid).await {
-                Some(0) => format!(" (aucun objet {} rattaché)", cascade.kind),
-                Some(n) => {
-                    format!(" ATTENTION : {n} objet(s) {} rattaché(s) seront supprimés en cascade.", cascade.kind)
-                }
-                None => format!(" ATTENTION : les objets {} rattachés seront supprimés en cascade.", cascade.kind),
+        let current = self.fetch_writable(spec, uuid).await.map_err(|e| module_missing(spec, e))?;
+        // Objets supprimés en cascade, lus AVANT la question (pre-images pour le rollback) : une liste illisible
+        // refuse la suppression, rien n'étant alors restaurable.
+        let cascade = self.cascade_children(kind, uuid).await.ok_or_else(|| {
+            ServiceError::InvalidInput(format!(
+                "{} {} : objets rattachés (suppression en cascade) illisibles : suppression refusée, rien n'a été modifié",
+                spec.id,
+                sanitize(uuid)
+            ))
+        })?;
+        let mut message = format!("Supprimer {} {} ? {}", spec.id, sanitize(uuid), self.summary(spec, &current));
+        if let Some(c) = spec.cascade {
+            message.push_str(&match cascade.len() {
+                0 => format!(" (aucun objet {} rattaché)", c.kind),
+                n => format!(
+                    " ATTENTION : {n} objet(s) {} rattaché(s) seront supprimés en cascade : {}.",
+                    c.kind,
+                    cascade
+                        .iter()
+                        .take(5)
+                        .map(|ch| format!("{} ({})", sanitize(&ch.uuid), self.summary(ch.spec, ch.preimage.value())))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             });
         }
-        if spec.critical_writes {
+        if spec.critical_writes || critical_module(spec) {
             message.push_str(Self::write_warning(spec));
         }
+        // Empreinte de l'objet exact (et de ses rattachés) : l'accord ne vaut que pour ce contenu.
+        message.push_str(&format!(" Empreinte : {}.", content_digest(&[&current, &cascade_value(&cascade)])));
         self.require_confirmation(confirmer, &message).await?;
         steps.step("suppression confirmée par l'utilisateur").await;
-        // L'objet a pu changer pendant que l'humain lisait la confirmation (GUI, autre session).
+        // L'objet et ses rattachés ont pu changer pendant que l'humain lisait la confirmation (GUI, autre session).
         let again = self.fetch(spec, uuid).await?;
         if again != current {
-            return Err(ServiceError::Unexpected(format!(
-                "{} {uuid} a été modifié pendant la confirmation : suppression annulée, relancer pour confirmer le nouvel état",
-                spec.id
-            )));
+            return Err(ServiceError::ConcurrentModification {
+                kind: spec.id.as_str(),
+                uuid: sanitize(uuid),
+                detail: "objet modifié".into(),
+            });
+        }
+        let cascade_again = self.cascade_children(kind, uuid).await;
+        if cascade_again.as_deref().map(cascade_value) != Some(cascade_value(&cascade)) {
+            return Err(ServiceError::ConcurrentModification {
+                kind: spec.id.as_str(),
+                uuid: sanitize(uuid),
+                detail: "objets rattachés modifiés ou illisibles".into(),
+            });
         }
         steps.step("objet inchangé depuis la confirmation").await;
-        // Pre-images des objets supprimés en cascade (rejouées après le parent en cas de rollback).
-        let cascade = self.cascade_children(kind, uuid).await.unwrap_or_default();
         let (backup, reference) = self.pre_write(spec).await?;
         steps.step("sauvegarde de configuration prise").await;
         steps
             .event(EventLevel::Info, &format!("sauvegarde {} prise avant suppression ({})", backup.file, spec.id))
             .await;
+        let shown = format!(
+            "supprimer {} {} ({}){}",
+            spec.id,
+            sanitize(uuid),
+            self.summary(spec, &again),
+            if cascade.is_empty() { String::new() } else { format!(" et {} objet(s) rattaché(s)", cascade.len()) }
+        );
         let op = WriteOp {
             spec,
             action: WriteAction::Delete,
@@ -1342,6 +1498,7 @@ impl OpnsenseService {
             enabled: None,
             preimage: Some(again),
             cascade,
+            shown,
         };
         let done = self.commit(op).await?;
         steps.step("objet supprimé (actif après apply)").await;
@@ -1361,16 +1518,6 @@ impl OpnsenseService {
         })
     }
 
-    /// Nombre d'objets rattachés (supprimés en cascade) : lignes du kind dépendant dont le champ vaut l'uuid.
-    async fn count_cascade(&self, cascade: crate::domain::kinds::Cascade, uuid: &str) -> Option<usize> {
-        let path = KindId::parse(cascade.kind)?.spec().search_path()?;
-        let (rows, total) = self.fetch_rows(&path, "", &Map::new(), 0, MAX_ROWS).await.ok()?;
-        if total > rows.len() as u64 {
-            return None;
-        }
-        Some(rows.iter().filter(|r| r.get(cascade.field).and_then(Value::as_str) == Some(uuid)).count())
-    }
-
     pub async fn toggle(
         &self,
         kind: KindId,
@@ -1380,18 +1527,66 @@ impl OpnsenseService {
     ) -> Result<WriteOutcome, ServiceError> {
         let spec = kind.spec();
         self.ensure_writable(spec)?;
-        let path = Self::toggle_path(spec, uuid, enabled)?;
-        let _guard = self.write_lock.lock().await;
-        let current = self.fetch_writable(spec, uuid).await?;
-        // Désactiver (ou basculer sans savoir dans quel sens) peut couper un service : confirmation.
-        if spec.critical_writes || enabled != Some(true) {
+        // Type sans toggle : refus avant toute lecture.
+        Self::toggle_path(spec, uuid, None)?;
+        let _guard = self.lock_writes().await?;
+        let current = self.fetch_writable(spec, uuid).await.map_err(|e| module_missing(spec, e))?;
+        let before = enabled_state(spec, &current);
+        let mode = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).map(|t| t.mode);
+        // Déjà dans l'état demandé : rien à écrire (une bascule l'inverserait).
+        if let (Some(want), Some(now)) = (enabled, before)
+            && want == now
+        {
+            return Ok(WriteOutcome {
+                kind: spec.id.as_str(),
+                action: "toggle",
+                uuid: Some(uuid.into()),
+                dry_run: false,
+                changes: vec![],
+                backup: None,
+                reference_backup: None,
+                ignored_fields: vec![],
+                response: Value::Null,
+                warnings: vec![],
+                next_step: format!("aucun changement : déjà {}", if now { "activé" } else { "désactivé" }),
+            });
+        }
+        // Bascule seule (Flip) : un état demandé se traduit en bascule quand l'état courant est connu.
+        let path = match (mode, enabled, before) {
+            (Some(ToggleMode::Flip), Some(_), Some(_)) => Self::toggle_path(spec, uuid, None)?,
+            _ => Self::toggle_path(spec, uuid, enabled)?,
+        };
+        let after = enabled.or(before.map(|b| !b));
+        let state = |s: Option<bool>| match s {
+            Some(true) => "activé",
+            Some(false) => "désactivé",
+            None => "inconnu",
+        };
+        let change = format!("{} → {}", state(before), state(after));
+        // Désactiver (ou basculer sans savoir dans quel sens) peut couper un service ; activer une règle de filtrage,
+        // un NAT, une interface ou un VPN peut couper l'accès : confirmation.
+        if spec.critical_writes || critical_module(spec) || after != Some(true) {
             self.require_confirmation(
                 confirmer,
-                &format!("{} {} {uuid} ? {}", toggle_verb(enabled), spec.id, self.summary(spec, &current)),
+                &format!(
+                    "{} {} {} ? {} ({change}).{}",
+                    toggle_verb(enabled),
+                    spec.id,
+                    sanitize(uuid),
+                    self.summary(spec, &current),
+                    if critical_module(spec) { Self::write_warning(spec) } else { "" }
+                ),
             )
             .await?;
         }
         let (backup, reference) = self.pre_write(spec).await?;
+        let shown = format!(
+            "{} {} {} ({}) : {change}",
+            toggle_verb(enabled).to_lowercase(),
+            spec.id,
+            sanitize(uuid),
+            self.summary(spec, &current)
+        );
         let op = WriteOp {
             spec,
             action: WriteAction::Toggle,
@@ -1399,9 +1594,10 @@ impl OpnsenseService {
             path,
             body: None,
             sent: Map::new(),
-            enabled,
+            enabled: after,
             preimage: Some(current),
             cascade: vec![],
+            shown,
         };
         let done = self.commit(op).await?;
         Ok(WriteOutcome {
@@ -1438,7 +1634,8 @@ impl OpnsenseService {
 
     /// Apply avec options. Avant tout : contrôle de dérive des collections touchées depuis la première
     /// écriture non appliquée (refus `refused_stale` sans rien écrire, sauf `accept_drift` : la dérive est alors
-    /// montrée à l'humain dans la confirmation). Échec : rollback des écritures (pre-images, ordre inverse).
+    /// montrée à l'humain dans la confirmation). Échec : rollback des écritures (objet par objet, dernier touché
+    /// d'abord), puis relance du service avec la configuration restaurée.
     pub async fn apply_with(
         &self,
         kind: KindId,
@@ -1446,6 +1643,9 @@ impl OpnsenseService {
         confirmer: &dyn Confirmer,
         progress: &dyn ProgressSink,
     ) -> Result<ApplyOutcome, ServiceError> {
+        if opts.rollback_pending {
+            return self.rollback_pending(kind, confirmer).await;
+        }
         let spec = kind.spec();
         self.ensure_writable(spec)?;
         if spec.apply == Apply::None {
@@ -1455,35 +1655,66 @@ impl OpnsenseService {
             )));
         }
         // Verrou avant l'élicitation : aucune écriture ne peut s'intercaler entre l'accord et l'apply.
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_writes().await?;
         let target = Self::target(spec);
+        let loaded = self.loaded_targets(spec);
         let mut report = ApplyReport { pending_targets: self.pending_targets(&target), ..Default::default() };
-        let drift = self.check_drift(spec, &mut report).await?;
+        let (loaded_now, others): (Vec<PendingTarget>, Vec<PendingTarget>) =
+            std::mem::take(&mut report.pending_targets).into_iter().partition(|p| loaded.contains(&p.target));
+        report.pending_targets = others;
+        report.loaded_targets = loaded_now;
+        report.warnings.extend(self.orphan_pins().await);
+        let drift = self.check_drift(spec, &loaded, &mut report).await?;
         if !drift.is_empty() && !opts.accept_drift {
             report.drift = drift;
-            report.mutations = self.changesets(|m| m.get(&target).map(Changeset::report_mutations)).unwrap_or_default();
+            report.mutations = self.report_mutations(&target, &loaded);
             return Err(ServiceError::Stale { kind: spec.id.as_str(), report: Box::new(report) });
         }
         report.drift = drift;
-        match spec.apply {
-            Apply::None => Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
-            Apply::Reconfigure(_) => self.reconfigure_locked(spec, Some(confirmer), report, progress).await,
-            Apply::FirewallReload => self.firewall_locked(spec, Some(confirmer), report, progress).await,
+        self.apply_locked(spec, confirmer, &loaded, report, progress).await
+    }
+
+    /// Autres cibles dont les écritures en attente sont chargées par l'apply de `spec` : celle du pare-feu (règles,
+    /// NAT) quand l'apply recharge pf (`filter reload`), quel que soit le module qui le déclenche.
+    fn loaded_targets(&self, spec: &KindSpec) -> Vec<String> {
+        let target = Self::target(spec);
+        if !spec.reloads_filter() || target == FILTER_TARGET {
+            return vec![];
+        }
+        if self.changesets(|m| m.get(FILTER_TARGET).is_some_and(|c| !c.mutations.is_empty())) {
+            vec![FILTER_TARGET.to_owned()]
+        } else {
+            vec![]
         }
     }
 
-    /// Relit chaque collection gouvernée par le changeset de la cible et la compare à l'état attendu
-    /// (départ + nos mutations). Une lecture incomplète vaut refus (`refused_stale`).
+    /// Mutations (compte rendu) de la cible puis des cibles chargées avec elle.
+    fn report_mutations(&self, target: &str, loaded: &[String]) -> Vec<MutationReport> {
+        self.changesets(|m| {
+            std::iter::once(target)
+                .chain(loaded.iter().map(String::as_str))
+                .filter_map(|t| m.get(t))
+                .flat_map(Changeset::report_mutations)
+                .collect()
+        })
+    }
+
+    /// Relit chaque collection gouvernée par les changesets chargés (cible et cibles chargées) et la compare à l'état
+    /// attendu (départ + nos mutations). Un objet que nous avons modifié et qui n'a plus nos valeurs est aussi une
+    /// dérive (`own_write_overwritten`) : l'apply chargerait la valeur d'un tiers. Une lecture incomplète vaut refus.
     async fn check_drift(
         &self,
         spec: &'static KindSpec,
+        loaded: &[String],
         report: &mut ApplyReport,
     ) -> Result<Vec<DriftItem>, ServiceError> {
-        let target = Self::target(spec);
+        let targets: Vec<String> = std::iter::once(Self::target(spec)).chain(loaded.iter().cloned()).collect();
         let governed: Vec<(&'static str, &'static KindSpec, Snapshot, Expectations)> = self.changesets(|m| {
-            m.get(&target)
-                .map(|c| c.baselines.iter().map(|(k, (s, snap))| (*k, *s, snap.clone(), c.expectations(k))).collect())
-                .unwrap_or_default()
+            targets
+                .iter()
+                .filter_map(|t| m.get(t))
+                .flat_map(|c| c.baselines.iter().map(|(k, (s, snap))| (*k, *s, snap.clone(), c.expectations(k))))
+                .collect()
         });
         let mut drift = Vec::new();
         report.fingerprints.clear();
@@ -1504,27 +1735,138 @@ impl OpnsenseService {
             });
             drift.extend(fingerprint::drift(kind, &baseline, &now, &exp));
         }
+        // Dernière écriture certaine de chaque objet modifié : a-t-il encore nos valeurs ?
+        let last: Vec<Mutation> = self.changesets(|m| {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for c in targets.iter().filter_map(|t| m.get(t)) {
+                for mu in c.mutations.iter().rev() {
+                    let Some(uuid) = &mu.uuid else { continue };
+                    if mu.spec.singleton || !seen.insert((mu.spec.id.as_str(), uuid.clone())) {
+                        continue;
+                    }
+                    if mu.certain && mu.action == WriteAction::Update {
+                        out.push(mu.clone());
+                    }
+                }
+            }
+            out
+        });
+        for mu in last {
+            let uuid = mu.uuid.clone().unwrap_or_default();
+            let pre = mu.preimage.as_ref().map_or(&Value::Null, |p| p.value());
+            let sent = mu.sent.as_ref().and_then(|s| s.value().as_object().cloned()).unwrap_or_default();
+            let overwritten = match verify_update(&*self.api, mu.spec, &uuid, &sent, pre).await {
+                // Ni nos valeurs ni celles d'avant : un tiers a écrit par-dessus (une relecture impossible n'en
+                // est pas la preuve).
+                Verified::Unknown(detail) => detail.contains("ne correspond"),
+                _ => false,
+            };
+            let item = DriftItem { kind: mu.spec.id.as_str(), uuid, change: "own_write_overwritten" };
+            if overwritten && !drift.contains(&item) {
+                drift.push(item);
+            }
+        }
         Ok(drift)
     }
 
     /// Après l'accord de l'humain : la dérive ne doit pas avoir changé depuis la question.
-    async fn recheck_drift(&self, spec: &'static KindSpec, report: &mut ApplyReport) -> Result<(), ServiceError> {
+    async fn recheck_drift(
+        &self,
+        spec: &'static KindSpec,
+        loaded: &[String],
+        report: &mut ApplyReport,
+    ) -> Result<(), ServiceError> {
         let accepted = report.drift.clone();
-        let again = self.check_drift(spec, report).await?;
+        let again = self.check_drift(spec, loaded, report).await?;
         if again.iter().any(|d| !accepted.contains(d)) {
             report.drift = again;
-            report.mutations =
-                self.changesets(|m| m.get(&Self::target(spec)).map(Changeset::report_mutations)).unwrap_or_default();
+            report.mutations = self.report_mutations(&Self::target(spec), loaded);
             return Err(ServiceError::Stale { kind: spec.id.as_str(), report: Box::new(report.clone()) });
         }
         Ok(())
     }
 
-    /// Texte ajouté à la confirmation d'un apply : dérive acceptée, cibles non concernées, avertissements.
-    fn apply_notes(&self, spec: &KindSpec, report: &ApplyReport) -> String {
-        let mut notes = String::new();
+    /// Liste des mutations en attente des cibles (lignes montrées à l'humain) et empreinte de leur contenu exact
+    /// (valeurs envoyées et pre-images comprises, secrets inclus mais jamais affichés) : l'accord de l'humain, lié au
+    /// message (MRTR), ne vaut que pour ce contenu.
+    fn pending_listing(&self, targets: &[String]) -> (String, usize, String) {
+        self.changesets(|m| {
+            let mut lines = Vec::new();
+            let mut digest = Vec::new();
+            for t in targets {
+                let Some(c) = m.get(t) else { continue };
+                for mu in &c.mutations {
+                    let shown = if mu.shown.is_empty() {
+                        format!(
+                            "{} {} {}",
+                            mu.action.as_str(),
+                            mu.spec.id,
+                            mu.uuid.as_deref().map(sanitize).unwrap_or_default()
+                        )
+                    } else {
+                        mu.shown.clone()
+                    };
+                    let uncertain = if mu.certain { "" } else { " (issue incertaine)" };
+                    lines.push(format!("[{t}] {shown}{uncertain}"));
+                    digest.push(json!({
+                        "target": t,
+                        "kind": mu.spec.id.as_str(),
+                        "action": mu.action.as_str(),
+                        "uuid": mu.uuid,
+                        "certain": mu.certain,
+                        "enabled": mu.enabled,
+                        "sent": mu.sent.as_ref().map(|p| p.value().clone()),
+                        "preimage": mu.preimage.as_ref().map(|p| p.value().clone()),
+                        "cascade": mu.cascade.iter().map(|c| c.preimage.value().clone()).collect::<Vec<_>>(),
+                    }));
+                }
+            }
+            let n = lines.len();
+            let mut text: Vec<String> = lines.into_iter().take(MAX_LISTED_MUTATIONS).collect();
+            if n > MAX_LISTED_MUTATIONS {
+                text.push(format!("… et {} autre(s)", n - MAX_LISTED_MUTATIONS));
+            }
+            (text.join(" ; "), n, content_digest(&[&Value::Array(digest)]))
+        })
+    }
+
+    /// Message de confirmation d'un apply : risque, contrôle anti-lockout, liste exacte des mutations chargées
+    /// (cible et autres cibles rechargées avec elle), dérive acceptée, cibles non concernées, avertissements.
+    fn apply_message(&self, spec: &'static KindSpec, loaded: &[String], report: &ApplyReport, lockout: &str) -> String {
+        let label = spec.apply_label();
+        let warning = match spec.module.as_str() {
+            "kea" => " Kea est arrêté puis redémarré : courte coupure DHCP.",
+            "wireguard" => " Les tunnels WireGuard sont reconfigurés : coupure possible des pairs.",
+            "unbound" => " Unbound est rechargé : courte coupure DNS.",
+            "dnsmasq" => " dnsmasq est redémarré : courte coupure DNS et DHCP.",
+            "interfaces" => " Les interfaces sont reconfigurées : coupure réseau, perte d'accès possible.",
+            "routes" | "routing" => {
+                " Les routes et passerelles sont rechargées : perte d'accès ou d'Internet possible."
+            }
+            _ => "",
+        };
+        let filter = if spec.reloads_filter() {
+            " Le pare-feu (filtre pf) est rechargé, règles, NAT et leurs modifications en attente compris ; OPNsense 26.x n'a plus de retour arrière automatique."
+        } else {
+            ""
+        };
+        let level = if spec.apply_risk == Risk::Critical { "OPÉRATION CRITIQUE. " } else { "" };
+        let targets: Vec<String> = std::iter::once(Self::target(spec)).chain(loaded.iter().cloned()).collect();
+        let (lines, n, digest) = self.pending_listing(&targets);
+        let mut msg = format!(
+            "{level}Appliquer TOUTES les modifications en attente de {} ({label}) ?{warning}{filter}{lockout}",
+            spec.id
+        );
+        if n == 0 {
+            msg.push_str(
+                " Aucune écriture en attente connue de ce processus : l'apply charge la configuration enregistrée telle quelle (modifications faites ailleurs comprises).",
+            );
+        } else {
+            msg.push_str(&format!(" {n} écriture(s) chargée(s) : {lines}."));
+        }
         if let Some(r) = self.reference(spec) {
-            notes.push_str(&reference_note(Some(&r)));
+            msg.push_str(&reference_note(Some(&r)));
         }
         if !report.drift.is_empty() {
             let listed: Vec<String> = report
@@ -1533,7 +1875,7 @@ impl OpnsenseService {
                 .take(5)
                 .map(|d| format!("{} {} ({})", d.kind, sanitize(&d.uuid), d.change))
                 .collect();
-            notes.push_str(&format!(
+            msg.push_str(&format!(
                 " ATTENTION : {} changement(s) faits hors de ce MCP seront aussi chargés : {}{}.",
                 report.drift.len(),
                 listed.join(", "),
@@ -1543,45 +1885,65 @@ impl OpnsenseService {
         if !report.pending_targets.is_empty() {
             let others: Vec<String> =
                 report.pending_targets.iter().map(|p| format!("{} ({} écriture(s))", p.target, p.writes)).collect();
-            notes.push_str(&format!(" Restent en attente, non chargées par cet apply : {}.", others.join(", ")));
+            msg.push_str(&format!(" Restent en attente, non chargées par cet apply : {}.", others.join(", ")));
         }
-        let warnings = self.changesets(|m| m.get(&Self::target(spec)).map(|c| c.warnings.clone())).unwrap_or_default();
-        for w in warnings {
-            notes.push_str(&format!(" ATTENTION : {w}."));
+        let warnings = self.changesets(|m| {
+            targets.iter().filter_map(|t| m.get(t)).flat_map(|c| c.warnings.clone()).collect::<Vec<_>>()
+        });
+        for w in warnings.iter().chain(report.warnings.iter()) {
+            msg.push_str(&format!(" ATTENTION : {w}."));
         }
-        notes
+        msg.push_str(&format!(" Empreinte du contenu chargé : {digest}."));
+        msg
     }
 
-    /// Défait les écritures non appliquées de la cible (ordre inverse). Garde dans le changeset les seules
-    /// mutations dont le rollback a échoué ; ferme le changeset si tout est défait.
+    /// Défait les écritures non appliquées de la cible, objet par objet (dernier objet touché d'abord ; pour un
+    /// objet, son état d'avant notre première écriture). Le changeset est mis à jour après chaque objet : il ne garde
+    /// que ce qui reste à défaire (une interruption ne laisse jamais une écriture défaite marquée en attente). Fermé
+    /// si tout est défait.
     async fn rollback_target(&self, target: &str, report: &mut ApplyReport, ok: ChangesetState) -> ChangesetState {
         let mutations = self.changesets(|m| m.get(target).map(|c| c.mutations.clone())).unwrap_or_default();
-        let steps = rollback_all(&*self.api, &self.redactor, &mutations).await;
-        let mut reports = Vec::with_capacity(mutations.len());
-        let mut remaining = Vec::new();
-        for (m, step) in mutations.into_iter().zip(steps.iter()) {
-            reports.push(MutationReport {
-                kind: m.spec.id.as_str(),
-                action: m.action,
-                uuid: m.uuid.clone(),
-                status: if m.certain { MutationStatus::Succeeded } else { MutationStatus::Indeterminate },
-                error: None,
-                rollback: Some(step.clone()),
-            });
-            if step.status == RollbackStatus::RollbackFailed {
-                remaining.push(m);
+        let mut steps: Vec<Option<changeset::RollbackStep>> = vec![None; mutations.len()];
+        let mut all = Vec::new();
+        let mut done = BTreeSet::new();
+        let mut residuals: Vec<Mutation> = Vec::new();
+        for group in plan(&mutations) {
+            let members: Vec<&Mutation> = group.iter().map(|&i| &mutations[i]).collect();
+            let undo = undo_group(&*self.api, &self.redactor, &members).await;
+            for &i in &group {
+                steps[i] = Some(undo.step.clone());
+                done.insert(i);
             }
-        }
-        report.mutations = reports;
-        let state = changeset::state_after_rollback(&steps, ok);
-        if remaining.is_empty() {
-            self.close_changeset(target).await;
-        } else {
+            all.push(undo.step);
+            residuals.extend(undo.residual);
+            let remaining: Vec<Mutation> = mutations
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !done.contains(i))
+                .map(|(_, m)| m.clone())
+                .chain(residuals.iter().cloned())
+                .collect();
             self.changesets(|m| {
                 if let Some(c) = m.get_mut(target) {
                     c.mutations = remaining;
                 }
             });
+        }
+        report.mutations = mutations
+            .iter()
+            .zip(steps)
+            .map(|(m, step)| MutationReport {
+                kind: m.spec.id.as_str(),
+                action: m.action,
+                uuid: m.uuid.clone(),
+                status: if m.certain { MutationStatus::Succeeded } else { MutationStatus::Indeterminate },
+                error: None,
+                rollback: step,
+            })
+            .collect();
+        let state = changeset::state_after_rollback(&all, ok);
+        if self.changesets(|m| m.get(target).is_some_and(|c| c.mutations.is_empty())) {
+            self.close_changeset(target).await;
         }
         state
     }
@@ -1623,19 +1985,23 @@ impl OpnsenseService {
         }
     }
 
-    /// Succès : compte rendu, fermeture du changeset (la référence retourne dans la rotation).
+    /// Succès : compte rendu, fermeture des changesets chargés (les références retournent dans la rotation).
     async fn applied(
         &self,
         spec: &'static KindSpec,
+        loaded: &[String],
         backup: BackupRecord,
         detail: String,
         mut report: ApplyReport,
     ) -> ApplyOutcome {
         let target = Self::target(spec);
         let reference = self.reference(spec);
-        report.mutations = self.changesets(|m| m.get(&target).map(Changeset::report_mutations)).unwrap_or_default();
+        report.mutations = self.report_mutations(&target, loaded);
         self.finish_report(reference.as_ref(), &mut report).await;
         self.close_changeset(&target).await;
+        for t in loaded {
+            self.close_changeset(t).await;
+        }
         ApplyOutcome {
             kind: spec.id.as_str(),
             status: ChangesetState::Applied.as_str(),
@@ -1646,10 +2012,12 @@ impl OpnsenseService {
         }
     }
 
-    /// Échec de l'apply : rien n'est défait si l'issue est inconnue, sinon rollback des écritures.
+    /// Échec de l'apply : rien n'est défait si l'issue est inconnue ; sinon rollback des écritures de la cible puis,
+    /// pour un reconfigure (qui a pu arrêter le service avant d'échouer), relance avec la configuration restaurée.
     async fn apply_failed(
         &self,
         spec: &'static KindSpec,
+        loaded: &[String],
         message: String,
         api: Option<Value>,
         indeterminate: bool,
@@ -1657,17 +2025,47 @@ impl OpnsenseService {
     ) -> ServiceError {
         let target = Self::target(spec);
         let reference = self.reference(spec);
+        let reconfigure = matches!(spec.apply, Apply::Reconfigure(_));
         let state = if indeterminate {
-            report.mutations = self.changesets(|m| m.get(&target).map(Changeset::report_mutations)).unwrap_or_default();
+            report.mutations = self.report_mutations(&target, loaded);
             report.warnings.push(
                 "réponse de l'apply perdue : il a peut-être eu lieu. Rien n'est défait ni relancé automatiquement : vérifier l'état du service, puis relancer apply (les écritures restent en attente)".into(),
             );
             ChangesetState::Indeterminate
         } else if self.changesets(|m| m.get(&target).is_some_and(|c| !c.mutations.is_empty())) {
-            self.rollback_target(&target, &mut report, ChangesetState::NotLoaded).await
+            let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded).await;
+            if !reconfigure {
+                state
+            } else if state != ChangesetState::NotLoaded {
+                report.warnings.push(format!(
+                    "rollback incomplet : {} n'est pas relancé et le service a pu rester arrêté (voir services)",
+                    spec.apply_label()
+                ));
+                state
+            } else if !loaded.is_empty() {
+                report.warnings.push(format!(
+                    "{} n'est pas relancé : il rechargerait aussi les écritures en attente de {} ; le service a pu rester arrêté (voir services)",
+                    spec.apply_label(),
+                    loaded.join(", ")
+                ));
+                ChangesetState::ServiceMaybeStopped
+            } else {
+                self.relaunch(spec, &mut report).await
+            }
         } else {
+            if reconfigure {
+                report.warnings.push(
+                    "aucune écriture de ce processus à défaire ; le service a pu rester arrêté par le reconfigure en échec (voir services)".into(),
+                );
+            }
             ChangesetState::NotLoaded
         };
+        if !loaded.is_empty() && !indeterminate {
+            report.warnings.push(format!(
+                "les écritures en attente de {} ont peut-être été chargées par le rechargement de pf avant l'échec : elles restent en attente",
+                loaded.join(", ")
+            ));
+        }
         self.finish_report(reference.as_ref(), &mut report).await;
         ServiceError::ApplyFailed {
             kind: spec.id.as_str(),
@@ -1679,77 +2077,138 @@ impl OpnsenseService {
         }
     }
 
-    /// Reconfigure d'un service, verrou d'écriture tenu. `confirmer` : `None` si l'humain a déjà confirmé (lot).
-    async fn reconfigure_locked(
+    /// Relance le reconfigure après un rollback complet : le service, peut-être arrêté par l'apply refusé, repart
+    /// avec la configuration restaurée.
+    async fn relaunch(&self, spec: &'static KindSpec, report: &mut ApplyReport) -> ChangesetState {
+        let Apply::Reconfigure(e) = &spec.apply else { return ChangesetState::NotLoaded };
+        let path = ApiPath::new(e.module.as_str(), e.controller.as_str(), e.command.as_str());
+        match self.api.post(&path, None).await {
+            Ok(_) => {
+                report.warnings.push(format!("{} relancé avec la configuration restaurée", spec.apply_label()));
+                ChangesetState::NotLoaded
+            }
+            Err(err) => {
+                report.warnings.push(format!(
+                    "relance de {} avec la configuration restaurée en échec ({}) : le service a pu rester arrêté (voir services)",
+                    spec.apply_label(),
+                    self.redactor.redact_error(err)
+                ));
+                ChangesetState::ServiceMaybeStopped
+            }
+        }
+    }
+
+    /// Apply, verrou d'écriture tenu : contrôle anti-lockout (si pf est rechargé) avant toute question, confirmation
+    /// avec la liste exacte de ce qui est chargé, sauvegarde, application, puis sondes de l'API sur une connexion neuve
+    /// (rechargement de pf ou apply critique).
+    async fn apply_locked(
         &self,
         spec: &'static KindSpec,
-        confirmer: Option<&dyn Confirmer>,
-        report: ApplyReport,
+        confirmer: &dyn Confirmer,
+        loaded: &[String],
+        mut report: ApplyReport,
         progress: &dyn ProgressSink,
     ) -> Result<ApplyOutcome, ServiceError> {
-        let Apply::Reconfigure(target) = &spec.apply else {
-            return Err(ServiceError::ReadOnlyKind(spec.id.as_str()));
+        let label = spec.apply_label();
+        let path = match &spec.apply {
+            Apply::None => return Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
+            Apply::Reconfigure(e) => ApiPath::new(e.module.as_str(), e.controller.as_str(), e.command.as_str()),
+            Apply::FirewallReload => ApiPath::new("firewall", "filter", "apply"),
         };
-        let (module, controller, command) =
-            (target.module.as_str(), target.controller.as_str(), target.command.as_str());
-        let mut report = report;
-        let ask = confirmer.filter(|_| spec.apply_needs_confirmation);
-        let mut steps = Steps::new(progress, if ask.is_some() { 3 } else { 2 });
-        // alias/reconfigure et group/reconfigure rechargent aussi tout le filtre pf.
-        let lockout = if module == "firewall" {
-            self.lockout_checked(spec, confirmer.is_some(), &mut report).await?
-        } else {
-            String::new()
-        };
-        if let Some(confirmer) = ask {
-            let warning = match module {
-                "kea" => " Kea est arrêté puis redémarré : courte coupure DHCP.",
-                "wireguard" => " Les tunnels WireGuard sont reconfigurés : coupure possible des pairs.",
-                "unbound" => " Unbound est rechargé : courte coupure DNS.",
-                "dnsmasq" => " dnsmasq est redémarré : courte coupure DNS et DHCP.",
-                "firewall" => " Les tables pf sont rechargées : un alias vidé peut couper l'accès.",
-                "interfaces" => " Les interfaces sont reconfigurées : coupure réseau, perte d'accès possible.",
-                "routes" | "routing" => {
-                    " Les routes et passerelles sont rechargées : perte d'accès ou d'Internet possible."
-                }
-                _ => "",
-            };
-            let level = if spec.apply_risk == Risk::Critical { "OPÉRATION CRITIQUE. " } else { "" };
-            self.require_confirmation(
-                confirmer,
-                &format!(
-                    "{level}Appliquer TOUTES les modifications en attente de {} ({module}/{controller}/{command}) ?{warning}{lockout}{}",
-                    spec.id,
-                    self.apply_notes(spec, &report)
-                ),
-            )
-            .await?;
+        let filter = spec.reloads_filter();
+        let probe = filter || spec.apply_risk == Risk::Critical;
+        let mut steps = Steps::new(progress, 3 + if probe { PROBE_ATTEMPTS } else { 0 });
+        let reference = self.reference(spec);
+        // Avant toute question : refus si pf couperait certainement l'accès à l'API, avertissement s'il le peut.
+        let lockout = if filter { self.lockout_guard(spec).await? } else { String::new() };
+        if spec.apply_needs_confirmation {
+            let message = self.apply_message(spec, loaded, &report, &lockout);
+            self.require_confirmation(confirmer, &message).await?;
             steps.step("application confirmée par l'utilisateur").await;
-            self.recheck_drift(spec, &mut report).await?;
+            self.recheck_drift(spec, loaded, &mut report).await?;
         }
         let backup = self.backup().await?;
         steps.step("sauvegarde de configuration prise").await;
         steps.event(EventLevel::Info, &format!("sauvegarde {} prise avant apply de {}", backup.file, spec.id)).await;
-        let resp = match self.api.post(&ApiPath::new(module, controller, command), None).await {
-            Ok(resp) => resp,
+        // Le POST peut échouer alors que pf est déjà rechargé : les sondes ont lieu dans tous les cas.
+        let (problem, detail) = match self.api.post(&path, None).await {
+            Ok(resp) => {
+                let status = resp
+                    .get("status")
+                    .or_else(|| resp.get("result"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("ok")
+                    .trim()
+                    .to_owned();
+                if spec.apply == Apply::FirewallReload && status != "OK" {
+                    (Some((format!("{label} a renvoyé status=« {} »", sanitize(&status)), None, false)), status)
+                } else {
+                    (None, status)
+                }
+            }
             // Plugin absent : rien n'a été chargé ; les écritures (s'il y en a) restent en attente.
             Err(e @ ApiError::Http { status: 404, .. }) if spec.group == "plugins" => {
                 return Err(module_missing(spec, ServiceError::Api(e)));
             }
             Err(e) => {
-                steps
-                    .event(EventLevel::Error, &format!("échec de {module}/{controller}/{command} pour {}", spec.id))
-                    .await;
+                steps.event(EventLevel::Error, &format!("échec de {label} pour {}", spec.id)).await;
                 let e = self.redactor.redact_error(e);
-                let indeterminate = e.is_indeterminate();
-                return Err(self.apply_failed(spec, e.to_string(), Some(e.to_json()), indeterminate, report).await);
+                (Some((format!("{label} a échoué ({e})"), Some(e.to_json()), e.is_indeterminate())), String::new())
             }
         };
-        let detail =
-            resp.get("status").or_else(|| resp.get("result")).and_then(Value::as_str).unwrap_or("ok").trim().to_owned();
-        steps.finish(&format!("{module}/{controller}/{command} appliqué")).await;
-        steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
-        Ok(self.applied(spec, backup, detail, report).await)
+        if probe {
+            steps.step(&format!("{label} envoyé ; sondes de l'API")).await;
+            if let Err(e) = self.probe_api(&mut steps).await {
+                steps.finish("API injoignable après l'apply").await;
+                steps
+                    .event(
+                        EventLevel::Warning,
+                        "API OPNsense injoignable après l'apply : voir la sauvegarde de référence",
+                    )
+                    .await;
+                let restore = match &reference {
+                    Some(r) => format!(
+                        "Restaurer si besoin la sauvegarde de référence {} (état avant les modifications en attente) via la console ou la GUI ; la sauvegarde {} contient déjà ces modifications.",
+                        r.file, backup.file
+                    ),
+                    None => format!(
+                        "Aucune sauvegarde de référence connue (modifications faites hors de ce processus ?) : la sauvegarde {} contient déjà les modifications en attente ; utiliser l'historique System > Configuration > History.",
+                        backup.file
+                    ),
+                };
+                // API injoignable : aucun rollback possible ; les écritures restent en attente.
+                report.mutations = self.report_mutations(&Self::target(spec), loaded);
+                return Ok(ApplyOutcome {
+                    kind: spec.id.as_str(),
+                    status: ChangesetState::ApiUnreachable.as_str(),
+                    detail: format!(
+                        "API injoignable après {label} ({e}){}. {restore}",
+                        problem.map(|(p, _, _)| format!(" ; {p}")).unwrap_or_default()
+                    ),
+                    backup: Some(backup),
+                    reference_backup: reference,
+                    report,
+                });
+            }
+        }
+        match problem {
+            None => {
+                steps.finish(&format!("{label} appliqué")).await;
+                steps.event(EventLevel::Notice, &format!("modifications en attente de {} appliquées", spec.id)).await;
+                let detail = if spec.apply == Apply::FirewallReload {
+                    "règles rechargées (OK) ; API toujours joignable. Les alias modifiés s'appliquent séparément : apply(kind=\"firewall.alias\").".into()
+                } else if probe {
+                    format!("{detail} ; API toujours joignable")
+                } else {
+                    detail
+                };
+                Ok(self.applied(spec, loaded, backup, detail, report).await)
+            }
+            Some((message, api, indeterminate)) => {
+                steps.finish(&format!("{label} en échec")).await;
+                Err(self.apply_failed(spec, loaded, message, api, indeterminate, report).await)
+            }
+        }
     }
 
     /// Génère la clé demandée par `<generate>` (après confirmation) et la place dans `target` ; la réponse de
@@ -1797,109 +2256,9 @@ impl OpnsenseService {
         Ok(())
     }
 
-    /// Rechargement du pare-feu (OPNsense ≥ 26.x : plus de savepoint/rollback automatique côté API).
-    /// Confirmation utilisateur **avant** application, sauvegarde, puis vérification que l'API répond toujours.
-    async fn firewall_locked(
-        &self,
-        spec: &'static KindSpec,
-        confirmer: Option<&dyn Confirmer>,
-        report: ApplyReport,
-        progress: &dyn ProgressSink,
-    ) -> Result<ApplyOutcome, ServiceError> {
-        let mut report = report;
-        // Étapes : confirmation, sauvegarde, rechargement, puis une par sonde de l'API.
-        let mut steps = Steps::new(progress, 3 + PROBE_ATTEMPTS);
-        let reference = self.reference(spec);
-        // Avant toute question : refus si une règle coupe certainement l'accès à l'API, avertissement si elle le peut.
-        let lockout = self.lockout_checked(spec, confirmer.is_some(), &mut report).await?;
-        if let Some(confirmer) = confirmer {
-            self.require_confirmation(
-                confirmer,
-                &format!(
-                    "OPÉRATION CRITIQUE. Recharger le pare-feu (règles, NAT : TOUTES les modifications en attente) ? OPNsense 26.x n'a plus de retour arrière automatique.{lockout}{}",
-                    self.apply_notes(spec, &report)
-                ),
-            )
-            .await?;
-            self.recheck_drift(spec, &mut report).await?;
-        }
-        steps.step("rechargement du pare-feu confirmé par l'utilisateur").await;
-        let backup = self.backup().await?;
-        steps.step("sauvegarde de configuration prise").await;
-        steps
-            .event(EventLevel::Info, &format!("sauvegarde {} prise avant rechargement du pare-feu", backup.file))
-            .await;
-        // Le POST peut échouer alors que les règles sont déjà rechargées : on sonde l'API dans tous les cas.
-        let post_problem = match self.api.post(&ApiPath::new("firewall", "filter", "apply"), None).await {
-            Ok(resp) => {
-                let status = resp.get("status").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-                (status != "OK")
-                    .then(|| (format!("firewall/filter/apply a renvoyé status=« {} »", sanitize(&status)), None, false))
-            }
-            Err(e) => {
-                let e = self.redactor.redact_error(e);
-                Some((format!("firewall/filter/apply a échoué ({e})"), Some(e.to_json()), e.is_indeterminate()))
-            }
-        };
-        steps.step("firewall/filter/apply envoyé ; sondes de l'API").await;
-        let probe = self.probe_api(&mut steps).await;
-        let restore = match &reference {
-            Some(r) => format!(
-                "Restaurer si besoin la sauvegarde de référence {} (état avant les modifications en attente) via la console ou la GUI ; la sauvegarde {} contient déjà ces modifications.",
-                r.file, backup.file
-            ),
-            None => format!(
-                "Aucune sauvegarde de référence connue (modifications faites hors de ce processus ?) : la sauvegarde {} contient déjà les modifications en attente ; utiliser l'historique System > Configuration > History.",
-                backup.file
-            ),
-        };
-        match (post_problem, probe) {
-            (None, Ok(())) => {
-                steps.finish("règles rechargées ; API joignable").await;
-                steps.event(EventLevel::Notice, "règles de pare-feu rechargées ; API toujours joignable").await;
-                Ok(self
-                    .applied(
-                        spec,
-                        backup,
-                        "règles rechargées (OK) ; API toujours joignable. Les alias modifiés s'appliquent séparément : apply(kind=\"firewall.alias\").".into(),
-                        report,
-                    )
-                    .await)
-            }
-            (problem, Err(e)) => {
-                steps.finish("API injoignable après rechargement").await;
-                steps
-                    .event(
-                        EventLevel::Warning,
-                        "API OPNsense injoignable après rechargement du pare-feu : voir la sauvegarde de référence",
-                    )
-                    .await;
-                // API injoignable : aucun rollback possible ; les écritures restent en attente.
-                report.mutations = self
-                    .changesets(|m| m.get(&Self::target(spec)).map(Changeset::report_mutations))
-                    .unwrap_or_default();
-                Ok(ApplyOutcome {
-                    kind: spec.id.as_str(),
-                    status: ChangesetState::ApiUnreachable.as_str(),
-                    detail: format!(
-                        "API injoignable après rechargement ({e}){}. {restore}",
-                        problem.map(|(p, _, _)| format!(" ; {p}")).unwrap_or_default()
-                    ),
-                    backup: Some(backup),
-                    reference_backup: reference,
-                    report,
-                })
-            }
-            (Some((message, api, indeterminate)), Ok(())) => {
-                steps.finish("rechargement en échec ; API joignable").await;
-                steps.event(EventLevel::Error, "firewall/filter/apply en échec (API toujours joignable)").await;
-                Err(self.apply_failed(spec, message, api, indeterminate, report).await)
-            }
-        }
-    }
-
-    /// Défait les écritures non appliquées connues d'une cible (pre-images rejouées en ordre inverse), après
-    /// confirmation de l'humain. Rien n'est appliqué : la configuration revient à la sauvegarde de référence.
+    /// Défait les écritures non appliquées connues d'une cible (objet par objet, état d'avant notre première
+    /// écriture), après confirmation de l'humain. Rien n'est appliqué : la configuration revient à la sauvegarde de
+    /// référence (outil `apply` avec `rollback_pending=true`).
     pub async fn rollback_pending(
         &self,
         kind: KindId,
@@ -1907,19 +2266,20 @@ impl OpnsenseService {
     ) -> Result<ApplyOutcome, ServiceError> {
         let spec = kind.spec();
         self.ensure_writable(spec)?;
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_writes().await?;
         let target = Self::target(spec);
-        let Some((n, reference)) = self.changesets(|m| {
-            m.get(&target).filter(|c| !c.mutations.is_empty()).map(|c| (c.mutations.len(), c.reference.clone()))
-        }) else {
+        let Some(reference) =
+            self.changesets(|m| m.get(&target).filter(|c| !c.mutations.is_empty()).map(|c| c.reference.clone()))
+        else {
             return Err(ServiceError::InvalidInput(format!(
                 "aucune écriture non appliquée connue de ce processus pour {target}"
             )));
         };
+        let (lines, n, digest) = self.pending_listing(std::slice::from_ref(&target));
         self.require_confirmation(
             confirmer,
             &format!(
-                "Défaire les {n} écriture(s) non appliquée(s) de {target} (rejeu des valeurs d'avant, en ordre inverse) ? Un objet supprimé est recréé avec un nouvel uuid. Sauvegarde de référence : {}.",
+                "Défaire les {n} écriture(s) non appliquée(s) de {target} (retour de chaque objet à son état d'avant) ? {lines}. Un objet supprimé est recréé avec un nouvel uuid. Sauvegarde de référence : {}. Empreinte : {digest}.",
                 reference.file
             ),
         )
@@ -1941,259 +2301,7 @@ impl OpnsenseService {
         })
     }
 
-    // ----- lot transactionnel -----
-
-    /// Lot d'écritures sur **une seule** cible d'apply, puis apply, avec une seule confirmation humaine.
-    /// Refusé si des écritures non appliquées existent déjà (sur cette cible ou une autre). Si une écriture
-    /// échoue, les précédentes sont défaites (état `partial`) ; si l'apply échoue, toutes le sont
-    /// (`not_loaded`) ; un rollback en échec donne `partial_rollback_failed`.
-    pub async fn transaction(
-        &self,
-        ops: Vec<BatchOp>,
-        confirmer: &dyn Confirmer,
-        progress: &dyn ProgressSink,
-    ) -> Result<ApplyOutcome, ServiceError> {
-        let Some(first) = ops.first() else { return Err(ServiceError::InvalidInput("lot vide".into())) };
-        let spec = first.kind().spec();
-        let target = Self::target(spec);
-        for op in &ops {
-            let s = op.kind().spec();
-            self.ensure_writable(s)?;
-            if s.singleton {
-                return Err(ServiceError::InvalidInput(format!(
-                    "{} : réglages globaux, modifiables par update unitaire seulement (hors lot)",
-                    s.id
-                )));
-            }
-            if Self::target(s) != target {
-                return Err(ServiceError::InvalidInput(format!(
-                    "un lot ne vise qu'une cible d'apply : {} ({}) et {} ({})",
-                    spec.id,
-                    target,
-                    s.id,
-                    Self::target(s)
-                )));
-            }
-        }
-        if spec.apply == Apply::None {
-            return Err(ServiceError::ReadOnlyKind(spec.id.as_str()));
-        }
-        let _guard = self.write_lock.lock().await;
-        let pending = self.pending_targets("");
-        if !pending.is_empty() {
-            let list: Vec<String> =
-                pending.iter().map(|p| format!("{} ({} écriture(s))", p.target, p.writes)).collect();
-            return Err(ServiceError::InvalidInput(format!(
-                "lot transactionnel refusé : écritures non appliquées en attente sur {} ; les appliquer ou les défaire d'abord",
-                list.join(", ")
-            )));
-        }
-        // Préparation (lectures seulement).
-        let mut prepared: Vec<WriteOp> = Vec::new();
-        let mut lines: Vec<String> = Vec::new();
-        for op in ops {
-            let (w, line) = self.prepare_batch_op(op).await?;
-            if let Some(w) = w {
-                prepared.push(w);
-            }
-            lines.push(line);
-        }
-        if prepared.is_empty() {
-            return Err(ServiceError::InvalidInput("aucun changement dans le lot".into()));
-        }
-        self.require_confirmation(
-            confirmer,
-            &format!(
-                "Lot de {} écriture(s) sur {target}, puis application (TOUTES les modifications en attente de {}) : {}. En cas d'échec, les écritures déjà faites sont défaites.",
-                prepared.len(),
-                spec.id,
-                lines.join(" ; ")
-            ),
-        )
-        .await?;
-        // Ouverture : sauvegarde de référence et empreintes de toutes les collections, avant toute écriture.
-        let backup = self.backup().await?;
-        let mut seen: Vec<&'static str> = Vec::new();
-        for w in &prepared {
-            if !seen.contains(&w.spec.id.as_str()) {
-                seen.push(w.spec.id.as_str());
-                self.open_changeset(w.spec, &backup).await?;
-            }
-        }
-        let total = prepared.len();
-        let mut report = ApplyReport::default();
-        let mut outcome_rows: Vec<MutationReport> = Vec::new();
-        let mut failure: Option<(usize, ServiceError)> = None;
-        let mut iter = prepared.into_iter().enumerate();
-        for (i, w) in iter.by_ref() {
-            let (kind, action, uuid) = (w.spec.id.as_str(), w.action, w.uuid.clone());
-            match self.execute(&target, &w).await {
-                Executed::Done { uuid, .. } => {
-                    self.record(&target, w, uuid, true);
-                    if i == 0 {
-                        report.warnings.extend(self.after_first_write(&target).await);
-                    }
-                }
-                Executed::Failed(e) => {
-                    outcome_rows.push(MutationReport {
-                        kind,
-                        action,
-                        uuid,
-                        status: MutationStatus::Failed,
-                        error: Some(e.to_string()),
-                        rollback: None,
-                    });
-                    failure = Some((i, e));
-                    break;
-                }
-                Executed::Unknown { uuid: u, error } => {
-                    self.record(&target, w, u, false);
-                    failure = Some((i, error));
-                    break;
-                }
-            }
-        }
-        let never: Vec<MutationReport> = iter
-            .map(|(_, w)| MutationReport {
-                kind: w.spec.id.as_str(),
-                action: w.action,
-                uuid: w.uuid,
-                status: MutationStatus::NotAttempted,
-                error: None,
-                rollback: None,
-            })
-            .collect();
-        if let Some((i, e)) = failure {
-            // Rien n'a réussi avant l'échec : rien à défaire, rien n'a été chargé.
-            let ok =
-                if i == 0 && outcome_rows.len() == 1 { ChangesetState::NotLoaded } else { ChangesetState::Partial };
-            let state = self.rollback_target(&target, &mut report, ok).await;
-            if let Some(last) = report.mutations.last_mut()
-                && last.status == MutationStatus::Indeterminate
-            {
-                last.error = Some(e.to_string());
-            }
-            report.mutations.extend(outcome_rows);
-            report.mutations.extend(never);
-            let reference = self.changesets(|m| m.get(&target).map(|c| c.reference.clone()));
-            self.finish_report(reference.as_ref(), &mut report).await;
-            return Err(ServiceError::ApplyFailed {
-                kind: spec.id.as_str(),
-                message: format!("lot interrompu à l'écriture {}/{total} : {e}", i + 1),
-                api: match &e {
-                    ServiceError::Api(api) => Some(api.to_json()),
-                    _ => None,
-                },
-                reference: reference.map(|r| r.file),
-                state,
-                report: Box::new(report),
-            });
-        }
-        // Toutes les écritures sont faites : contrôle de dérive, puis apply (déjà confirmé).
-        let drift = self.check_drift(spec, &mut report).await;
-        let drift = match drift {
-            Ok(d) => d,
-            Err(ServiceError::Stale { report: r, .. }) => {
-                report = *r;
-                vec![DriftItem { kind: spec.id.as_str(), uuid: String::new(), change: "unreadable" }]
-            }
-            Err(e) => return Err(e),
-        };
-        if !drift.is_empty() {
-            report.drift = drift;
-            let state = self.rollback_target(&target, &mut report, ChangesetState::RefusedStale).await;
-            if state != ChangesetState::RefusedStale {
-                report.warnings.push("rollback incomplet après refus pour dérive".into());
-            }
-            return Err(ServiceError::Stale { kind: spec.id.as_str(), report: Box::new(report) });
-        }
-        match spec.apply {
-            Apply::Reconfigure(_) => self.reconfigure_locked(spec, None, report, progress).await,
-            Apply::FirewallReload => self.firewall_locked(spec, None, report, progress).await,
-            Apply::None => Err(ServiceError::ReadOnlyKind(spec.id.as_str())),
-        }
-    }
-
-    /// Prépare une opération de lot (lectures seulement) ; `None` si elle ne change rien.
-    async fn prepare_batch_op(&self, op: BatchOp) -> Result<(Option<WriteOp>, String), ServiceError> {
-        match op {
-            BatchOp::Create { kind, item } => {
-                let spec = kind.spec();
-                let (w, _, _) = Self::prepare_create(spec, &item, &self.redactor)?;
-                refuse_keygen_in_batch(spec, &w.sent)?;
-                let shown = summarize(&self.redactor.redact(&Value::Object(w.sent.clone())));
-                Ok((Some(w), format!("créer {} ({shown})", spec.id)))
-            }
-            BatchOp::Update { kind, uuid, patch } => {
-                let spec = kind.spec();
-                let (patch, _) = Self::prepare_patch(spec, &patch)?;
-                refuse_keygen_in_batch(spec, &patch)?;
-                let current = self.fetch_writable(spec, &uuid).await?;
-                item::check_containers(&current, &patch).map_err(ServiceError::InvalidInput)?;
-                let changes = item::diff_with(&current, &patch, &self.redactor, &|f| spec.separator(f));
-                let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
-                let line = format!(
-                    "modifier {} {} ({}) : {}",
-                    spec.id,
-                    sanitize(&uuid),
-                    self.summary(spec, &current),
-                    sanitize(&fields.join(", "))
-                );
-                if changes.is_empty() {
-                    return Ok((None, format!("{line} (aucun changement)")));
-                }
-                Ok((Some(Self::prepare_update(kind, &uuid, patch, &current)?), line))
-            }
-            BatchOp::Delete { kind, uuid } => {
-                let spec = kind.spec();
-                let path = crud_path(spec, CrudVerb::Del)?.arg(&uuid)?;
-                let current = self.fetch_writable(spec, &uuid).await?;
-                let cascade = self.cascade_children(kind, &uuid).await.unwrap_or_default();
-                let mut line = format!("supprimer {} {} ({})", spec.id, sanitize(&uuid), self.summary(spec, &current));
-                if !cascade.is_empty() {
-                    line.push_str(&format!(" avec {} objet(s) rattaché(s) supprimés en cascade", cascade.len()));
-                }
-                let w = WriteOp {
-                    spec,
-                    action: WriteAction::Delete,
-                    uuid: Some(uuid),
-                    path,
-                    body: None,
-                    sent: Map::new(),
-                    enabled: None,
-                    preimage: Some(current),
-                    cascade,
-                };
-                Ok((Some(w), line))
-            }
-            BatchOp::Toggle { kind, uuid, enabled } => {
-                let spec = kind.spec();
-                let path = Self::toggle_path(spec, &uuid, enabled)?;
-                let current = self.fetch_writable(spec, &uuid).await?;
-                let line = format!(
-                    "{} {} {} ({})",
-                    toggle_verb(enabled).to_lowercase(),
-                    spec.id,
-                    sanitize(&uuid),
-                    self.summary(spec, &current)
-                );
-                let w = WriteOp {
-                    spec,
-                    action: WriteAction::Toggle,
-                    uuid: Some(uuid),
-                    path,
-                    body: None,
-                    sent: Map::new(),
-                    enabled,
-                    preimage: Some(current),
-                    cascade: vec![],
-                };
-                Ok((Some(w), line))
-            }
-        }
-    }
-
-    /// Vérifie que l'API répond encore (plusieurs tentatives espacées).
+    /// Vérifie que l'API répond encore, sur une connexion neuve à chaque essai (plusieurs tentatives espacées).
     async fn probe_api(&self, steps: &mut Steps<'_>) -> Result<(), String> {
         let mut last = String::new();
         for attempt in 0..PROBE_ATTEMPTS {
@@ -2203,9 +2311,9 @@ impl OpnsenseService {
             if attempt > 0 {
                 steps.step(&format!("sonde {attempt}/{PROBE_ATTEMPTS} en échec, nouvel essai")).await;
             }
-            match self.api.get(&ApiPath::new("core", "system", "status")).await {
+            match self.api.probe(&ApiPath::new("core", "system", "status")).await {
                 Ok(_) => return Ok(()),
-                Err(e) => last = e.to_string(),
+                Err(e) => last = self.redactor.redact_error(e).to_string(),
             }
         }
         Err(format!("{PROBE_ATTEMPTS} sondes en échec : {last}"))
@@ -2232,13 +2340,13 @@ impl OpnsenseService {
             path = path.arg(id)?;
         }
         if action != ServiceAction::Start && is_protected_service(name) {
-            return Err(ServiceError::InvalidInput(format!(
+            return Err(ServiceError::ProtectedService(format!(
                 "{} du service {} refusé : il peut couper l'accès d'administration ou la journalisation (utiliser la console)",
                 action.as_str(),
                 sanitize(name)
             )));
         }
-        let _guard = self.write_lock.lock().await;
+        let _guard = self.lock_writes().await?;
         if action != ServiceAction::Start {
             let lower = name.to_ascii_lowercase();
             let warning = if CRITICAL_SERVICE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
@@ -2252,7 +2360,12 @@ impl OpnsenseService {
             )
             .await?;
         }
-        Ok(self.redactor.redact(&self.api.post(&path, None).await?))
+        let resp = self
+            .api
+            .post(&path, None)
+            .await
+            .map_err(|e| ServiceError::ApiAt { path: path.to_string(), source: self.redactor.redact_error(e) })?;
+        Ok(self.redactor.redact(&resp))
     }
 }
 
@@ -2298,19 +2411,6 @@ fn keygen_request(spec: &'static KindSpec, patch: &Map<String, Value>) -> Result
             spec.id,
             KeyGen::TRIGGER
         ))),
-    }
-}
-
-/// Lot transactionnel : pas de génération de clé (elle suit une confirmation propre, hors du lot).
-fn refuse_keygen_in_batch(spec: &'static KindSpec, patch: &Map<String, Value>) -> Result<(), ServiceError> {
-    match keygen_request(spec, patch)? {
-        Some(kg) => Err(ServiceError::InvalidInput(format!(
-            "{} : « {} » ({}) n'est pas accepté dans un lot ; faire create/update unitaire",
-            spec.id,
-            KeyGen::TRIGGER,
-            kg.endpoint
-        ))),
-        None => Ok(()),
     }
 }
 
@@ -2380,15 +2480,114 @@ fn split_service_id(row: &Value) -> (Value, Value) {
     }
 }
 
-/// Neutralise une valeur venant d'OPNsense ou de l'agent avant de la montrer à l'humain qui confirme.
+/// Neutralise une valeur venant d'OPNsense ou de l'agent avant de la montrer à l'humain qui confirme : caractères
+/// de contrôle, de mise en forme invisibles (bidi, largeur nulle) et séparateurs de ligne remplacés ; troncature
+/// signalée avec la longueur réelle.
 fn sanitize(s: &str) -> String {
-    let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let mut out: String = clean.chars().take(80).collect();
-    if clean.chars().count() > 80 {
-        out.push('…');
+    const MAX: usize = 80;
+    let clean: String = s.chars().map(|c| if is_invisible(c) { ' ' } else { c }).collect();
+    let n = clean.chars().count();
+    let mut out: String = clean.chars().take(MAX).collect();
+    if n > MAX {
+        out.push_str(&format!("…[{n} caractères]"));
     }
     out
 }
+
+/// Valeur citée pour l'humain, entre guillemets français (une valeur ne peut pas se faire passer pour du texte
+/// du message).
+fn quoted(s: &str) -> String {
+    format!("«{}»", sanitize(s))
+}
+
+/// Changements montrés à l'humain : `champ : «avant» → «après»` (valeurs déjà masquées).
+fn changes_line(changes: &[FieldChange]) -> String {
+    const MAX_FIELDS: usize = 20;
+    let mut parts: Vec<String> = changes
+        .iter()
+        .take(MAX_FIELDS)
+        .map(|c| match &c.before {
+            Some(b) => format!("{} : {} → {}", sanitize(&c.field), quoted(b), quoted(&c.after)),
+            None => format!("{}={}", sanitize(&c.field), quoted(&c.after)),
+        })
+        .collect();
+    if changes.len() > MAX_FIELDS {
+        parts.push(format!("… et {} autre(s) champ(s)", changes.len() - MAX_FIELDS));
+    }
+    parts.join(", ")
+}
+
+/// Module dont l'application est critique (pare-feu, NAT, interfaces, routes, VPN), ou apply qui recharge pf.
+fn critical_module(spec: &KindSpec) -> bool {
+    CRITICAL_APPLY_MODULES.contains(&spec.module.as_str()) || spec.reloads_filter()
+}
+
+/// État activé/désactivé d'un objet (`enabled`, ou `disabled` inversé) ; `None` si inconnu.
+fn enabled_state(spec: &'static KindSpec, current: &Value) -> Option<bool> {
+    let flat = item::flatten_with(current, &|f| spec.separator(f));
+    let bit = |v: &Value| match item::as_text(v).as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" | "" => Some(false),
+        _ => None,
+    };
+    let inverted = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Inverted);
+    match (inverted, flat.get("enabled"), flat.get("disabled")) {
+        (false, Some(e), _) => bit(e),
+        (_, _, Some(d)) => bit(d).map(|d| !d),
+        _ => None,
+    }
+}
+
+/// JSON canonique (clés triées) d'une valeur, pour l'affichage d'un corps.
+fn canonical_text(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}: {}", Value::String(k.clone()), canonical_text(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical_text).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+/// Sel aléatoire du processus : une empreinte montrée à l'humain ne permet pas de deviner un secret.
+fn digest_salt() -> &'static str {
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SALT.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("source d'aléa du système indisponible");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+/// Empreinte courte (salée) d'un contenu exact, secrets compris : liée au message de confirmation, elle change dès
+/// que le contenu change, ce qui invalide un accord MRTR donné pour l'ancien.
+fn content_digest(values: &[&Value]) -> String {
+    let mut data = digest_salt().to_owned();
+    for v in values {
+        data.push_str(&canonical_text(v));
+        data.push('\u{1f}');
+    }
+    fingerprint::sha256_hex(data.as_bytes()).chars().take(12).collect()
+}
+
+/// Pre-images des objets rattachés, comparables.
+fn cascade_value(cascade: &[CascadeChild]) -> Value {
+    Value::Array(
+        cascade
+            .iter()
+            .map(|c| json!({"uuid": c.uuid, "kind": c.spec.id.as_str(), "pre": c.preimage.value()}))
+            .collect(),
+    )
+}
+
+/// Cible d'apply du pare-feu (règles de filtrage et NAT) : rechargée par tout `filter reload`.
+const FILTER_TARGET: &str = "firewall/filter/apply";
 
 /// Résumé court d'un objet pour les messages de confirmation.
 fn summarize(v: &Value) -> String {
@@ -2408,9 +2607,17 @@ mod unit {
     use super::*;
 
     #[test]
+    fn sanitize_strips_invisible_characters_and_shows_real_length() {
+        assert_eq!(sanitize("a\u{202E}b\u{200B}c\u{2028}d"), "a b c d");
+        let long = "x".repeat(100);
+        assert!(sanitize(&long).ends_with("…[100 caractères]"));
+        assert_eq!(quoted("v\u{2066}"), "«v »");
+    }
+
+    #[test]
     fn sanitize_strips_control_and_truncates() {
         assert_eq!(sanitize("a\nb\tc"), "a b c");
-        assert_eq!(sanitize(&"x".repeat(100)).chars().count(), 81);
+        assert!(sanitize(&"x".repeat(100)).starts_with(&"x".repeat(80)));
     }
 
     #[test]

@@ -343,7 +343,9 @@ fn check_spec(c: &Case) {
     }
     assert_eq!(s.apply_label(), c.apply, "{}", c.kind);
     assert!(s.apply_needs_confirmation, "{} : tout apply est confirmé", c.kind);
-    assert_eq!(s.apply_risk, Risk::Normal, "{} : DNS/DHCP n'est pas un module critique", c.kind);
+    // dnsmasq : son reconfigure recharge aussi pf (invokeFirewallReload) → critique ; Kea et Unbound : non.
+    let expected = if s.reloads_filter() { Risk::Critical } else { Risk::Normal };
+    assert_eq!(s.apply_risk, expected, "{} : risque d'apply", c.kind);
     assert_eq!(s.critical_writes, c.critical_writes, "{}", c.kind);
     assert!(!s.notes.is_empty(), "{} : notes pour l'agent", c.kind);
 }
@@ -389,7 +391,13 @@ async fn cycle(c: &Case) {
     assert_eq!(out.uuid.as_deref(), Some("new"));
     let add = api.calls().into_iter().find(|k| k.path == path("add")).unwrap();
     assert!(add.body.as_ref().unwrap().get(c.body_key).is_some_and(Value::is_object), "{}", c.kind);
-    assert_eq!(conf.asked().len(), usize::from(c.critical_writes), "{} : confirmation de create", c.kind);
+    // dnsmasq (son apply recharge pf) : toute création est confirmée
+    assert_eq!(
+        conf.asked().len(),
+        usize::from(c.critical_writes || kind.spec().reloads_filter()),
+        "{} : confirmation de create",
+        c.kind
+    );
 
     // update : diff puis POST set enveloppé
     let conf = yes();
@@ -523,6 +531,8 @@ async fn host_override_delete_announces_cascaded_aliases() {
             "unbound/settings/search_host_alias",
             json!({"rows": [alias("a1", UUID), alias("a2", UUID), alias("a3", "other")], "total": 3}),
         )
+        .on("unbound/settings/get_host_alias/a1", json!({"alias": alias("a1", UUID)}))
+        .on("unbound/settings/get_host_alias/a2", json!({"alias": alias("a2", UUID)}))
         .on(&format!("unbound/settings/del_host_override/{UUID}"), json!({"result": "deleted"}));
     let (svc, api, _) = service(api);
     let conf = yes();

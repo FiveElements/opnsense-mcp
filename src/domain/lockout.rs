@@ -2,41 +2,79 @@
 //!
 //! OPNsense 26.7.11 n'a plus de savepoint ni de retour arrière automatique (vérifié dans le source : aucun
 //! `savepoint`/`cancel_rollback`, `firewall/*/apply` = `configctl filter reload skip_alias`). Avant d'appliquer, on
-//! cherche donc dans la configuration les règles qui couperaient le lien entre ce serveur MCP et l'API (même hôte
-//! et même port que la WebGUI) :
-//! - règle de filtrage `block`/`reject` entrante sur l'interface qui porte l'adresse de l'API, vers cette adresse
-//!   (`(self)`, `<if>ip`, l'IP, un réseau qui la contient, `any`) et ce port ;
-//! - port-forward (`d_nat`) qui redirige ce port de cette adresse ailleurs ;
-//! - NAT 1:1 dont l'adresse externe est celle de l'API.
+//! **simule le verdict de pf** pour le trafic d'administration (client MCP → adresse et port de l'API, entrant sur
+//! l'interface d'arrivée) avec les règles enregistrées, règles automatiques comprises :
+//! - ordre réel d'évaluation (`sort_order` d'OPNsense : flottantes 200000, groupes 300000, interface 400000, puis
+//!   `sequence`) ; la première règle `quick` qui correspond décide, sinon la dernière règle non `quick` qui
+//!   correspond, sinon le **refus par défaut** d'OPNsense ;
+//! - une règle `pass` désactivée ou supprimée ne laisse donc plus entrer : le refus par défaut est un constat ;
+//! - interface d'arrivée = celle des connexions d'administration observées (états pf vers l'API), à défaut celle qui
+//!   porte l'adresse de l'API ; source comparée aux adresses des clients observées quand elles sont connues ;
+//! - port-forward (`d_nat`) qui redirige ce port de cette adresse ailleurs ; NAT 1:1 dont l'adresse externe est celle
+//!   de l'API.
 //!
-//! Les règles automatiques anti-lockout d'OPNsense (interface principale, port de la WebGUI : `pass` en tête et
-//! `no rdr`) protègent l'interface qu'elles couvrent. Une correspondance **certaine** (tous les critères connus,
-//! source quelconque, règle `quick`, pas d'anti-lockout ni de `pass` antérieure) fait refuser l'apply ; une
-//! correspondance **possible** (alias, source restreinte, interface de l'API inconnue…) exige une confirmation renforcée.
+//! Un verdict **certain** de refus (tous les critères connus) fait refuser l'apply ; un verdict **possible** (alias,
+//! source restreinte, interface inconnue, aucune règle automatique lue…) exige une confirmation renforcée.
 use std::net::IpAddr;
 
 use serde::Serialize;
 use serde_json::Value;
 
-/// Ce que l'on sait du lien vers l'API.
+/// Interface d'arrivée du trafic d'administration et ses groupes d'interfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    pub interface: String,
+    pub groups: Vec<String>,
+}
+
+/// Ce que l'on sait du lien vers l'API.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApiTarget {
     /// Hôte de `OPNSENSE_URL` (IP ou nom).
     pub host: String,
     pub port: u16,
+    /// Adresse de l'API : l'hôte s'il est une IP, sinon le nom résolu (`None` = inconnue).
+    pub address: Option<IpAddr>,
     /// Identifiants OPNsense des interfaces qui portent l'adresse de l'API (`lan`, `opt1`…) ; vide = inconnu.
     pub interfaces: Vec<String>,
     /// Groupes d'interfaces contenant l'une de ces interfaces.
     pub groups: Vec<String>,
+    /// Interfaces d'arrivée des connexions d'administration observées (états pf vers l'API) ; vide = celles qui
+    /// portent l'adresse de l'API.
+    pub arrival: Vec<Arrival>,
+    /// Tous les groupes d'interfaces (priorité pf d'une règle de groupe).
+    pub all_groups: Vec<String>,
+    /// Adresses source observées des connexions d'administration (vide = inconnues).
+    pub clients: Vec<IpAddr>,
+    /// Réseaux des interfaces (`lan` → 192.168.1.0/24), pour les sources et destinations « réseau d'interface ».
+    pub networks: Vec<(String, IpAddr, u8)>,
 }
 
 impl ApiTarget {
     pub fn new(host: &str, port: u16) -> Self {
-        Self { host: host.trim_matches(|c| c == '[' || c == ']').to_owned(), port, interfaces: vec![], groups: vec![] }
+        let host = host.trim_matches(|c| c == '[' || c == ']').to_owned();
+        Self { address: host.parse().ok(), host, port, ..Default::default() }
     }
     pub fn ip(&self) -> Option<IpAddr> {
-        self.host.parse().ok()
+        self.address
     }
+    /// Interfaces d'arrivée effectives (observées, sinon celles de l'adresse de l'API, avec leurs groupes).
+    fn arrivals(&self) -> Vec<Arrival> {
+        if !self.arrival.is_empty() {
+            return self.arrival.clone();
+        }
+        self.interfaces.iter().map(|i| Arrival { interface: i.clone(), groups: self.groups.clone() }).collect()
+    }
+}
+
+/// Caractère invisible ou trompeur dans un texte montré à l'humain : contrôles (Cc), formats (Cf : bidi, largeur
+/// nulle…), séparateurs de ligne et de paragraphe (Zl, Zp).
+pub fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -195,6 +233,8 @@ fn address_hit(raw: &str, target: &ApiTarget) -> Hit {
         } else if target.interfaces.iter().any(|i| i.eq_ignore_ascii_case(&lower)) {
             // « lan » : réseau de l'interface, qui contient l'adresse du pare-feu sur cette interface
             Hit::Yes
+        } else if let Some(hit) = ip.and_then(|ip| network_hit(&lower, ip, target)) {
+            hit
         } else if looks_like_interface(&lower) && !target.interfaces.is_empty() {
             Hit::No
         } else {
@@ -220,17 +260,41 @@ fn interface_name_hit(name: &str, target: &ApiTarget) -> Hit {
     if hit { Hit::Yes } else { Hit::No }
 }
 
-/// Les interfaces d'une règle (liste, vide = flottante sur toutes) couvrent-elles celle de l'API ?
+/// Réseau d'une interface (`lan`) contenant `ip` ; `None` si le réseau de ce nom est inconnu.
+fn network_hit(name: &str, ip: IpAddr, target: &ApiTarget) -> Option<Hit> {
+    let nets: Vec<&(String, IpAddr, u8)> =
+        target.networks.iter().filter(|(i, _, _)| i.eq_ignore_ascii_case(name)).collect();
+    if nets.is_empty() {
+        return None;
+    }
+    Some(if nets.iter().any(|(_, n, b)| cidr_contains(*n, *b, ip)) { Hit::Yes } else { Hit::No })
+}
+
+/// Les interfaces d'une règle (liste, vide = flottante sur toutes) couvrent-elles l'interface d'arrivée du trafic
+/// d'administration ? Plusieurs interfaces d'arrivée possibles : oui pour toutes, non pour aucune, sinon peut-être.
 fn interfaces_hit(raw: &str, negated: bool, target: &ApiTarget) -> Hit {
     let items = list(raw);
     if items.is_empty() {
         return Hit::Yes;
     }
-    if target.interfaces.is_empty() {
+    let arrivals = target.arrivals();
+    if arrivals.is_empty() {
         return Hit::Maybe;
     }
-    let listed = items.iter().any(|i| interface_name_hit(i, target) == Hit::Yes);
-    if listed != negated { Hit::Yes } else { Hit::No }
+    let covered = |a: &Arrival| {
+        let listed = items
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(&a.interface) || a.groups.iter().any(|g| g.eq_ignore_ascii_case(i)));
+        listed != negated
+    };
+    let n = arrivals.iter().filter(|a| covered(a)).count();
+    if n == arrivals.len() {
+        Hit::Yes
+    } else if n == 0 {
+        Hit::No
+    } else {
+        Hit::Maybe
+    }
 }
 
 fn protocol_hit(raw: &str) -> Hit {
@@ -247,10 +311,51 @@ fn family_hit(raw: &str, target: &ApiTarget) -> Hit {
     }
 }
 
-/// Source quelconque = certain ; source restreinte (réseau, alias, négation, port source) = peut-être.
-fn source_hit(net: &str, negated: bool, port: &str) -> Hit {
-    let any = list(net).iter().all(|n| n.eq_ignore_ascii_case("any")) && !negated && port.trim().is_empty();
-    if any { Hit::Yes } else { Hit::Maybe }
+/// La source d'une règle couvre-t-elle les clients d'administration ? Source quelconque = oui ; adresses ou réseaux
+/// d'interface comparés aux clients observés (tous = oui, aucun = non, certains = peut-être) ; alias, port source ou
+/// clients inconnus = peut-être.
+fn source_hit(net: &str, negated: bool, port: &str, target: &ApiTarget) -> Hit {
+    if !port.trim().is_empty() {
+        return Hit::Maybe;
+    }
+    let items = list(net);
+    let any = items.is_empty() || items.iter().all(|n| n.eq_ignore_ascii_case("any"));
+    let hit = if any {
+        Hit::Yes
+    } else if target.clients.is_empty() {
+        Hit::Maybe
+    } else {
+        items.iter().fold(Hit::No, |acc, item| {
+            let lower = item.to_ascii_lowercase();
+            let per_client: Vec<Option<bool>> = target
+                .clients
+                .iter()
+                .map(|c| {
+                    if let Some((n, b)) = parse_cidr(item) {
+                        Some(cidr_contains(n, b, *c))
+                    } else {
+                        network_hit(&lower, *c, target).map(|h| h == Hit::Yes)
+                    }
+                })
+                .collect();
+            let one = if per_client.iter().any(Option::is_none) {
+                Hit::Maybe
+            } else if per_client.iter().all(|m| *m == Some(true)) {
+                Hit::Yes
+            } else if per_client.iter().all(|m| *m == Some(false)) {
+                Hit::No
+            } else {
+                Hit::Maybe
+            };
+            acc.or(one)
+        })
+    };
+    match (negated, hit) {
+        (false, h) => h,
+        (true, Hit::Yes) => Hit::No,
+        (true, Hit::No) => Hit::Yes,
+        (true, Hit::Maybe) => Hit::Maybe,
+    }
 }
 
 /// Une règle de filtrage (forme MVC) laisse-t-elle passer ou bloque-t-elle le trafic vers l'API ?
@@ -268,7 +373,7 @@ fn filter_hit(row: &Value, target: &ApiTarget) -> Hit {
         .and(protocol_hit(&text(row, "protocol")))
         .and(port_hit(&text(row, "destination_port"), target.port))
         .and(address_hit(&text(row, "destination_net"), target))
-        .and(source_hit(&text(row, "source_net"), truthy(row, "source_not"), &text(row, "source_port")));
+        .and(source_hit(&text(row, "source_net"), truthy(row, "source_not"), &text(row, "source_port"), target));
     if truthy(row, "destination_not") {
         hit = hit.and(Hit::Maybe);
     }
@@ -285,13 +390,38 @@ fn quick(row: &Value) -> bool {
 }
 
 fn sequence(row: &Value) -> u64 {
-    text(row, "sequence").parse().unwrap_or(u64::MAX)
+    text(row, "sequence").parse().unwrap_or(u64::MAX / 2)
+}
+
+/// Position de la règle dans l'évaluation pf : `sort_order` d'OPNsense (« priorité.séquence »), sinon priorité
+/// déduite (`prio_group`, ou : règle automatique sans indication en tête, flottante 200000, groupe 300000,
+/// interface 400000) puis `sequence`.
+fn order_key(row: &Value, target: &ApiTarget) -> (u64, u64) {
+    let sort = text(row, "sort_order");
+    if let Some((p, s)) = sort.split_once('.')
+        && let (Ok(p), Ok(s)) = (p.parse::<u64>(), s.parse::<u64>())
+    {
+        return (p, s);
+    }
+    let prio = text(row, "prio_group").parse::<u64>().unwrap_or_else(|_| {
+        let ifaces = list(&text(row, "interface"));
+        if is_automatic(row) {
+            0
+        } else if ifaces.len() != 1 || truthy(row, "interfacenot") {
+            200_000
+        } else if target.all_groups.iter().any(|g| g.eq_ignore_ascii_case(&ifaces[0])) {
+            300_000
+        } else {
+            400_000
+        }
+    });
+    (prio, sequence(row))
 }
 
 fn description(row: &Value) -> String {
     let d = text(row, "description");
     let d = if d.is_empty() { text(row, "descr") } else { d };
-    d.chars().filter(|c| !c.is_control()).take(60).collect()
+    d.chars().filter(|c| !is_invisible(*c)).take(60).collect()
 }
 
 fn uuid(row: &Value) -> String {
@@ -306,48 +436,122 @@ fn anti_lockout(rows: &[Value], target: &ApiTarget, nat: bool) -> bool {
         label.contains("anti-lockout")
             && (!nat || truthy(r, "nordr"))
             && interfaces_hit(&text(r, "interface"), false, target) == Hit::Yes
-            && !target.interfaces.is_empty()
+            && !target.arrivals().is_empty()
             && port_hit(&text(r, port_field), target.port) == Hit::Yes
     })
+}
+
+/// Verdict simulé de pf pour le trafic d'administration : actions possibles et règles qui en décident.
+struct Verdict<'a> {
+    /// `true` : la seule issue possible est le refus.
+    certain_block: bool,
+    /// Le refus est possible (issue incertaine ou certaine).
+    may_block: bool,
+    /// Règles de refus qui décident ou peuvent décider ; `None` = refus par défaut d'OPNsense.
+    blockers: Vec<Option<&'a Value>>,
+}
+
+fn is_block(action: &str) -> bool {
+    action == "block" || action == "reject"
+}
+
+/// Simule l'évaluation pf : première règle `quick` qui correspond, sinon dernière règle non `quick` qui correspond,
+/// sinon refus par défaut. Une correspondance incertaine ouvre plusieurs issues.
+fn simulate<'a>(target: &ApiTarget, rows: &'a [Value]) -> Verdict<'a> {
+    let mut ordered: Vec<&Value> = rows
+        .iter()
+        .filter(|r| {
+            let a = action(r);
+            a == "pass" || is_block(&a)
+        })
+        .collect();
+    ordered.sort_by_key(|r| order_key(r, target));
+    // Issues possibles : (action, règle) ; quick incertaines rencontrées avant la décision.
+    let mut quick_maybe: Vec<(String, &Value)> = Vec::new();
+    // Dernière non-quick certaine, et non-quick incertaines qui la suivent.
+    let mut base: Option<(String, &Value)> = None;
+    let mut after_base: Vec<(String, &Value)> = Vec::new();
+    let mut decided: Option<(String, &Value)> = None;
+    for row in ordered {
+        let hit = filter_hit(row, target);
+        if hit == Hit::No {
+            continue;
+        }
+        let a = action(row);
+        match (quick(row), hit) {
+            (true, Hit::Yes) => {
+                decided = Some((a, row));
+                break;
+            }
+            (true, _) => quick_maybe.push((a, row)),
+            (false, Hit::Yes) => {
+                base = Some((a, row));
+                after_base.clear();
+            }
+            (false, _) => after_base.push((a, row)),
+        }
+    }
+    let mut outcomes: Vec<(String, Option<&Value>)> = quick_maybe.into_iter().map(|(a, r)| (a, Some(r))).collect();
+    match decided {
+        Some((a, r)) => outcomes.push((a, Some(r))),
+        None => {
+            match base {
+                Some((a, r)) => outcomes.push((a, Some(r))),
+                None => outcomes.push(("block".into(), None)),
+            }
+            outcomes.extend(after_base.into_iter().map(|(a, r)| (a, Some(r))));
+        }
+    }
+    let blockers: Vec<Option<&Value>> = outcomes.iter().filter(|(a, _)| is_block(a)).map(|(_, r)| *r).collect();
+    Verdict { certain_block: outcomes.iter().all(|(a, _)| is_block(a)), may_block: !blockers.is_empty(), blockers }
+}
+
+fn arrival_label(target: &ApiTarget) -> String {
+    let names: Vec<String> = target.arrivals().into_iter().map(|a| a.interface).collect();
+    if names.is_empty() { "interface d'arrivée inconnue".into() } else { format!("interface {}", names.join(",")) }
 }
 
 /// Règles susceptibles de couper l'accès à l'API après rechargement, de la plus grave à la moins grave.
 pub fn analyze(target: &ApiTarget, rules: &Ruleset<'_>) -> Vec<Finding> {
     let mut out = Vec::new();
-    // ---- filtrage ----
-    if !anti_lockout(rules.filter, target, false) {
-        let user: Vec<&Value> = rules.filter.iter().filter(|r| !is_automatic(r)).collect();
-        for row in &user {
-            let a = action(row);
-            if a != "block" && a != "reject" {
-                continue;
-            }
-            let mut hit = filter_hit(row, target);
-            if hit == Hit::No {
-                continue;
-            }
-            let mut reason = format!("{a} vers {}:{} (interface de l'API)", target.host, target.port);
-            if !quick(row) {
-                // sans « quick », une règle pass plus loin peut l'emporter
-                hit = hit.and(Hit::Maybe);
-            }
-            let seq = sequence(row);
-            let earlier_pass = user
-                .iter()
-                .any(|p| action(p) == "pass" && quick(p) && sequence(p) < seq && filter_hit(p, target) == Hit::Yes);
-            if earlier_pass {
-                hit = hit.and(Hit::Maybe);
-                reason.push_str(" ; une règle pass antérieure semble le permettre");
-            }
-            if hit == Hit::Maybe {
-                reason.push_str(" ; critère non résolu (alias, source, interface ou ordre)");
-            }
-            out.push(Finding {
-                kind: "firewall.filter.rule",
-                uuid: uuid(row),
-                description: description(row),
-                severity: if hit == Hit::Yes { Severity::Certain } else { Severity::Possible },
-                reason,
+    // ---- filtrage : verdict simulé ----
+    let verdict = simulate(target, rules.filter);
+    if verdict.may_block {
+        // Sans aucune règle automatique lue (anti-lockout, refus par défaut…), la réponse d'OPNsense est inattendue :
+        // le refus par défaut n'est alors pas tenu pour certain.
+        let automatic_seen = rules.filter.iter().any(is_automatic);
+        let resolved = !target.arrivals().is_empty();
+        for blocker in &verdict.blockers {
+            let certain = verdict.certain_block && resolved && (blocker.is_some() || automatic_seen);
+            let severity = if certain { Severity::Certain } else { Severity::Possible };
+            let unresolved = if certain { "" } else { " ; critère non résolu (alias, source, interface ou ordre)" };
+            out.push(match blocker {
+                Some(row) => Finding {
+                    kind: "firewall.filter.rule",
+                    uuid: uuid(row),
+                    description: description(row),
+                    severity,
+                    reason: format!(
+                        "{} vers {}:{} ({}){unresolved}",
+                        action(row),
+                        target.host,
+                        target.port,
+                        arrival_label(target)
+                    ),
+                },
+                None => Finding {
+                    kind: "firewall.filter.rule",
+                    uuid: "default-deny".into(),
+                    description: String::new(),
+                    severity,
+                    reason: format!(
+                        "aucune règle pass ne laisse entrer {}:{} ({}) : refus par défaut d'OPNsense{unresolved}{}",
+                        target.host,
+                        target.port,
+                        arrival_label(target),
+                        if automatic_seen { "" } else { " ; aucune règle automatique lue (réponse inattendue)" }
+                    ),
+                },
             });
         }
     }
@@ -362,7 +566,12 @@ pub fn analyze(target: &ApiTarget, rules: &Ruleset<'_>) -> Vec<Finding> {
                 .and(protocol_hit(&text(row, "protocol")))
                 .and(port_hit(&text(row, "destination.port"), target.port))
                 .and(address_hit(&text(row, "destination.network"), target))
-                .and(source_hit(&text(row, "source.network"), truthy(row, "source.not"), &text(row, "source.port")));
+                .and(source_hit(
+                    &text(row, "source.network"),
+                    truthy(row, "source.not"),
+                    &text(row, "source.port"),
+                    target,
+                ));
             if truthy(row, "destination.not") {
                 hit = hit.and(Hit::Maybe);
             }
@@ -432,6 +641,89 @@ pub fn groups_of(rows: &[Value], interfaces: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Interfaces d'arrivée et adresses des clients des connexions d'administration, d'après les états pf
+/// (`diagnostics/firewall/query_states` : `iface` = périphérique, `direction`, `src_addr`, `dst_addr`, `dst_port`)
+/// et les interfaces (`interfaces_info` : `identifier`, `device`).
+pub fn admin_flows(states: &[Value], interfaces: &[Value], ip: IpAddr, port: u16) -> (Vec<String>, Vec<IpAddr>) {
+    let mut arrival: Vec<String> = Vec::new();
+    let mut clients: Vec<IpAddr> = Vec::new();
+    for s in states {
+        let dst = text(s, "dst_addr").parse::<IpAddr>().ok();
+        let dport = text(s, "dst_port").parse::<u16>().ok();
+        if dst != Some(ip) || dport != Some(port) || text(s, "direction").eq_ignore_ascii_case("out") {
+            continue;
+        }
+        let dev = text(s, "iface");
+        let shown = text(s, "interface");
+        let ident = interfaces
+            .iter()
+            .find(|i| {
+                (!dev.is_empty() && (text(i, "device") == dev || text(i, "if") == dev))
+                    || (!shown.is_empty() && (text(i, "description") == shown || text(i, "identifier") == shown))
+            })
+            .map(|i| text(i, "identifier"))
+            .filter(|i| !i.is_empty());
+        if let Some(ident) = ident
+            && !arrival.contains(&ident)
+        {
+            arrival.push(ident);
+        }
+        if let Ok(src) = text(s, "src_addr").parse::<IpAddr>()
+            && !clients.contains(&src)
+        {
+            clients.push(src);
+        }
+    }
+    (arrival, clients)
+}
+
+/// Réseaux des interfaces (`identifier`, réseau, préfixe) d'après `interfaces_info`.
+pub fn networks_of(rows: &[Value]) -> Vec<(String, IpAddr, u8)> {
+    let mut out = Vec::new();
+    for r in rows {
+        let id = text(r, "identifier");
+        if id.is_empty() {
+            continue;
+        }
+        let mut addrs: Vec<String> = ["addr4", "addr6"].iter().map(|f| text(r, f)).collect();
+        for fam in ["ipv4", "ipv6"] {
+            if let Some(items) = r.get(fam).and_then(Value::as_array) {
+                addrs.extend(items.iter().map(|i| text(i, "ipaddr")));
+            }
+        }
+        for a in addrs {
+            if let Some((ip, bits)) = a.contains('/').then(|| parse_cidr(&a)).flatten()
+                && bits < if ip.is_ipv4() { 32 } else { 128 }
+                && !out.iter().any(|(i, n, b)| *i == id && *n == ip && *b == bits)
+            {
+                out.push((id.clone(), ip, bits));
+            }
+        }
+    }
+    out
+}
+
+/// Règles de filtrage qui citent l'alias `alias` (source ou destination) et portent sur le trafic d'administration :
+/// modifier le contenu de cet alias (`alias_util`) peut ouvrir ou couper l'accès à l'API, immédiatement.
+pub fn alias_findings(target: &ApiTarget, filter: &[Value], alias: &str) -> Vec<Finding> {
+    filter
+        .iter()
+        .filter(|r| {
+            ["source_net", "destination_net", "source_port", "destination_port"]
+                .iter()
+                .any(|f| list(&text(r, f)).iter().any(|i| i.eq_ignore_ascii_case(alias)))
+        })
+        .filter(|r| filter_hit(r, target) != Hit::No)
+        .map(|r| Finding {
+            kind: "firewall.filter.rule",
+            uuid: uuid(r),
+            description: description(r),
+            severity: Severity::Possible,
+            reason: format!("{} vers {}:{} selon le contenu de l'alias {alias}", action(r), target.host, target.port),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -454,13 +746,30 @@ mod tests {
         r
     }
 
+    /// Règle automatique de refus par défaut (non quick) : présente dans toute réponse réelle de search_rule.
+    fn default_deny() -> Value {
+        json!({"uuid": "auto-deny", "is_automatic": true, "action": "block", "quick": "0", "interface": "",
+            "direction": "in", "description": "Default deny / state violation rule"})
+    }
+
+    /// Règle « pass lan any » ordinaire, évaluée après la règle testée.
+    fn allow_lan() -> Value {
+        block(json!({"uuid": "u-allow", "action": "pass", "destination_net": "any", "destination_port": "",
+            "sequence": "1000", "description": "allow lan"}))
+    }
+
     fn analyze_filter(target: &ApiTarget, rows: &[Value]) -> Vec<Finding> {
         analyze(target, &Ruleset { filter: rows, ..Default::default() })
     }
 
+    /// Règle testée, puis pass ordinaire et refus par défaut.
+    fn with_allow(rule: Value) -> Vec<Value> {
+        vec![rule, allow_lan(), default_deny()]
+    }
+
     #[test]
     fn exact_block_on_api_interface_is_certain() {
-        let f = analyze_filter(&lan(), &[block(json!({}))]);
+        let f = analyze_filter(&lan(), &with_allow(block(json!({}))));
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Certain);
         assert!(f[0].line().contains("u-block"));
@@ -469,7 +778,7 @@ mod tests {
     #[test]
     fn block_variants() {
         let t = lan();
-        let sev = |extra: Value| analyze_filter(&t, &[block(extra)]).first().map(|f| f.severity);
+        let sev = |extra: Value| analyze_filter(&t, &with_allow(block(extra))).first().map(|f| f.severity);
         assert_eq!(sev(json!({"destination_net": "192.168.1.0/24"})), Some(Severity::Certain));
         assert_eq!(sev(json!({"destination_net": "lanip"})), Some(Severity::Certain));
         assert_eq!(sev(json!({"destination_net": "any", "destination_port": ""})), Some(Severity::Certain));
@@ -480,8 +789,9 @@ mod tests {
         // incertain
         assert_eq!(sev(json!({"destination_net": "MON_ALIAS"})), Some(Severity::Possible));
         assert_eq!(sev(json!({"source_net": "10.0.0.0/8"})), Some(Severity::Possible));
-        assert_eq!(sev(json!({"quick": "0"})), Some(Severity::Possible));
         assert_eq!(sev(json!({"destination_port": "PORTS_ADMIN"})), Some(Severity::Possible));
+        // non quick : la règle pass quick qui suit l'emporte
+        assert_eq!(sev(json!({"quick": "0"})), None);
         // sans rapport
         assert_eq!(sev(json!({"destination_port": "22"})), None);
         assert_eq!(sev(json!({"interface": "wan"})), None);
@@ -496,9 +806,15 @@ mod tests {
     }
 
     #[test]
+    fn non_quick_block_without_later_pass_is_certain() {
+        let f = analyze_filter(&lan(), &[block(json!({"quick": "0"})), default_deny()]);
+        assert_eq!(f[0].severity, Severity::Certain);
+    }
+
+    #[test]
     fn unknown_api_interface_is_only_possible() {
         let t = ApiTarget::new("192.168.1.1", 443);
-        let f = analyze_filter(&t, &[block(json!({}))]);
+        let f = analyze_filter(&t, &with_allow(block(json!({}))));
         assert_eq!(f[0].severity, Severity::Possible);
     }
 
@@ -507,7 +823,7 @@ mod tests {
         let groups = vec![json!({"ifname": "ADMIN", "members": "lan,opt2"})];
         let t = ApiTarget { groups: groups_of(&groups, &["lan".to_owned()]), ..lan() };
         assert_eq!(t.groups, vec!["ADMIN".to_owned()]);
-        let f = analyze_filter(&t, &[block(json!({"interface": "ADMIN"}))]);
+        let f = analyze_filter(&t, &with_allow(block(json!({"interface": "ADMIN"}))));
         assert_eq!(f[0].severity, Severity::Certain);
     }
 
@@ -515,16 +831,117 @@ mod tests {
     fn anti_lockout_and_earlier_pass_protect() {
         let anti = json!({"uuid": "x", "legacy": true, "is_automatic": true, "action": "pass", "interface": "lan",
             "destination_net": "(self)", "destination_port": "443", "description": "anti-lockout rule"});
-        assert!(analyze_filter(&lan(), &[anti.clone(), block(json!({}))]).is_empty());
+        assert!(analyze_filter(&lan(), &[anti.clone(), block(json!({})), default_deny()]).is_empty());
         // anti-lockout sur une autre interface : sans effet
         let mut other = anti;
         other["interface"] = json!("opt1");
-        assert_eq!(analyze_filter(&lan(), &[other, block(json!({}))]).len(), 1);
-        // pass antérieure
+        assert_eq!(analyze_filter(&lan(), &[other, block(json!({})), default_deny()]).len(), 1);
+        // pass quick évaluée avant (sequence plus petite) : pf la retient, aucun constat
         let pass = block(json!({"uuid": "u-pass", "action": "pass", "sequence": "1"}));
-        let f = analyze_filter(&lan(), &[pass, block(json!({}))]);
-        assert_eq!(f[0].severity, Severity::Possible);
-        assert!(f[0].reason.contains("antérieure"));
+        assert!(analyze_filter(&lan(), &[pass, block(json!({})), default_deny()]).is_empty());
+    }
+
+    /// Ordre réel de pf : une règle flottante (200000) passe avant une règle d'interface (400000), quelle que soit
+    /// leur `sequence` ; une règle de groupe (300000) aussi.
+    #[test]
+    fn pf_order_floating_then_groups_then_interfaces() {
+        let t = ApiTarget { groups: vec!["ADMIN".into()], all_groups: vec!["ADMIN".into()], ..lan() };
+        let floating_block = block(json!({"uuid": "u-float", "interface": "", "sequence": "50"}));
+        let lan_pass = block(json!({"uuid": "u-pass", "action": "pass", "sequence": "10"}));
+        let f = analyze_filter(&t, &[lan_pass.clone(), floating_block, default_deny()]);
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].uuid.as_str(), f[0].severity), ("u-float", Severity::Certain));
+        let group_block = block(json!({"uuid": "u-group", "interface": "ADMIN", "sequence": "90"}));
+        let f = analyze_filter(&t, &[lan_pass.clone(), group_block, default_deny()]);
+        assert_eq!((f[0].uuid.as_str(), f[0].severity), ("u-group", Severity::Certain));
+        // sort_order d'OPNsense prioritaire sur la déduction
+        let ordered_pass = block(json!({"uuid": "u-pass", "action": "pass", "sort_order": "100000.0000001"}));
+        let floating_block = block(json!({"uuid": "u-float", "interface": "", "sort_order": "200000.0000050"}));
+        assert!(analyze_filter(&t, &[floating_block, ordered_pass, default_deny()]).is_empty());
+    }
+
+    /// Supprimer ou désactiver la règle pass qui laisse entrer l'admin : refus par défaut, certain.
+    #[test]
+    fn removed_or_disabled_admin_pass_is_a_default_deny_lockout() {
+        let wg = ApiTarget { arrival: vec![Arrival { interface: "opt3".into(), groups: vec![] }], ..lan() };
+        let pass_wg = block(json!({"uuid": "u-wg", "action": "pass", "interface": "opt3", "source_net": "any"}));
+        assert!(analyze_filter(&wg, &[pass_wg.clone(), default_deny()]).is_empty());
+        let mut disabled = pass_wg;
+        disabled["enabled"] = json!("0");
+        for rows in [vec![disabled, default_deny()], vec![default_deny()]] {
+            let f = analyze_filter(&wg, &rows);
+            assert_eq!(f.len(), 1, "{f:?}");
+            // la règle automatique de refus par défaut décide
+            assert_eq!((f[0].uuid.as_str(), f[0].severity), ("auto-deny", Severity::Certain));
+            assert!(f[0].reason.contains("opt3"), "{}", f[0].reason);
+        }
+        // aucune règle automatique lue : réponse inattendue, seulement possible
+        let f = analyze_filter(&wg, &[]);
+        assert_eq!((f[0].uuid.as_str(), f[0].severity), ("default-deny", Severity::Possible));
+        assert!(f[0].reason.contains("inattendue"));
+    }
+
+    /// Interface d'arrivée (VPN, autre VLAN) distincte de celle qui porte l'adresse de l'API.
+    #[test]
+    fn arrival_interface_is_used_rather_than_the_address_interface() {
+        let wg = ApiTarget { arrival: vec![Arrival { interface: "wg0".into(), groups: vec![] }], ..lan() };
+        let block_wg = block(json!({"uuid": "u-wg", "interface": "wg0", "destination_net": "192.168.1.1"}));
+        let f = analyze_filter(&wg, &[block_wg.clone(), allow_lan(), default_deny()]);
+        assert_eq!((f[0].uuid.as_str(), f[0].severity), ("u-wg", Severity::Certain));
+        // une règle bloquante sur lan ne concerne pas un admin arrivant par wg0 (mais aucun pass sur wg0 : refus)
+        let f = analyze_filter(&wg, &[block(json!({})), default_deny()]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].uuid, "auto-deny");
+    }
+
+    #[test]
+    fn known_client_addresses_resolve_restricted_sources() {
+        let t = ApiTarget {
+            clients: vec!["192.168.1.20".parse().unwrap()],
+            networks: vec![("lan".into(), "192.168.1.0".parse().unwrap(), 24)],
+            ..lan()
+        };
+        let pass_lan_net = block(json!({"uuid": "u-pass", "action": "pass", "source_net": "lan", "sequence": "1"}));
+        assert!(analyze_filter(&t, &[pass_lan_net, default_deny()]).is_empty());
+        let other_net = block(json!({"uuid": "u-pass", "action": "pass", "source_net": "10.0.0.0/8"}));
+        let f = analyze_filter(&t, &[other_net, default_deny()]);
+        assert_eq!((f[0].uuid.as_str(), f[0].severity), ("auto-deny", Severity::Certain));
+        let blocked_client = block(json!({"source_net": "192.168.1.20/32"}));
+        assert_eq!(analyze_filter(&t, &with_allow(blocked_client))[0].severity, Severity::Certain);
+    }
+
+    #[test]
+    fn admin_flows_come_from_pf_states() {
+        let ifaces = vec![
+            json!({"identifier": "lan", "device": "igb1", "description": "LAN", "addr4": "192.168.1.1/24"}),
+            json!({"identifier": "opt3", "device": "wg0", "description": "WG"}),
+        ];
+        let states = vec![
+            json!({"iface": "wg0", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1", "dst_port": "443"}),
+            json!({"iface": "igb1", "direction": "in", "src_addr": "192.168.1.5", "dst_addr": "192.168.1.1", "dst_port": "22"}),
+            json!({"iface": "igb1", "direction": "out", "src_addr": "192.168.1.1", "dst_addr": "192.168.1.1", "dst_port": "443"}),
+        ];
+        let (arrival, clients) = admin_flows(&states, &ifaces, "192.168.1.1".parse().unwrap(), 443);
+        assert_eq!(arrival, vec!["opt3".to_owned()]);
+        assert_eq!(clients, vec!["10.8.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(networks_of(&ifaces), vec![("lan".to_owned(), "192.168.1.1".parse().unwrap(), 24)]);
+    }
+
+    #[test]
+    fn alias_referenced_by_admin_rules_is_found() {
+        let rows = [block(json!({"uuid": "u-a", "action": "pass", "source_net": "ADMINS"})), allow_lan()];
+        let f = alias_findings(&lan(), &rows, "admins");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].uuid, "u-a");
+        assert!(alias_findings(&lan(), &rows, "OTHER").is_empty());
+    }
+
+    #[test]
+    fn invisible_characters_are_detected() {
+        for c in ['\u{202E}', '\u{200B}', '\u{2066}', '\u{FEFF}', '\n', '\u{2028}'] {
+            assert!(is_invisible(c), "{c:?}");
+        }
+        assert!(!is_invisible('é') && !is_invisible(' '));
     }
 
     #[test]
@@ -533,30 +950,35 @@ mod tests {
             "source.network": "any", "destination.network": "lanip", "destination.port": "443",
             "target": "192.168.1.50", "local-port": "443", "descr": "web"});
         let rs = |rows: &[Value]| analyze(&lan(), &Ruleset { d_nat: rows, ..Default::default() });
-        let f = rs(std::slice::from_ref(&rdr));
+        let only_nat =
+            |rows: &[Value]| rs(rows).into_iter().filter(|f| f.kind != "firewall.filter.rule").collect::<Vec<_>>();
+        let f = only_nat(std::slice::from_ref(&rdr));
         assert_eq!(f[0].severity, Severity::Certain);
         assert!(f[0].reason.contains("192.168.1.50"));
         // désactivée, no rdr, autre port, protégée par l'anti-lockout automatique
         let mut off = rdr.clone();
         off["disabled"] = json!("1");
-        assert!(rs(&[off]).is_empty());
+        assert!(only_nat(&[off]).is_empty());
         let mut port = rdr.clone();
         port["destination.port"] = json!("8443");
-        assert!(rs(&[port]).is_empty());
+        assert!(only_nat(&[port]).is_empty());
         let anti = json!({"uuid": "automatic_x_1", "is_automatic": true, "nordr": "1", "interface": "lan",
             "destination.network": "lanip", "destination.port": "443",
             "descr": "Anti-lockout; prevent redirects for protected ports to this interface address"});
-        assert!(rs(&[anti, rdr.clone()]).is_empty());
+        assert!(only_nat(&[anti, rdr.clone()]).is_empty());
         // forme imbriquée (get_rule)
         let nested = json!({"uuid": "n", "interface": "lan", "protocol": "tcp",
             "destination": {"network": "(self)", "port": "443"}, "source": {"network": "any"}});
-        assert_eq!(rs(&[nested])[0].severity, Severity::Certain);
+        assert_eq!(only_nat(&[nested])[0].severity, Severity::Certain);
     }
 
     #[test]
     fn one_to_one_on_api_address() {
         let rows = [json!({"uuid": "o", "enabled": "1", "interface": "lan", "external": "192.168.1.1"})];
-        let f = analyze(&lan(), &Ruleset { one_to_one: &rows, ..Default::default() });
+        let f: Vec<Finding> = analyze(&lan(), &Ruleset { one_to_one: &rows, ..Default::default() })
+            .into_iter()
+            .filter(|f| f.kind == "firewall.one_to_one.rule")
+            .collect();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].severity, Severity::Possible);
     }
@@ -577,13 +999,28 @@ mod tests {
     fn ipv6_and_hostnames() {
         let t6 = ApiTarget { interfaces: vec!["lan".into()], ..ApiTarget::new("[fd00::1]", 443) };
         assert_eq!(t6.host, "fd00::1");
-        let f = analyze_filter(&t6, &[block(json!({"ipprotocol": "inet6", "destination_net": "fd00::/64"}))]);
+        let f = analyze_filter(&t6, &with_allow(block(json!({"ipprotocol": "inet6", "destination_net": "fd00::/64"}))));
         assert_eq!(f[0].severity, Severity::Certain);
-        assert!(analyze_filter(&t6, &[block(json!({}))]).is_empty(), "règle IPv4 seulement");
+        let pass6 = block(
+            json!({"uuid": "u-pass6", "action": "pass", "ipprotocol": "inet6", "destination_net": "any", "destination_port": "", "sequence": "900"}),
+        );
+        let rows = [block(json!({})), pass6, default_deny()];
+        assert!(analyze_filter(&t6, &rows).is_empty(), "règle IPv4 seulement");
+        // nom d'hôte non résolu : possible seulement
         let named = ApiTarget::new("fw.home.arpa", 443);
         assert_eq!(
-            analyze_filter(&named, &[block(json!({"destination_net": "192.168.1.1"}))])[0].severity,
+            analyze_filter(&named, &with_allow(block(json!({"destination_net": "192.168.1.1"}))))[0].severity,
             Severity::Possible
+        );
+        // nom d'hôte résolu : l'adresse est connue
+        let resolved = ApiTarget {
+            address: Some("192.168.1.1".parse().unwrap()),
+            interfaces: vec!["lan".into()],
+            ..ApiTarget::new("fw.home.arpa", 443)
+        };
+        assert_eq!(
+            analyze_filter(&resolved, &with_allow(block(json!({"destination_net": "192.168.1.1"}))))[0].severity,
+            Severity::Certain
         );
     }
 }

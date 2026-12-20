@@ -20,6 +20,12 @@ pub enum Confirmation {
 #[async_trait]
 pub trait Confirmer: Send + Sync {
     async fn confirm(&self, message: &str) -> Confirmation;
+
+    /// La requête MCP qui porte l'opération a été annulée (`notifications/cancelled`) : vérifié après l'accord, avant
+    /// le premier effet ; une opération annulée ne fait rien.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Confirmation désactivée par configuration utilisateur (`--skip-confirmation`).

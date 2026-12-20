@@ -213,6 +213,8 @@ pub struct MrtrConfirmer<'a> {
     /// Le jeton rejoué ne peut servir qu'à la première question de l'appel.
     replay_used: AtomicBool,
     pending: Mutex<Option<InputRequiredResult>>,
+    /// Annulation de la requête MCP (`notifications/cancelled`).
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl MrtrConfirmer<'_> {
@@ -230,7 +232,7 @@ impl Confirmer for MrtrConfirmer<'_> {
         {
             match self.ledger.redeem(state, &bound) {
                 Ok(()) => return decision(responses.get(INPUT_KEY)),
-                Err(refusal) => tracing::debug!(?refusal, "confirmation rejouée refusée : nouvelle question"),
+                Err(refusal) => tracing::warn!(?refusal, "confirmation rejouée refusée : nouvelle question"),
             }
         }
         let request = match confirmation_request(message) {
@@ -242,6 +244,30 @@ impl Confirmer for MrtrConfirmer<'_> {
         *self.pending.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(InputRequiredResult::new(Some(requests), Some(state)));
         Confirmation::Deferred
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
+
+/// Confirmeur direct (élicitation, confirmation désactivée) rattaché à l'annulation de la requête MCP.
+struct Cancellable<'a> {
+    inner: Box<dyn Confirmer + 'a>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[async_trait]
+impl Confirmer for Cancellable<'_> {
+    async fn confirm(&self, message: &str) -> Confirmation {
+        if self.cancel.is_cancelled() {
+            return Confirmation::Declined;
+        }
+        self.inner.confirm(message).await
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.inner.is_cancelled()
     }
 }
 
@@ -265,12 +291,15 @@ pub enum Gate<'a> {
 
 impl<'a> Gate<'a> {
     pub fn new(ledger: &'a ConfirmationLedger, skip_confirmation: bool, round: &'a ToolRound) -> Self {
+        let cancel = round.ctx.ct.clone();
+        let direct =
+            |inner: Box<dyn Confirmer + 'a>| Gate::Direct(Box::new(Cancellable { inner, cancel: cancel.clone() }));
         if skip_confirmation {
-            Gate::Direct(Box::new(AlwaysApprove))
+            direct(Box::new(AlwaysApprove))
         } else if !round.uses_mrtr() {
-            Gate::Direct(Box::new(PeerConfirmer::new(round.ctx.peer.clone())))
+            direct(Box::new(PeerConfirmer::new(round.ctx.peer.clone())))
         } else if !round.supports_elicitation() {
-            Gate::Direct(Box::new(Unavailable("le client MCP ne déclare pas l'élicitation")))
+            direct(Box::new(Unavailable("le client MCP ne déclare pas l'élicitation")))
         } else {
             Gate::Mrtr(MrtrConfirmer {
                 ledger,
@@ -280,6 +309,7 @@ impl<'a> Gate<'a> {
                 input_responses: round.input_responses.as_ref(),
                 replay_used: AtomicBool::new(false),
                 pending: Mutex::new(None),
+                cancel,
             })
         }
     }

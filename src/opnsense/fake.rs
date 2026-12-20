@@ -137,6 +137,14 @@ impl OpnsenseApi for FakeApi {
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
         self.respond("POST", path, body)
     }
+    /// Sonde après un apply critique : l'API répond (`status: ok`) tant qu'aucune réponse (ou panne) n'est programmée.
+    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        if !self.responses.lock().unwrap().contains_key(&path.to_string()) {
+            self.calls.lock().unwrap().push(Call { method: "GET", path: path.to_string(), body: None });
+            return Ok(serde_json::json!({"status": "ok"}));
+        }
+        self.respond("GET", path, None)
+    }
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
         self.respond("GET", path, None).map(|v| v.as_str().unwrap_or_default().as_bytes().to_vec())
     }

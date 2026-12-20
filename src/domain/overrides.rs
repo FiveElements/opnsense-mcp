@@ -104,6 +104,25 @@ pub struct SettingsKind {
 /// Modules jamais exposés en kinds (comptes, clés d'API, graines TOTP : secrets et lockout).
 pub const DENIED_MODULES: &[&str] = &["auth"];
 
+/// Endpoints d'apply (`module/controller/commande`) qui rechargent aussi le filtre pf, vérifiés dans le source
+/// d'OPNsense 26.7.11 : `invokeFirewallReload()` vrai (dnsmasq, portail captif, IPsec : `filter reload skip_alias`),
+/// `filter reload` explicite (alias, groupes, affectations d'interfaces), Tor (`reconfigure` → `start` → reload),
+/// WireGuard (rechargement si une instance est recréée), routes et passerelles (`rc.routing_configure` →
+/// `filter_configure_sync`). Le proxy n'en fait pas partie (`invokeFirewallReload` non surchargé).
+pub const RELOADS_FILTER_APPLY: &[&str] = &[
+    "firewall/alias/reconfigure",
+    "firewall/group/reconfigure",
+    "dnsmasq/service/reconfigure",
+    "captiveportal/service/reconfigure",
+    "ipsec/service/reconfigure",
+    "interfaces/assignment/reconfigure",
+    "tor/service/reconfigure",
+    "wireguard/service/reconfigure",
+    "routes/routes/reconfigure",
+    "routing/settings/reconfigure",
+    "routing/group_settings/reconfigure",
+];
+
 /// Kinds générés retirés du registre.
 pub const DENIED_KINDS: &[&str] = &[
     // jetons d'API Telegraf : le type ne porte qu'un secret

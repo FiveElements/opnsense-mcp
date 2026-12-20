@@ -64,6 +64,12 @@ pub trait BackupStore: Send + Sync {
     async fn unpin(&self, _file: &str) -> Result<(), BackupError> {
         Ok(())
     }
+
+    /// Sauvegardes protégées présentes et âge de leur protection en secondes. Au démarrage, une protection laissée
+    /// par un processus arrêté (changeset perdu) est orpheline.
+    async fn pinned(&self) -> Result<Vec<(String, u64)>, BackupError> {
+        Ok(vec![])
+    }
 }
 
 /// Stockage dans un répertoire local avec rotation.
@@ -209,6 +215,38 @@ impl BackupStore for FsBackupStore {
         .map_err(|e| BackupError::Io(std::io::Error::other(e)))??;
         Ok(())
     }
+
+    async fn pinned(&self) -> Result<Vec<(String, u64)>, BackupError> {
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+                Err(e) => return Err(e),
+            };
+            let now = SystemTime::now();
+            let mut out = Vec::new();
+            for e in entries.filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(file) = name.strip_suffix(PIN_SUFFIX) else { continue };
+                if !(file.starts_with(PREFIX) && file.ends_with(EXTENSION)) {
+                    continue;
+                }
+                let age = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map_or(0, |d| d.as_secs());
+                out.push((file.to_owned(), age));
+            }
+            out.sort();
+            Ok(out)
+        })
+        .await
+        .map_err(|e| BackupError::Io(std::io::Error::other(e)))?
+        .map_err(BackupError::Io)
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +261,8 @@ pub mod memory {
         pub stored: Mutex<Vec<Vec<u8>>>,
         /// Sauvegardes actuellement protégées de la rotation.
         pub pinned: Mutex<Vec<String>>,
+        /// Âge rapporté des protections (secondes) : simule des marqueurs `.keep` anciens.
+        pub pin_age: Mutex<u64>,
     }
 
     #[async_trait]
@@ -247,6 +287,11 @@ pub mod memory {
         async fn unpin(&self, file: &str) -> Result<(), BackupError> {
             self.pinned.lock().unwrap().retain(|f| f != file);
             Ok(())
+        }
+
+        async fn pinned(&self) -> Result<Vec<(String, u64)>, BackupError> {
+            let age = *self.pin_age.lock().unwrap();
+            Ok(self.pinned.lock().unwrap().iter().map(|f| (f.clone(), age)).collect())
         }
     }
 }

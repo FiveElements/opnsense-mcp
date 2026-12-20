@@ -22,6 +22,13 @@ pub trait OpnsenseApi: Send + Sync {
     }
     /// POST JSON (corps optionnel). Les réponses décrivant un échec sont converties en erreur.
     async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError>;
+
+    /// GET de sonde après un rechargement du pare-feu, sur une **nouvelle** connexion TCP/TLS (sans réutiliser une
+    /// connexion gardée ouverte, que pf laisse vivre grâce à son état) : seule une connexion neuve prouve que les
+    /// nouvelles règles laissent passer l'administration. Par défaut : `get`.
+    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        self.get(path).await
+    }
     /// GET brut (ex. sauvegarde XML de la configuration).
     async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError>;
     /// Hôte et port joints par ce client (ceux de la WebGUI, qui sert l'API) : contrôle anti-lockout avant un
@@ -56,6 +63,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 pub struct HttpClient {
     http: reqwest::Client,
+    /// Client sans connexion persistante (sondes après rechargement du pare-feu).
+    fresh: reqwest::Client,
     base: String,
     /// Hôte et port de `OPNSENSE_URL`.
     endpoint: Option<(String, u16)>,
@@ -79,33 +88,41 @@ impl HttpClient {
                     .into(),
             ));
         }
-        let mut builder = reqwest::Client::builder()
-            .timeout(opts.timeout)
-            .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
-            // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
-        if let Some(path) = &opts.ca_cert {
-            let pem = std::fs::read(path)
-                .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
-            if certs.is_empty() {
-                return Err(ApiError::Transport(format!("CA invalide: aucun certificat PEM dans {}", path.display())));
+        let builder = || -> Result<reqwest::ClientBuilder, ApiError> {
+            let mut builder = reqwest::Client::builder()
+                .timeout(opts.timeout)
+                .connect_timeout(CONNECT_TIMEOUT.min(opts.timeout))
+                // Pas de redirection : les identifiants Basic ne doivent jamais suivre vers un autre hôte.
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("opnsense-mcp/", env!("CARGO_PKG_VERSION")));
+            if let Some(path) = &opts.ca_cert {
+                let pem = std::fs::read(path)
+                    .map_err(|e| ApiError::Transport(format!("lecture du CA {}: {e}", path.display())))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                    .map_err(|e| ApiError::Transport(format!("CA invalide: {e}")))?;
+                if certs.is_empty() {
+                    return Err(ApiError::Transport(format!(
+                        "CA invalide: aucun certificat PEM dans {}",
+                        path.display()
+                    )));
+                }
+                // Seul le CA fourni est accepté : pas de repli sur les racines publiques ou du système.
+                builder = builder.tls_certs_only(certs);
+            } else if opts.insecure {
+                tracing::warn!("OPNSENSE_INSECURE : vérification TLS désactivée, préférer OPNSENSE_CA_CERT");
+                builder = builder.danger_accept_invalid_certs(true);
             }
-            // Seul le CA fourni est accepté : pas de repli sur les racines publiques ou du système.
-            builder = builder.tls_certs_only(certs);
-        } else if opts.insecure {
-            tracing::warn!("OPNSENSE_INSECURE : vérification TLS désactivée, préférer OPNSENSE_CA_CERT");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let http = builder.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+            Ok(builder)
+        };
+        let http = builder()?.build().map_err(|e| ApiError::Transport(e.to_string()))?;
+        let fresh = builder()?.pool_max_idle_per_host(0).build().map_err(|e| ApiError::Transport(e.to_string()))?;
         let endpoint = reqwest::Url::parse(&opts.base_url).ok().and_then(|u| {
             let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_owned();
             Some((host, u.port_or_known_default()?))
         });
         Ok(Self {
             http,
+            fresh,
             base: format!("{}/api", opts.base_url.trim_end_matches('/')),
             endpoint,
             key: opts.api_key,
@@ -279,6 +296,12 @@ impl OpnsenseApi for HttpClient {
         self.json(|| self.http.get(&url), path, true, false).await
     }
 
+    async fn probe(&self, path: &ApiPath) -> Result<Value, ApiError> {
+        let url = self.url(path);
+        let build = || self.fresh.get(&url).header(reqwest::header::CONNECTION, "close");
+        self.json(build, path, false, false).await
+    }
+
     async fn get_query(&self, path: &ApiPath, query: &[(String, String)]) -> Result<Value, ApiError> {
         let mut url =
             reqwest::Url::parse(&self.url(path)).map_err(|e| ApiError::InvalidPath(format!("{path}: {e}")))?;
@@ -307,6 +330,76 @@ impl OpnsenseApi for HttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serveur HTTP/1.1 minimal (connexions persistantes) qui compte les connexions acceptées.
+    fn counting_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    loop {
+                        let mut close = false;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line.to_ascii_lowercase().starts_with("connection: close") {
+                                close = true;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let body = "{}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).is_err() || close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    fn local_client(base_url: String) -> HttpClient {
+        HttpClient::new(HttpClientOptions {
+            base_url,
+            api_key: SecretString::new("key"),
+            api_secret: SecretString::new("secret"),
+            ca_cert: None,
+            insecure: false,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap()
+    }
+
+    /// La sonde après rechargement du pare-feu ouvre une connexion neuve à chaque appel (pas de keep-alive) ;
+    /// les appels ordinaires réutilisent leur connexion.
+    #[tokio::test]
+    async fn probe_opens_a_new_connection_each_time() {
+        let path = ApiPath::new("core", "system", "status");
+        let (url, count) = counting_server();
+        let client = local_client(url);
+        client.get(&path).await.unwrap();
+        client.get(&path).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "keep-alive des appels ordinaires");
+        client.probe(&path).await.unwrap();
+        client.probe(&path).await.unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3, "une connexion neuve par sonde");
+    }
 
     #[test]
     fn error_message_prefers_opnsense_field() {

@@ -1,15 +1,19 @@
 //! Contrôle anti-lockout avant un rechargement du pare-feu (analyse pure dans [`crate::domain::lockout`]).
 //!
-//! Lit, sans rien modifier : les interfaces (pour trouver celle qui porte l'adresse de l'API), les groupes
-//! d'interfaces, les règles de filtrage (automatiques comprises, dont l'anti-lockout), les port-forwards et le NAT 1:1.
-use serde_json::{Map, Value};
+//! Lit, sans rien modifier et en parallèle : les interfaces (adresse et réseau de chacune), les groupes
+//! d'interfaces, les états pf des connexions d'administration en cours (interface d'arrivée et adresse des clients),
+//! les règles de filtrage (automatiques comprises, dans l'ordre d'évaluation de pf), les port-forwards et le NAT 1:1.
+//! Un nom d'hôte dans `OPNSENSE_URL` est résolu. Toute lecture impossible rend le contrôle incomplet (signalé).
+use std::time::Duration;
 
-use super::{ApplyReport, KindSpec, MAX_ROWS, OpnsenseService, sanitize};
+use serde_json::{Map, Value, json};
+
+use super::{KindSpec, MAX_ROWS, OpnsenseService, sanitize};
 use crate::{
     app::ServiceError,
     domain::{
         kinds::KindId,
-        lockout::{self, ApiTarget, Finding, Ruleset, Severity},
+        lockout::{self, ApiTarget, Arrival, Finding, Ruleset, Severity},
     },
     opnsense::ApiPath,
 };
@@ -20,13 +24,28 @@ const MAX_LISTED: usize = 5;
 /// Longueur maximale d'une règle citée.
 const MAX_LINE: usize = 200;
 
+/// Délai de résolution du nom d'hôte de l'API.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn listed(findings: &[&Finding]) -> String {
-    let clean = |s: String| s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_LINE).collect::<String>();
-    let mut text: Vec<String> = findings.iter().take(MAX_LISTED).map(|f| clean(f.line())).collect();
+    let mut text: Vec<String> = findings.iter().take(MAX_LISTED).map(|f| sanitize_line(&f.line())).collect();
     if findings.len() > MAX_LISTED {
         text.push(format!("… et {} autre(s)", findings.len() - MAX_LISTED));
     }
     text.join(" ; ")
+}
+
+fn sanitize_line(s: &str) -> String {
+    s.chars().map(|c| if lockout::is_invisible(c) { ' ' } else { c }).take(MAX_LINE).collect()
+}
+
+/// Ce que le contrôle a lu : cible résolue, règles, lectures manquantes.
+pub(super) struct LockoutView {
+    pub target: ApiTarget,
+    pub filter: Vec<Value>,
+    pub d_nat: Vec<Value>,
+    pub one_to_one: Vec<Value>,
+    pub gaps: Vec<&'static str>,
 }
 
 impl OpnsenseService {
@@ -37,80 +56,148 @@ impl OpnsenseService {
         (total <= rows.len() as u64).then_some(rows)
     }
 
-    /// Avertissement à ajouter à la confirmation d'un rechargement du pare-feu (vide si rien n'est suspect).
-    /// `Err` si une règle coupe **certainement** l'accès à l'API : rien n'est demandé à l'humain ni appliqué.
-    pub(super) async fn lockout_guard(&self) -> Result<String, ServiceError> {
-        let Some((host, port)) = self.api.endpoint() else { return Ok(String::new()) };
+    /// États pf vers l'adresse de l'API (connexions d'administration en cours).
+    async fn admin_states(&self, ip: std::net::IpAddr) -> Option<Vec<Value>> {
+        let body = json!({ "current": 1, "rowCount": 200, "searchPhrase": ip.to_string() });
+        let v = self.api.post(&ApiPath::new("diagnostics", "firewall", "query_states"), Some(&body)).await.ok()?;
+        v.get("rows").and_then(Value::as_array).cloned()
+    }
+
+    /// Lit tout ce que l'analyse anti-lockout utilise. `None` : l'URL de l'API est inconnue (pas de contrôle).
+    pub(super) async fn lockout_view(&self) -> Option<LockoutView> {
+        let (host, port) = self.api.endpoint()?;
         let mut target = ApiTarget::new(&host, port);
-        let mut gaps: Vec<&str> = Vec::new();
-        if let Some(ip) = target.ip() {
-            match self.api.get(&ApiPath::new("interfaces", "overview", "interfaces_info")).await {
-                Ok(v) => {
-                    let rows = v.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-                    target.interfaces = lockout::interfaces_with_address(&rows, ip);
+        let mut gaps: Vec<&'static str> = Vec::new();
+        if target.address.is_none() {
+            let name = target.host.clone();
+            let lookup = tokio::task::spawn_blocking(move || {
+                use std::net::ToSocketAddrs;
+                (name.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.ip())
+            });
+            let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await.ok().and_then(Result::ok).flatten();
+            match resolved {
+                Some(ip) => target.address = Some(ip),
+                None => gaps.push("résolution du nom de l'API"),
+            }
+        }
+        let ip = target.address;
+        let info_path = ApiPath::new("interfaces", "overview", "interfaces_info");
+        let (info, groups, states, filter, d_nat, one_to_one) = tokio::join!(
+            self.api.get(&info_path),
+            self.lockout_rows("firewall.group.item"),
+            async {
+                match ip {
+                    Some(ip) => self.admin_states(ip).await,
+                    None => None,
                 }
-                Err(_) => gaps.push("interfaces"),
+            },
+            self.lockout_rows("firewall.filter.rule"),
+            self.lockout_rows("firewall.d_nat.rule"),
+            self.lockout_rows("firewall.one_to_one.rule"),
+        );
+        let interfaces = match info {
+            Ok(v) => v.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
+            Err(_) => {
+                gaps.push("interfaces");
+                vec![]
+            }
+        };
+        let groups = groups.unwrap_or_else(|| {
+            gaps.push("groupes d'interfaces");
+            vec![]
+        });
+        if let Some(ip) = ip {
+            target.interfaces = lockout::interfaces_with_address(&interfaces, ip);
+            target.groups = lockout::groups_of(&groups, &target.interfaces);
+            match states {
+                Some(states) => {
+                    let (arrival, clients) = lockout::admin_flows(&states, &interfaces, ip, port);
+                    target.arrival = arrival
+                        .into_iter()
+                        .map(|i| Arrival {
+                            groups: lockout::groups_of(&groups, std::slice::from_ref(&i)),
+                            interface: i,
+                        })
+                        .collect();
+                    target.clients = clients;
+                }
+                None => gaps.push("connexions d'administration (états pf)"),
             }
         }
-        if !target.interfaces.is_empty() {
-            match self.lockout_rows("firewall.group.item").await {
-                Some(groups) => target.groups = lockout::groups_of(&groups, &target.interfaces),
-                None => gaps.push("groupes d'interfaces"),
-            }
-        }
+        target.all_groups =
+            groups.iter().filter_map(|g| g.get("ifname").and_then(Value::as_str)).map(str::to_owned).collect();
+        target.networks = lockout::networks_of(&interfaces);
         let mut read = |rows: Option<Vec<Value>>, what: &'static str| {
             rows.unwrap_or_else(|| {
                 gaps.push(what);
                 vec![]
             })
         };
-        let filter = read(self.lockout_rows("firewall.filter.rule").await, "règles de filtrage");
-        let d_nat = read(self.lockout_rows("firewall.d_nat.rule").await, "port-forwards");
-        let one_to_one = read(self.lockout_rows("firewall.one_to_one.rule").await, "NAT 1:1");
-        let findings = lockout::analyze(&target, &Ruleset { filter: &filter, d_nat: &d_nat, one_to_one: &one_to_one });
+        let filter = read(filter, "règles de filtrage");
+        let d_nat = read(d_nat, "port-forwards");
+        let one_to_one = read(one_to_one, "NAT 1:1");
+        Some(LockoutView { target, filter, d_nat, one_to_one, gaps })
+    }
+
+    /// Avertissement à ajouter à la confirmation d'un apply qui recharge pf (vide si rien n'est suspect).
+    /// `Err(LockoutRefused)` si l'accès à l'API serait **certainement** coupé : rien n'est demandé ni appliqué.
+    pub(super) async fn lockout_guard(&self, spec: &'static KindSpec) -> Result<String, ServiceError> {
+        let Some(view) = self.lockout_view().await else { return Ok(String::new()) };
+        let target = &view.target;
+        let findings = lockout::analyze(
+            target,
+            &Ruleset { filter: &view.filter, d_nat: &view.d_nat, one_to_one: &view.one_to_one },
+        );
         let (certain, possible): (Vec<&Finding>, Vec<&Finding>) =
             findings.iter().partition(|f| f.severity == Severity::Certain);
         let api = sanitize(&format!("{}:{}", target.host, target.port));
         if !certain.is_empty() {
-            return Err(ServiceError::Unexpected(format!(
-                "rechargement du pare-feu refusé par le contrôle anti-lockout : ces règles couperaient l'accès à l'API ({api}) : {}. Rien n'a été appliqué : désactiver ou corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
+            return Err(ServiceError::LockoutRefused(format!(
+                "apply de {} refusé par le contrôle anti-lockout : le rechargement de pf couperait l'accès à l'API ({api}) : {}. Rien n'a été appliqué : corriger ces règles (toggle/update), ou appliquer depuis la console ou la GUI si c'est voulu.",
+                spec.id,
                 listed(&certain)
             )));
         }
         let mut warning = String::new();
         if !possible.is_empty() {
-            let iface = if target.interfaces.is_empty() {
-                " (interface de l'API non déterminée)".to_owned()
+            let arrival: Vec<String> = if target.arrival.is_empty() {
+                target.interfaces.clone()
             } else {
-                format!(" (interface {})", sanitize(&target.interfaces.join(",")))
+                target.arrival.iter().map(|a| a.interface.clone()).collect()
+            };
+            let iface = if arrival.is_empty() {
+                " (interface d'arrivée non déterminée)".to_owned()
+            } else {
+                format!(" (interface {})", sanitize(&arrival.join(",")))
             };
             warning.push_str(&format!(" RISQUE DE PERTE D'ACCÈS À L'API {api}{iface} : {}.", listed(&possible)));
         }
-        if !gaps.is_empty() {
-            warning.push_str(&format!(" Contrôle anti-lockout incomplet (lecture impossible : {}).", gaps.join(", ")));
+        if !view.gaps.is_empty() {
+            warning.push_str(&format!(
+                " Contrôle anti-lockout incomplet (lecture impossible : {}).",
+                view.gaps.join(", ")
+            ));
         }
         Ok(warning)
     }
 
-    /// Contrôle anti-lockout d'un apply. Interactif (`apply`) : le refus et l'avertissement précèdent la question à
-    /// l'humain, les écritures restent en attente. En lot (`transaction`, accord déjà donné, écritures faites) :
-    /// un refus défait les écritures du lot (rollback), un risque possible passe dans les avertissements du compte rendu.
-    pub(super) async fn lockout_checked(
-        &self,
-        spec: &'static KindSpec,
-        interactive: bool,
-        report: &mut ApplyReport,
-    ) -> Result<String, ServiceError> {
-        match self.lockout_guard().await {
-            Ok(warning) if interactive => Ok(warning),
-            Ok(warning) => {
-                if !warning.is_empty() {
-                    report.warnings.push(warning.trim().to_owned());
-                }
-                Ok(String::new())
-            }
-            Err(e) if interactive => Err(e),
-            Err(e) => Err(self.apply_failed(spec, e.to_string(), None, false, std::mem::take(report)).await),
+    /// `alias_util` (effet immédiat sur la table pf) : règles qui citent l'alias et portent sur le trafic
+    /// d'administration. Renvoie le texte à montrer (vide si aucune) et si l'accès à l'API en dépend.
+    pub(super) async fn alias_lockout(&self, alias: &str) -> (String, bool) {
+        let Some(view) = self.lockout_view().await else { return (String::new(), false) };
+        let found = lockout::alias_findings(&view.target, &view.filter, alias);
+        let mut text = String::new();
+        if !found.is_empty() {
+            let refs: Vec<&Finding> = found.iter().collect();
+            text.push_str(&format!(
+                " RISQUE DE PERTE D'ACCÈS À L'API : l'alias {} est cité par des règles du trafic d'administration : {}.",
+                sanitize(alias),
+                listed(&refs)
+            ));
         }
+        if view.gaps.contains(&"règles de filtrage") {
+            text.push_str(" Contrôle anti-lockout incomplet (règles de filtrage illisibles).");
+        }
+        (text, !found.is_empty())
     }
 }

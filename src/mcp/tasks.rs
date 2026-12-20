@@ -5,8 +5,10 @@
 //! `tasks/get` (et reçoit au mieux des `notifications/tasks`), puis lit le résultat final.
 //!
 //! La confirmation humaine se fait **dans** la tâche : statut `input_required` avec une élicitation « confirm »,
-//! réponse par `tasks/update`. Un `tasks/cancel` reçu avant l'accord vaut refus et la tâche finit `cancelled` ;
-//! une fois l'accord donné, l'opération va à son terme (on n'interrompt pas un rechargement à mi-chemin).
+//! réponse par `tasks/update`. Un `tasks/cancel` reçu avant le premier effet (question, ou juste après l'accord)
+//! vaut refus et la tâche finit `cancelled` ; une fois le premier effet produit, l'opération va à son terme (on
+//! n'interrompt pas un rechargement ni un rollback à mi-chemin). L'opération tourne dans sa propre tâche tokio : ni
+//! l'expiration de la tâche MCP (TTL) ni son abandon par le gestionnaire ne l'interrompent en section critique.
 use std::{
     future::Future,
     pin::Pin,
@@ -72,6 +74,14 @@ impl Confirmer for TaskConfirmer {
             Err(_) => Confirmation::Unavailable("pas de réponse de l'utilisateur dans le délai imparti".into()),
         }
     }
+
+    fn is_cancelled(&self) -> bool {
+        let cancelled = self.ctx.is_cancel_requested();
+        if cancelled {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        cancelled
+    }
 }
 
 /// Client sans élicitation : aucune confirmation possible, l'opération est refusée.
@@ -106,7 +116,7 @@ pub fn spawn(
         } else {
             Arc::new(TaskConfirmer { ctx, seq: AtomicUsize::new(0), cancelled: cancelled.clone() })
         };
-        let fut = op(confirmer);
+        let fut = detached(op(confirmer));
         Box::pin(async move {
             let result = fut.await;
             if cancelled.load(Ordering::SeqCst) { Err(TaskExit::Cancelled) } else { Ok(result) }
@@ -114,6 +124,23 @@ pub fn spawn(
     });
     watch(tasks.clone(), peer, task.task_id.clone());
     CreateTaskResult::new(task)
+}
+
+/// Exécute `fut` dans sa propre tâche tokio : si le futur renvoyé est abandonné (TTL de la tâche MCP dépassé,
+/// `sweep_expired` de rmcp), l'opération continue jusqu'à son terme (apply, sonde, rollback) au lieu d'être coupée
+/// entre deux écritures. Son résultat est alors perdu, mais le changeset et le verrou d'écriture restent cohérents.
+fn detached(
+    fut: Pin<Box<dyn Future<Output = CallToolResult> + Send>>,
+) -> impl Future<Output = CallToolResult> + Send + 'static {
+    let handle = tokio::spawn(fut);
+    async move {
+        match handle.await {
+            Ok(result) => result,
+            Err(e) => CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+                "opération interrompue ({e}) : vérifier l'état avec search/get"
+            ))]),
+        }
+    }
 }
 
 /// Notifie (au mieux) chaque changement de statut de la tâche : `notifications/tasks`.
@@ -142,4 +169,28 @@ fn watch(tasks: TaskManager, peer: Peer<RoleServer>, task_id: String) {
             tokio::time::sleep(WATCH_INTERVAL).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// L'abandon du futur de la tâche (TTL) n'interrompt pas l'opération en cours.
+    #[tokio::test]
+    async fn dropping_the_task_future_does_not_abort_the_operation() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fut = detached(Box::pin(async move {
+            let _ = started_tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+            CallToolResult::success(vec![])
+        }));
+        let outer = tokio::spawn(fut);
+        started_rx.await.unwrap();
+        outer.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(done.load(Ordering::SeqCst), "l'opération a été coupée par l'abandon de la tâche");
+    }
 }

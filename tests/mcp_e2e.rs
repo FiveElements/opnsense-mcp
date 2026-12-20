@@ -890,7 +890,9 @@ async fn mrtr_approval_does_not_carry_over_to_other_values() {
     let message = |r: &InputRequiredResult| {
         serde_json::to_value(&r.input_requests.as_ref().unwrap()["confirm"]).unwrap()["params"]["message"].clone()
     };
-    assert_eq!(message(&first), message(&second), "le message ne cite que les champs");
+    // Le message cite les valeurs (avant → après) : un accord donné pour « A » ne vaut pas pour « B ».
+    assert_ne!(message(&first), message(&second), "le message cite les valeurs");
+    assert!(message(&first).as_str().unwrap().contains("«lan» → «A»"), "{}", message(&first));
     let state = first.request_state.unwrap();
     let swapped = update("B").with_input_responses(accept(true)).with_request_state(state.clone());
     input_required(client.call_tool_once(swapped).await.unwrap());

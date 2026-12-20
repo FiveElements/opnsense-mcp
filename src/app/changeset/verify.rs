@@ -103,9 +103,15 @@ pub(crate) async fn verify_toggle(
         Err(v) => return v,
     };
     let before = item::flatten_with(preimage, &|f| spec.separator(f));
-    // Toggle inversé (firewall/d_nat) : l'état est porté par « disabled » (1 = désactivé).
-    let inverted = spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Inverted);
-    let field = if inverted { "disabled" } else { "enabled" };
+    // Toggle inversé (firewall/d_nat) : l'état est porté par « disabled » (1 = désactivé). Certains modèles en mode
+    // Target portent aussi l'état dans « disabled » (passerelles : toggleGateway inverse en interne).
+    let inverted_mode =
+        spec.crud.as_ref().and_then(|c| c.toggle.as_ref()).is_some_and(|t| t.mode == ToggleMode::Inverted);
+    let (field, inverted) = match (inverted_mode, now.get("enabled").is_some(), now.get("disabled").is_some()) {
+        (true, _, _) => ("disabled", true),
+        (false, false, true) => ("disabled", true),
+        _ => ("enabled", false),
+    };
     let (Some(now), Some(before)) = (now.get(field), before.get(field)) else {
         return Verified::Unknown(format!("champ {field} absent"));
     };
@@ -126,8 +132,10 @@ pub(crate) async fn verify_delete(api: &dyn OpnsenseApi, spec: &'static KindSpec
     }
 }
 
-/// `add_*` : pas d'uuid connu. Compare la collection relue aux uuid connus avant l'écriture ; plusieurs
-/// nouveaux objets sont départagés par les champs envoyés présents dans les lignes de recherche.
+/// `add_*` : pas d'uuid connu. Compare la collection relue aux uuid connus juste avant l'écriture ; un nouvel objet
+/// n'est pris pour le nôtre que si les champs envoyés présents dans sa ligne de recherche ont nos valeurs (au moins
+/// un champ comparable) : un objet ajouté au même moment par un tiers (GUI) n'est jamais adopté, donc jamais supprimé
+/// par un rollback.
 pub(crate) async fn verify_create(
     api: &dyn OpnsenseApi,
     spec: &'static KindSpec,
@@ -141,20 +149,25 @@ pub(crate) async fn verify_create(
     let fresh: Vec<&Value> =
         rows.iter().filter(|r| r.get("uuid").and_then(Value::as_str).is_some_and(|u| !known.contains(u))).collect();
     let uuid_of = |r: &Value| r.get("uuid").and_then(Value::as_str).map(str::to_owned);
-    match fresh.as_slice() {
-        [] => Verified::NotApplied,
+    let mut leaves = Vec::new();
+    item::leaves(sent, "", &mut leaves);
+    let ours = |r: &Value| {
+        let flat = item::flatten_with(r, &|f| spec.separator(f));
+        let comparable: Vec<&(String, &Value)> =
+            leaves.iter().filter(|(k, _)| item::field(&flat, k).is_some()).collect();
+        !comparable.is_empty()
+            && comparable.iter().all(|(k, v)| same(item::field(&flat, k), Some(v), spec.separator(k)))
+    };
+    if fresh.is_empty() {
+        return Verified::NotApplied;
+    }
+    let matching: Vec<&&Value> = fresh.iter().filter(|r| ours(r)).collect();
+    match matching.as_slice() {
         [one] => Verified::Applied(uuid_of(one)),
-        many => {
-            let matching: Vec<&&Value> = many
-                .iter()
-                .filter(|r| {
-                    sent.iter().all(|(k, v)| r.get(k).is_none_or(|rv| same(Some(rv), Some(v), spec.separator(k))))
-                })
-                .collect();
-            match matching.as_slice() {
-                [one] => Verified::Applied(uuid_of(one)),
-                _ => Verified::Unknown(format!("{} nouveaux objets, impossible d'identifier le nôtre", many.len())),
-            }
-        }
+        [] => Verified::Unknown(format!(
+            "{} nouvel(aux) objet(s) dont aucun ne porte les valeurs envoyées (ajout d'un tiers ?)",
+            fresh.len()
+        )),
+        many => Verified::Unknown(format!("{} nouveaux objets, impossible d'identifier le nôtre", many.len())),
     }
 }

@@ -294,6 +294,17 @@ impl KindSpec {
         }
     }
 
+    /// L'application recharge tout le filtre pf (`filter reload`) : règles et NAT en attente compris, avec le
+    /// risque de coupure du pare-feu. Vrai pour `firewall/*/apply` et pour les reconfigure listés dans
+    /// [`overrides::RELOADS_FILTER_APPLY`] (vérifiés dans le source d'OPNsense 26.7.11).
+    pub fn reloads_filter(&self) -> bool {
+        match &self.apply {
+            Apply::FirewallReload => true,
+            Apply::Reconfigure(e) => overrides::RELOADS_FILTER_APPLY.contains(&e.to_string().as_str()),
+            Apply::None => false,
+        }
+    }
+
     /// Séparateur de liste du champ `field` (virgule par défaut).
     pub fn separator(&self, field: &str) -> &str {
         self.list_separators.iter().find(|(f, _)| f == field).map_or(",", |(_, s)| s.as_str())
@@ -444,6 +455,8 @@ impl KindSpec {
             Apply::None => Risk::Low,
             Apply::FirewallReload => Risk::Critical,
             Apply::Reconfigure(_) if CRITICAL_APPLY_MODULES.contains(&self.module.as_str()) => Risk::Critical,
+            // dnsmasq, portail captif, Tor… : leur reconfigure recharge aussi pf.
+            Apply::Reconfigure(_) if self.reloads_filter() => Risk::Critical,
             Apply::Reconfigure(_) => Risk::Normal,
         };
         self.apply_needs_confirmation = self.apply != Apply::None;
@@ -825,6 +838,26 @@ mod tests {
                     spec.id
                 );
             }
+        }
+    }
+
+    /// Applies qui rechargent pf (vérifié dans le source d'OPNsense 26.7.11) : critiques, contrôle anti-lockout.
+    #[test]
+    fn filter_reloading_applies_are_marked_and_critical() {
+        for k in ["firewall.rule", "firewall.alias", "firewall.group.item", "dnsmasq.host", "wireguard.client"] {
+            let s = KindId::of(k).spec();
+            assert!(s.reloads_filter(), "{k}");
+            assert_eq!(s.apply_risk, Risk::Critical, "{k}");
+        }
+        for k in ["kea.reservation", "unbound.host_override"] {
+            assert!(!KindId::of(k).spec().reloads_filter(), "{k}");
+        }
+        // proxy : invokeFirewallReload non surchargé dans 26.7.11
+        if let Some(p) = KindId::all().find(|k| k.spec().apply_label() == "proxy/service/reconfigure") {
+            assert!(!p.spec().reloads_filter());
+        }
+        for e in overrides::RELOADS_FILTER_APPLY {
+            assert_eq!(e.split('/').count(), 3, "{e}");
         }
     }
 }

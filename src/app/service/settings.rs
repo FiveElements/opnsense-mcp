@@ -123,7 +123,7 @@ impl OpnsenseService {
             self.ensure_writable(spec)?;
         }
         // Verrou avant la lecture : le diff confirmé et la pre-image sont ceux de l'état écrit.
-        let _guard = if dry_run { None } else { Some(self.write_lock.lock().await) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
         let model = self.settings_model(spec).await?;
         let (fields, collections) = split_settings(&model, &|f| spec.separator(f));
         let mut leaves = Vec::new();
@@ -163,21 +163,14 @@ impl OpnsenseService {
                 ..base
             });
         }
-        let detail: Vec<String> = base
-            .changes
-            .iter()
-            .map(|c| {
-                format!(
-                    "{} : {} → {}",
-                    sanitize(&c.field),
-                    sanitize(c.before.as_deref().unwrap_or("(vide)")),
-                    sanitize(&c.after)
-                )
-            })
-            .collect();
         self.require_confirmation(
             confirmer,
-            &format!("Modifier les réglages {} ? {}.{}", spec.id, detail.join(" ; "), Self::write_warning(spec)),
+            &format!(
+                "Modifier les réglages {} ? {}.{}",
+                spec.id,
+                super::changes_line(&base.changes),
+                Self::write_warning(spec)
+            ),
         )
         .await?;
         // Pre-image : valeurs d'avant des seuls champs envoyés (un rollback ne réécrit rien d'autre).
@@ -194,6 +187,7 @@ impl OpnsenseService {
             enabled: None,
             preimage: Some(Value::Object(preimage)),
             cascade: vec![],
+            shown: format!("modifier {} : {}", spec.id, super::changes_line(&base.changes)),
         };
         let (backup, reference) = self.pre_write(spec).await?;
         let done = self.commit(op).await?;

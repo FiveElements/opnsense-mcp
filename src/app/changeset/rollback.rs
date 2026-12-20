@@ -1,9 +1,20 @@
-//! Rejeu des pre-images en ordre inverse : suppression des objets créés, restauration de l'ancienne valeur,
-//! recréation des objets supprimés (nouvel uuid attribué par OPNsense). Aucun `apply` n'est lancé : les
-//! écritures défaites n'avaient pas été chargées.
+//! Rejeu des pre-images : suppression des objets créés, restauration de l'ancienne valeur, recréation des objets
+//! supprimés (nouvel uuid attribué par OPNsense). Aucun `apply` n'est lancé ici : les écritures défaites n'avaient pas
+//! été chargées (la relance d'un service arrêté par un apply refusé relève de l'appelant).
+//!
+//! Les mutations sont d'abord **regroupées par objet** ([`plan`]) : c'est l'effet net qui est défait, pas chaque
+//! écriture. Un objet créé puis supprimé n'appelle aucune action ; un objet modifié puis supprimé est recréé avec sa
+//! **première** pre-image ; plusieurs modifications d'un même objet restaurent la première pre-image. Un groupe dont
+//! le rollback échoue laisse une mutation **résiduelle** qui décrit l'état réel (ex. parent déjà recréé, objets
+//! rattachés restant à recréer) : un nouveau rollback reprend là où le précédent s'est arrêté, sans doublon.
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
-use super::{CascadeChild, Mutation, RollbackStatus, RollbackStep, WriteAction, verify::fetch_raw};
+use super::{
+    CascadeChild, Mutation, Preimage, RollbackStatus, RollbackStep, WriteAction,
+    verify::{Verified, fetch_raw, verify_toggle, verify_update},
+};
 use crate::{
     domain::{
         item,
@@ -13,26 +24,46 @@ use crate::{
     opnsense::{ApiError, ApiPath, OpnsenseApi},
 };
 
-/// Défait `mutations` de la dernière à la première ; renvoie un pas par mutation, dans l'ordre d'origine.
-pub(crate) async fn rollback_all(
-    api: &dyn OpnsenseApi,
-    redactor: &Redactor,
-    mutations: &[Mutation],
-) -> Vec<RollbackStep> {
-    let mut steps = Vec::with_capacity(mutations.len());
-    for m in mutations.iter().rev() {
-        steps.push(rollback_one(api, redactor, m).await);
+/// Groupes de mutations (indices, ordre chronologique) portant sur un même objet, du dernier touché au premier :
+/// ordre de rejeu. Une création d'uuid inconnu forme un groupe à elle seule.
+pub(crate) fn plan(mutations: &[Mutation]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut by_object: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (i, m) in mutations.iter().enumerate() {
+        match &m.uuid {
+            Some(u) => {
+                let key = (m.spec.id.as_str(), u.as_str());
+                match by_object.get(&key) {
+                    Some(&g) => groups[g].push(i),
+                    None => {
+                        by_object.insert(key, groups.len());
+                        groups.push(vec![i]);
+                    }
+                }
+            }
+            None => groups.push(vec![i]),
+        }
     }
-    steps.reverse();
-    steps
+    groups.sort_by_key(|g| std::cmp::Reverse(g.last().copied().unwrap_or_default()));
+    groups
 }
 
-fn ok(detail: Option<String>, new_uuid: Option<String>) -> RollbackStep {
-    RollbackStep { status: RollbackStatus::RolledBack, detail, new_uuid }
+/// Issue du rollback d'un groupe : un pas (reporté sur chacune de ses mutations) et les mutations qui restent à
+/// défaire (vide si tout est défait).
+pub(crate) struct Undo {
+    pub step: RollbackStep,
+    pub residual: Vec<Mutation>,
 }
 
-fn failed(detail: String) -> RollbackStep {
-    RollbackStep { status: RollbackStatus::RollbackFailed, detail: Some(detail), new_uuid: None }
+fn ok(detail: Option<String>, new_uuid: Option<String>) -> Undo {
+    Undo { step: RollbackStep { status: RollbackStatus::RolledBack, detail, new_uuid }, residual: vec![] }
+}
+
+fn failed(detail: String, residual: Vec<Mutation>) -> Undo {
+    Undo {
+        step: RollbackStep { status: RollbackStatus::RollbackFailed, detail: Some(detail), new_uuid: None },
+        residual,
+    }
 }
 
 fn path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ApiError> {
@@ -53,76 +84,188 @@ fn write_body(spec: &'static KindSpec, preimage: &Value, overrides: &[(&str, &st
     json!({ key: flat })
 }
 
-async fn rollback_one(api: &dyn OpnsenseApi, redactor: &Redactor, m: &Mutation) -> RollbackStep {
-    let err = |what: &str, e: ApiError| {
+/// Pre-image à restaurer d'un objet modifié plusieurs fois : la première (objet complet) ; pour un kind « settings »
+/// (pre-images partielles, champs modifiés seulement), la plus ancienne valeur de chaque champ.
+fn first_preimage(group: &[&Mutation]) -> Option<Value> {
+    let spec = group.first()?.spec;
+    if !spec.singleton {
+        return group.iter().find_map(|m| m.preimage.as_ref().map(|p| p.value().clone()));
+    }
+    let mut merged: Map<String, Value> = Map::new();
+    for m in group {
+        if let Some(Value::Object(pre)) = m.preimage.as_ref().map(Preimage::value) {
+            let mut leaves = Vec::new();
+            item::leaves(pre, "", &mut leaves);
+            for (k, v) in leaves {
+                merged.entry(k).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    item::normalize_patch(&merged, &|f| spec.separator(f)).ok().map(Value::Object)
+}
+
+/// Défait l'effet net d'un groupe de mutations sur un même objet (ordre chronologique).
+pub(crate) async fn undo_group(api: &dyn OpnsenseApi, redactor: &Redactor, group: &[&Mutation]) -> Undo {
+    let keep = || group.iter().map(|m| (*m).clone()).collect::<Vec<_>>();
+    let err = |what: &str, e: ApiError, residual: Vec<Mutation>| {
         let unknown = if e.is_indeterminate() { " (issue inconnue)" } else { "" };
-        failed(format!("{what} : {}{unknown}", redactor.redact_error(e)))
+        failed(format!("{what} : {}{unknown}", redactor.redact_error(e)), residual)
     };
-    match (m.action, &m.uuid, &m.preimage) {
-        (WriteAction::Create, None, _) => {
-            failed("création d'issue inconnue, uuid introuvable : vérifier la collection et supprimer à la main".into())
+    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+        return ok(None, None);
+    };
+    let spec = first.spec;
+    let Some(uuid) = first.uuid.clone() else {
+        return failed(
+            "création d'issue inconnue, uuid introuvable : vérifier la collection et supprimer à la main".into(),
+            keep(),
+        );
+    };
+    let all_certain = group.iter().all(|m| m.certain);
+    match first.action {
+        WriteAction::Create => {
+            if last.action == WriteAction::Delete && all_certain {
+                return ok(Some("créé puis supprimé par nous : rien à défaire".into()), None);
+            }
+            delete_created(api, spec, &uuid, keep(), &err).await
         }
-        (WriteAction::Create, Some(uuid), _) => {
-            let p = match path(m.spec, CrudVerb::Del).and_then(|p| p.arg(uuid)) {
-                Ok(p) => p,
-                Err(e) => return err("suppression de l'objet créé", e),
+        WriteAction::Update | WriteAction::Toggle => {
+            let Some(pre) = first_preimage(group) else {
+                return failed("pre-image absente : rien à rejouer".into(), keep());
             };
-            match api.post(&p, None).await {
-                Ok(resp) if resp.get("result").and_then(Value::as_str) == Some("not found") => {
-                    ok(Some("objet créé déjà absent".into()), None)
+            if last.action == WriteAction::Delete {
+                // Supprimé (avec certitude, ou encore absent) : recréé depuis l'état d'avant la première modification.
+                let still_there = !last.certain && matches!(fetch_raw(api, spec, &uuid).await, Ok(Some(_)));
+                if !still_there {
+                    return recreate(api, redactor, spec, &uuid, &pre, last, keep()).await;
                 }
-                Ok(_) => ok(None, None),
-                Err(e) => err("suppression de l'objet créé", e),
+            } else if let Some(why) = changed_since(api, spec, &uuid, last).await {
+                return failed(format!("non restauré : {why}"), keep());
             }
-        }
-        (WriteAction::Update | WriteAction::Toggle, Some(uuid), Some(pre)) => {
-            // Kind « settings » : set sans argument, pre-image limitée aux champs modifiés.
-            let p = match path(m.spec, CrudVerb::Set).and_then(|p| if m.spec.singleton { Ok(p) } else { p.arg(uuid) }) {
+            let p = match path(spec, CrudVerb::Set).and_then(|p| if spec.singleton { Ok(p) } else { p.arg(&uuid) }) {
                 Ok(p) => p,
-                Err(e) => return err("restauration", e),
+                Err(e) => return err("restauration", e, keep()),
             };
-            match api.post(&p, Some(&write_body(m.spec, pre.value(), &[]))).await {
+            match api.post(&p, Some(&write_body(spec, &pre, &[]))).await {
                 Ok(_) => ok(None, None),
-                Err(e) => err("restauration de l'ancienne valeur", e),
+                Err(e) => err("restauration de l'ancienne valeur", e, keep()),
             }
         }
-        (WriteAction::Delete, Some(uuid), Some(pre)) => {
-            if !m.certain && matches!(fetch_raw(api, m.spec, uuid).await, Ok(Some(_))) {
+        WriteAction::Delete => {
+            let Some(pre) = first.preimage.as_ref().map(|p| p.value().clone()) else {
+                return failed("pre-image absente : rien à rejouer".into(), keep());
+            };
+            if first.recreated.is_none() && !first.certain && matches!(fetch_raw(api, spec, &uuid).await, Ok(Some(_))) {
                 return ok(Some("objet jamais supprimé".into()), None);
             }
-            let p = match path(m.spec, CrudVerb::Add) {
-                Ok(p) => p,
-                Err(e) => return err("recréation", e),
-            };
-            let new_uuid = match api.post(&p, Some(&write_body(m.spec, pre.value(), &[]))).await {
-                Ok(resp) => resp.get("uuid").and_then(Value::as_str).map(str::to_owned),
-                Err(e) => return err("recréation de l'objet supprimé", e),
-            };
-            let Some(new_uuid) = new_uuid else {
-                return failed("objet recréé mais uuid non renvoyé".into());
-            };
-            let failures = readd_children(api, redactor, &m.cascade, &new_uuid).await;
-            if failures.is_empty() {
-                ok(Some(format!("recréé avec un nouvel uuid (ancien : {uuid})")), Some(new_uuid))
-            } else {
-                RollbackStep {
-                    status: RollbackStatus::RollbackFailed,
-                    detail: Some(format!("objet recréé, mais : {}", failures.join(" ; "))),
-                    new_uuid: Some(new_uuid),
-                }
-            }
+            recreate(api, redactor, spec, &uuid, &pre, first, keep()).await
         }
-        _ => failed("pre-image absente : rien à rejouer".into()),
     }
 }
 
+/// Un tiers a-t-il modifié l'objet depuis notre dernière écriture ? `Some(raison)` : ne pas l'écraser.
+async fn changed_since(api: &dyn OpnsenseApi, spec: &'static KindSpec, uuid: &str, last: &Mutation) -> Option<String> {
+    let pre = last.preimage.as_ref().map(Preimage::value)?;
+    let verified = match last.action {
+        WriteAction::Update => {
+            let Some(Value::Object(sent)) = last.sent.as_ref().map(Preimage::value) else { return None };
+            verify_update(api, spec, uuid, sent, pre).await
+        }
+        WriteAction::Toggle => verify_toggle(api, spec, uuid, last.enabled, pre).await,
+        _ => return None,
+    };
+    match verified {
+        // Nos valeurs sont en place (ou l'écriture n'a pas eu lieu) : restaurer ne perd rien.
+        Verified::Applied(_) | Verified::NotApplied => None,
+        Verified::Unknown(detail) => Some(format!(
+            "l'objet a changé depuis notre écriture (modification d'un tiers ?) : {detail} ; vérifier et corriger à la main"
+        )),
+    }
+}
+
+async fn delete_created(
+    api: &dyn OpnsenseApi,
+    spec: &'static KindSpec,
+    uuid: &str,
+    keep: Vec<Mutation>,
+    err: &impl Fn(&str, ApiError, Vec<Mutation>) -> Undo,
+) -> Undo {
+    let p = match path(spec, CrudVerb::Del).and_then(|p| p.arg(uuid)) {
+        Ok(p) => p,
+        Err(e) => return err("suppression de l'objet créé", e, keep),
+    };
+    match api.post(&p, None).await {
+        Ok(resp) if resp.get("result").and_then(Value::as_str) == Some("not found") => {
+            ok(Some("objet créé déjà absent".into()), None)
+        }
+        Ok(_) => ok(None, None),
+        Err(e) => err("suppression de l'objet créé", e, keep),
+    }
+}
+
+/// Recrée un objet supprimé (sauf s'il l'a déjà été : `recreated`) puis ses objets rattachés. En cas d'échec
+/// partiel, la mutation résiduelle porte le nouvel uuid et les seuls objets rattachés restant à recréer.
+async fn recreate(
+    api: &dyn OpnsenseApi,
+    redactor: &Redactor,
+    spec: &'static KindSpec,
+    old_uuid: &str,
+    pre: &Value,
+    delete: &Mutation,
+    keep: Vec<Mutation>,
+) -> Undo {
+    let new_uuid = match &delete.recreated {
+        Some(n) => n.clone(),
+        None => {
+            let p = match path(spec, CrudVerb::Add) {
+                Ok(p) => p,
+                Err(e) => return failed(format!("recréation : {}", redactor.redact_error(e)), keep),
+            };
+            match api.post(&p, Some(&write_body(spec, pre, &[]))).await {
+                Ok(resp) => match resp.get("uuid").and_then(Value::as_str) {
+                    Some(u) => u.to_owned(),
+                    None => return failed("objet recréé mais uuid non renvoyé".into(), keep),
+                },
+                Err(e) => {
+                    let unknown = if e.is_indeterminate() { " (issue inconnue)" } else { "" };
+                    return failed(
+                        format!("recréation de l'objet supprimé : {}{unknown}", redactor.redact_error(e)),
+                        keep,
+                    );
+                }
+            }
+        }
+    };
+    let (failures, remaining) = readd_children(api, redactor, &delete.cascade, &new_uuid).await;
+    if failures.is_empty() {
+        return ok(Some(format!("recréé avec un nouvel uuid (ancien : {old_uuid})")), Some(new_uuid));
+    }
+    let mut residual = delete.clone();
+    residual.action = WriteAction::Delete;
+    residual.uuid = Some(old_uuid.to_owned());
+    residual.preimage = Some(Preimage::new(pre.clone()));
+    residual.certain = true;
+    residual.recreated = Some(new_uuid.clone());
+    residual.cascade = remaining;
+    Undo {
+        step: RollbackStep {
+            status: RollbackStatus::RollbackFailed,
+            detail: Some(format!("objet recréé, mais : {}", failures.join(" ; "))),
+            new_uuid: Some(new_uuid),
+        },
+        residual: vec![residual],
+    }
+}
+
+/// Recrée les objets rattachés ; renvoie les échecs et les objets restant à recréer.
 async fn readd_children(
     api: &dyn OpnsenseApi,
     redactor: &Redactor,
     children: &[CascadeChild],
     parent: &str,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<CascadeChild>) {
     let mut failures = Vec::new();
+    let mut remaining = Vec::new();
     for c in children {
         let result = match path(c.spec, CrudVerb::Add) {
             Ok(p) => api.post(&p, Some(&write_body(c.spec, c.preimage.value(), &[(c.parent_field, parent)]))).await,
@@ -130,7 +273,30 @@ async fn readd_children(
         };
         if let Err(e) = result {
             failures.push(format!("{} {} non recréé ({})", c.spec.id, c.uuid, redactor.redact_error(e)));
+            remaining.push(c.clone());
         }
     }
-    failures
+    (failures, remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::kinds::KindId;
+
+    fn m(action: WriteAction, uuid: &str) -> Mutation {
+        Mutation::new(KindId::of("kea.reservation").spec(), action, Some(uuid.into()), true)
+    }
+
+    #[test]
+    fn mutations_are_grouped_per_object_last_touched_first() {
+        let ms = vec![
+            m(WriteAction::Create, "a"),
+            m(WriteAction::Update, "b"),
+            m(WriteAction::Delete, "a"),
+            Mutation::new(KindId::of("kea.reservation").spec(), WriteAction::Create, None, false),
+            m(WriteAction::Delete, "b"),
+        ];
+        assert_eq!(plan(&ms), vec![vec![1, 4], vec![3], vec![0, 2]]);
+    }
 }

@@ -61,6 +61,26 @@ pub enum ServiceError {
         "{kind} : le module « {module} » ne répond pas (HTTP 404) — plugin {package} non installé ? L'installer depuis System > Firmware > Plugins, ou ne pas utiliser ce type"
     )]
     ModuleMissing { kind: &'static str, module: &'static str, package: String },
+    /// Échec d'un appel à l'API sur un chemin donné (lectures génériques, actions, services) ; erreur déjà masquée.
+    #[error("{path} : {source}")]
+    ApiAt { path: String, source: ApiError },
+    /// Apply refusé avant toute écriture : il couperait certainement l'accès à l'API (contrôle anti-lockout).
+    #[error("{0}")]
+    LockoutRefused(String),
+    /// L'objet a changé entre la question posée à l'humain et l'écriture : rien n'est écrit.
+    #[error(
+        "{kind} {uuid} a changé pendant la confirmation ({detail}) : rien n'a été modifié, relancer pour confirmer le nouvel état"
+    )]
+    ConcurrentModification { kind: &'static str, uuid: String, detail: String },
+    /// Service dont l'arrêt ou le redémarrage peut couper l'administration ou la journalisation.
+    #[error("{0}")]
+    ProtectedService(String),
+    /// Une autre écriture tient le verrou d'écriture (confirmation en attente…) au-delà du délai d'attente.
+    #[error("une autre écriture est en cours (confirmation en attente ?) : rien n'a été modifié, relancer plus tard")]
+    Busy,
+    /// La requête MCP a été annulée avant tout effet.
+    #[error("requête annulée par le client avant toute modification")]
+    Cancelled,
     #[error("{0}")]
     Unexpected(String),
 }
@@ -82,11 +102,45 @@ fn merge_report(v: &mut Value, report: &ApplyReport) {
 }
 
 impl ServiceError {
+    /// Code stable de l'erreur (champ `code` des réponses d'erreur).
+    pub fn code(&self) -> &'static str {
+        match self {
+            ServiceError::Api(_) | ServiceError::ApiAt { .. } => "api_error",
+            ServiceError::Backup(_) => "backup_failed",
+            ServiceError::WritesDisabled => "writes_disabled",
+            ServiceError::ReadOnlyKind(_) => "read_only_kind",
+            ServiceError::NotFound { .. } => "not_found",
+            ServiceError::Declined => "declined",
+            ServiceError::ConfirmationUnavailable(_) => "confirmation_unavailable",
+            ServiceError::ConfirmationPending => "confirmation_pending",
+            ServiceError::InvalidInput(_) => "invalid_input",
+            ServiceError::IncompleteListing { .. } => "incomplete_listing",
+            ServiceError::Stale { .. } => "refused_stale",
+            ServiceError::Indeterminate { .. } => "indeterminate",
+            ServiceError::NotApplied { .. } => "not_applied",
+            ServiceError::ApplyFailed { .. } => "apply_failed",
+            ServiceError::ModuleMissing { .. } => "module_missing",
+            ServiceError::LockoutRefused(_) => "lockout_refused",
+            ServiceError::ConcurrentModification { .. } => "concurrent_modification",
+            ServiceError::ProtectedService(_) => "protected_service",
+            ServiceError::Busy => "busy",
+            ServiceError::Cancelled => "cancelled",
+            ServiceError::Unexpected(_) => "unexpected",
+        }
+    }
+
     /// Échec d'une lecture (search, get, api_get…) : jamais `indeterminate`, drapeau réservé aux écritures dont la
     /// réponse est perdue. Une lecture qui échoue est un échec simple, sans effet, qu'on peut relancer.
     pub fn to_read_json(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_read_json(),
+            ServiceError::ApiAt { path, source } => {
+                let mut v = source.to_read_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("path".into(), json!(path));
+                }
+                v
+            }
             other => {
                 let mut v = other.to_json();
                 if let Some(o) = v.as_object_mut() {
@@ -100,6 +154,14 @@ impl ServiceError {
     pub fn to_json(&self) -> Value {
         match self {
             ServiceError::Api(api) => api.to_json(),
+            ServiceError::ApiAt { path, source } => {
+                let mut v = source.to_json();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("path".into(), json!(path));
+                    o.insert("error".into(), json!(self.to_string()));
+                }
+                v
+            }
             ServiceError::ApplyFailed { api, reference, state, report, .. } => {
                 let mut v =
                     json!({ "error": self.to_string(), "status": state.as_str(), "reference_backup": reference });
@@ -119,7 +181,7 @@ impl ServiceError {
             ServiceError::Indeterminate { .. } => {
                 json!({ "error": self.to_string(), "status": ChangesetState::Indeterminate.as_str(), "indeterminate": true })
             }
-            other => json!({ "error": other.to_string() }),
+            other => json!({ "error": other.to_string(), "code": other.code() }),
         }
     }
 }

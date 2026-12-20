@@ -288,6 +288,7 @@ async fn port_forward_toggle_is_inverted() {
         .on(&format!("firewall/d_nat/toggle_rule/{UUID}/0"), json!({"result": "Enabled"}));
     let (svc, api, _) = service(api);
     svc.toggle(kind, UUID, Some(false), &yes()).await.unwrap();
+    api.set(&format!("firewall/d_nat/get_rule/{UUID}"), json!({"rule": {"disabled": "1", "descr": "web"}}));
     svc.toggle(kind, UUID, Some(true), &yes()).await.unwrap();
     let toggles: Vec<String> = api.paths().into_iter().filter(|p| p.contains("toggle_rule")).collect();
     assert_eq!(
@@ -339,8 +340,15 @@ async fn port_forward_pass_option_is_not_a_secret() {
 
 // ---------- anti-lockout ----------
 
-/// OPNsense joint sur 192.168.1.1:443 (interface lan), avec les règles données.
+/// OPNsense joint sur 192.168.1.1:443 (interface lan), avec les règles données, suivies comme sur une vraie
+/// instance d'une règle « pass » du LAN et de la règle automatique de refus par défaut.
 fn lockout_api(filter: Vec<Value>, d_nat: Vec<Value>) -> FakeApi {
+    let mut filter = filter;
+    filter.push(json!({"uuid": "allow-lan", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan",
+        "direction": "in", "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "sequence": "1000",
+        "description": "Default allow LAN to any rule"}));
+    filter.push(json!({"uuid": "auto-deny", "is_automatic": true, "action": "block", "quick": "0", "interface": "",
+        "direction": "in", "description": "Default deny / state violation rule"}));
     FakeApi::new()
         .at("192.168.1.1", 443)
         .on(
@@ -354,6 +362,7 @@ fn lockout_api(filter: Vec<Value>, d_nat: Vec<Value>) -> FakeApi {
         .on("firewall/filter/search_rule", json!({"rows": filter, "total": filter.len()}))
         .on("firewall/d_nat/search_rule", json!({"rows": d_nat, "total": d_nat.len()}))
         .on("firewall/one_to_one/search_rule", json!({"rows": [], "total": 0}))
+        .on("diagnostics/firewall/query_states", json!({"rows": [], "total": 0}))
         .on("firewall/filter/apply", json!({"status": "OK"}))
         .on("firewall/alias/reconfigure", json!({"status": "ok"}))
 }
@@ -514,10 +523,10 @@ async fn rule_log_toggle_and_reorder_use_post() {
     );
 }
 
-/// Lot transactionnel du pare-feu (faux à état) : le contrôle anti-lockout a lieu après les écritures du lot,
-/// avant le rechargement ; un refus défait le lot (rollback) sans rien recharger.
+/// Pare-feu à état : une règle créée qui couperait l'API fait refuser l'apply (lockout_refused) avant toute
+/// question ; rien n'est rechargé, l'écriture reste en attente (corrigeable par toggle/update ou rollback_pending).
 #[tokio::test]
-async fn batch_cutting_the_api_is_rolled_back_before_reload() {
+async fn created_rule_cutting_the_api_refuses_the_reload() {
     let rule = KindId::of("firewall.rule").spec();
     let api = ModelApi::new()
         .at("192.168.1.1", 443)
@@ -536,10 +545,116 @@ async fn batch_cutting_the_api_is_rolled_back_before_reload() {
         OpnsenseService::new(api.clone(), backups.clone(), ServicePolicy { allow_writes: true, redact_pubkeys: false });
     let mut item = block_admin("lan", "(self)").as_object().unwrap().clone();
     item.remove("uuid");
-    let ops = vec![BatchOp::Create { kind: KindId::of("firewall.rule"), item }];
-    let err = svc.transaction(ops, &yes(), &NoProgress).await.unwrap_err();
-    assert!(err.to_string().contains("anti-lockout"), "{err}");
-    assert!(api.rows(rule).is_empty(), "règle créée par le lot défaite");
+    let confirm = yes();
+    svc.create(KindId::of("firewall.rule"), item, false, &confirm).await.unwrap();
+    assert_eq!(confirm.asked().len(), 1, "création d'une règle de filtrage confirmée");
+    let human = yes();
+    let err = svc.apply(KindId::of("firewall.rule"), &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert_eq!(err.to_json()["code"], "lockout_refused");
+    assert!(human.asked().is_empty(), "refus avant toute question");
     assert!(!api.posts().iter().any(|p| p == "firewall/filter/apply"), "rien n'est rechargé");
+    assert_eq!(api.rows(rule).len(), 1, "l'écriture reste en attente");
+    svc.rollback_pending(KindId::of("firewall.rule"), &yes()).await.unwrap();
+    assert!(api.rows(rule).is_empty());
     assert!(backups.pinned.lock().unwrap().is_empty(), "changeset fermé");
+}
+
+/// Un apply qui recharge pf (dnsmasq : invokeFirewallReload) passe par le contrôle anti-lockout, refuse s'il
+/// couperait l'API, et sinon montre puis charge les écritures du pare-feu en attente (loaded_targets).
+#[tokio::test]
+async fn filter_reloading_apply_of_another_module_gets_the_firewall_treatment() {
+    let (svc, api, _) = service(
+        lockout_api(vec![block_admin("lan", "(self)")], vec![])
+            .on("dnsmasq/service/reconfigure", json!({"status": "ok"})),
+    );
+    let human = yes();
+    let err = svc.apply(KindId::of("dnsmasq.host"), &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    assert!(human.asked().is_empty() && !api.paths().iter().any(|p| p.contains("reconfigure")));
+
+    let rule = KindId::of("firewall.rule").spec();
+    let model = ModelApi::new()
+        .at("192.168.1.1", 443)
+        .collection(rule)
+        .collection(KindId::of("firewall.group.item").spec())
+        .collection(KindId::of("firewall.d_nat").spec())
+        .collection(KindId::of("firewall.one_to_one").spec())
+        .on(
+            "interfaces/overview/interfaces_info",
+            json!({"rows": [{"identifier": "lan", "addr4": "192.168.1.1/24"}], "total": 1}),
+        )
+        .on("dnsmasq/service/reconfigure", json!({"status": "ok"}))
+        .on("core/system/status", json!({"status": "ok"}))
+        .on("firewall/filter/apply", json!({"status": "OK"}));
+    let model = Arc::new(model);
+    let svc = OpnsenseService::new(
+        model.clone(),
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let pass = json!({"enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+        "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "description": "autorise lan"});
+    svc.create(KindId::of("firewall.rule"), pass.as_object().unwrap().clone(), false, &yes()).await.unwrap();
+    let human = yes();
+    let out = svc.apply(KindId::of("dnsmasq.host"), &human).await.unwrap();
+    let asked = human.asked()[0].clone();
+    assert!(asked.contains("OPÉRATION CRITIQUE") && asked.contains("pare-feu"), "{asked}");
+    assert!(asked.contains("[firewall/filter/apply] créer firewall.filter.rule"), "{asked}");
+    assert_eq!(out.report.loaded_targets.len(), 1);
+    assert_eq!(out.report.loaded_targets[0].target, "firewall/filter/apply");
+    assert!(out.detail.contains("API toujours joignable"), "{}", out.detail);
+    // chargées : plus rien en attente côté pare-feu
+    let err = svc.rollback_pending(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("aucune écriture non appliquée"), "{err}");
+}
+
+/// Activer une règle de filtrage peut couper l'accès : confirmation, avec l'état avant → après.
+#[tokio::test]
+async fn enabling_a_filter_rule_is_confirmed() {
+    let api = FakeApi::new()
+        .on(&format!("firewall/filter/get_rule/{UUID}"), json!({"rule": {"description": "r", "enabled": "0"}}))
+        .on(&format!("firewall/filter/toggle_rule/{UUID}/1"), json!({"result": "Enabled"}));
+    let (svc, _, _) = service(api);
+    let human = yes();
+    svc.toggle(KindId::of("firewall.rule"), UUID, Some(true), &human).await.unwrap();
+    assert_eq!(human.asked().len(), 1);
+    assert!(human.asked()[0].contains("désactivé → activé"), "{}", human.asked()[0]);
+}
+
+/// alias_util sur une table système (blocages automatiques) : critique ; corps montré ; action inverse proposée.
+#[tokio::test]
+async fn alias_util_on_system_tables_is_critical_and_shows_the_body() {
+    let api = lockout_api(vec![], vec![])
+        .on("firewall/alias_util/delete/sshlockout", json!({"status": "done"}))
+        .on("firewall/alias_util/add/ADMINS", json!({"status": "done"}));
+    let (svc, _, _) = service(api);
+    let body = json!({"address": "10.0.0.5"}).as_object().unwrap().clone();
+    let dry = svc.action("firewall/alias_util/delete/sshlockout", Some(body.clone()), true, &yes()).await.unwrap();
+    assert_eq!(dry.risk, crate::domain::actions::ActionRisk::Critical);
+    let human = yes();
+    let out = svc.action("firewall/alias_util/delete/sshlockout", Some(body.clone()), false, &human).await.unwrap();
+    let asked = human.asked()[0].clone();
+    assert!(asked.starts_with("ACTION CRITIQUE") && asked.contains("\"address\": \"10.0.0.5\""), "{asked}");
+    assert!(out.undo.as_deref().unwrap().contains("alias_util/add/sshlockout"), "{:?}", out.undo);
+    // alias cité par une règle qui laisse entrer l'administration : critique aussi
+    let rule = json!({"uuid": "u-a", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan",
+        "direction": "in", "ipprotocol": "inet", "source_net": "ADMINS", "destination_net": "(self)",
+        "destination_port": "443", "description": "admins"});
+    let (svc, _, _) =
+        service(lockout_api(vec![rule], vec![]).on("firewall/alias_util/add/ADMINS", json!({"status": "done"})));
+    let human = yes();
+    let out = svc.action("firewall/alias_util/add/ADMINS", Some(body), false, &human).await.unwrap();
+    assert_eq!(out.risk, crate::domain::actions::ActionRisk::Critical);
+    assert!(human.asked()[0].contains("RISQUE DE PERTE D'ACCÈS"), "{}", human.asked()[0]);
+}
+
+/// Erreur d'API d'une action : typée, avec le chemin.
+#[tokio::test]
+async fn action_errors_carry_their_path() {
+    let (svc, _, _) = service(FakeApi::new().on_error("firewall/alias_util/flush/ADMINS", "boom"));
+    let err = svc.action("firewall/alias_util/flush/ADMINS", None, false, &yes()).await.unwrap_err();
+    let v = err.to_json();
+    assert_eq!(v["path"], "firewall/alias_util/flush/ADMINS", "{v}");
+    assert_eq!(err.code(), "api_error");
 }

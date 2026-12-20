@@ -385,7 +385,7 @@ async fn firewall_apply_post_failure_still_probes_and_cites_reference() {
     let (svc, api, _) = service(api, true);
     svc.toggle(KindId::of("firewall.rule"), UUID, Some(true), &yes()).await.unwrap();
     let err = svc.apply(KindId::of("firewall.rule"), &yes()).await.unwrap_err();
-    assert!(api.paths().last().unwrap().ends_with("core/system/status"), "sonde malgré l'échec du POST");
+    assert!(api.paths().iter().any(|p| p.ends_with("core/system/status")), "sonde malgré l'échec du POST");
     let ServiceError::ApplyFailed { reference, .. } = &err else { panic!("{err}") };
     assert_eq!(reference.as_deref(), Some("mem-1"));
     assert_eq!(err.to_json()["reference_backup"], "mem-1");
@@ -422,7 +422,8 @@ async fn service_control_refuses_protected_services() {
         ("login", ServiceAction::Restart),
     ] {
         let err = svc.service_control(name, None, action, &yes).await.unwrap_err();
-        assert!(matches!(err, ServiceError::InvalidInput(_)), "{name}");
+        assert!(matches!(err, ServiceError::ProtectedService(_)), "{name}");
+        assert_eq!(err.to_json()["code"], "protected_service");
     }
     assert!(yes.asked.lock().unwrap().is_empty());
     assert!(api.calls().is_empty());
@@ -714,8 +715,10 @@ async fn failed_reconfigure_cites_reference_backup() {
     assert!(err.to_string().contains("mem-1"), "{err}");
     let json = err.to_json();
     assert_eq!(json["reference_backup"], "mem-1");
-    // Apply refusé par OPNsense : l'écriture est défaite (pre-image rejouée), rien n'a été chargé.
-    assert_eq!(json["status"], "not_loaded");
+    // Apply refusé par OPNsense : l'écriture est défaite (pre-image rejouée), puis Kea est relancé ; la relance
+    // échoue aussi ici (réponse programmée) : le service a pu rester arrêté.
+    assert_eq!(json["status"], "service_maybe_stopped");
+    assert_eq!(api.paths().iter().filter(|p| p.ends_with("kea/service/reconfigure")).count(), 2, "relance");
     assert_eq!(json["mutations"][0]["rollback"]["status"], "rolled_back");
     let posts: Vec<String> = api.paths().into_iter().filter(|p| p.contains("set_reservation")).collect();
     assert_eq!(posts.len(), 2, "écriture puis rejeu de la pre-image");
@@ -769,7 +772,9 @@ async fn delete_host_override_warns_about_cascading_aliases() {
         .on(
             "unbound/settings/search_host_alias",
             json!({"rows": [{"uuid": "a1", "host": UUID}, {"uuid": "a2", "host": UUID}, {"uuid": "a3", "host": "other"}], "total": 3}),
-        );
+        )
+        .on("unbound/settings/get_host_alias/a1", json!({"alias": {"host": UUID, "hostname": "files"}}))
+        .on("unbound/settings/get_host_alias/a2", json!({"alias": {"host": UUID, "hostname": "media"}}));
     let (svc, _, _) = service(api, true);
     let no = ScriptedConfirmer::new(Confirmation::Declined);
     let _ = svc.delete(KindId::of("unbound.host_override"), UUID, &no).await;
@@ -792,7 +797,7 @@ async fn delete_aborts_when_object_changed_during_confirmation() {
         .on(&format!("kea/dhcpv4/del_reservation/{UUID}"), json!({"result": "deleted"}));
     let (svc, api, backups) = service(api, true);
     let err = svc.delete(KindId::of("kea.reservation"), UUID, &Mutating(api.clone())).await.unwrap_err();
-    assert!(matches!(err, ServiceError::Unexpected(_)), "{err}");
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
     assert!(!api.paths().iter().any(|p| p.contains("del_")));
     assert!(backups.stored.lock().unwrap().is_empty());
 }
@@ -1006,6 +1011,10 @@ async fn dnat_toggle_is_inverted() {
     let (svc, api, _) = service(api, true);
     let kind = KindId::of("firewall.d_nat");
     svc.toggle(kind, UUID, Some(false), &yes()).await.unwrap();
+    // déjà désactivée : aucune écriture
+    api.set(&path, json!({"rule": {"descr": "ssh", "disabled": "1"}}));
+    let out = svc.toggle(kind, UUID, Some(false), &yes()).await.unwrap();
+    assert!(out.next_step.contains("déjà désactivé"), "{}", out.next_step);
     svc.toggle(kind, UUID, Some(true), &yes()).await.unwrap();
     let posts: Vec<String> = api.paths().into_iter().filter(|p| p.contains("toggle_rule")).collect();
     // désactiver = disabled=1 ; activer = disabled=0

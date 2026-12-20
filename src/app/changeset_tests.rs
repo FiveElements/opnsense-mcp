@@ -1,11 +1,11 @@
 //! Sûreté transactionnelle des écritures contre un OPNsense à état ([`ModelApi`]) : dérive, rollback
-//! rejoué, écritures indéterminées, lot transactionnel, cibles en attente, révisions et diff masqué.
+//! rejoué objet par objet, écritures indéterminées, cibles en attente, révisions et diff masqué, confirmations.
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use super::{changeset::MutationStatus, *};
+use super::*;
 use crate::{
     backup::memory::MemoryBackupStore,
     domain::kinds::{KindId, KindSpec},
@@ -92,7 +92,12 @@ async fn drift_outside_mcp_refuses_apply_without_writing_anything() {
     // L'humain peut accepter explicitement la dérive : elle lui est montrée.
     let confirm = yes();
     let out = svc
-        .apply_with(KindId::of("kea.reservation"), ApplyOptions { accept_drift: true }, &confirm, &NoProgress)
+        .apply_with(
+            KindId::of("kea.reservation"),
+            ApplyOptions { accept_drift: true, ..Default::default() },
+            &confirm,
+            &NoProgress,
+        )
         .await
         .unwrap();
     assert_eq!(out.status, "applied");
@@ -176,6 +181,8 @@ async fn failed_apply_replays_preimages_in_reverse_order() {
             "kea/dhcpv4/add_reservation".to_owned(),
             "kea/dhcpv4/set_reservation/r1".to_owned(),
             format!("kea/dhcpv4/del_reservation/{new_uuid}"),
+            // Le reconfigure refusé a pu arrêter Kea : relancé avec la configuration restaurée.
+            "kea/service/reconfigure".to_owned(),
         ]
     );
     // Contenu revenu à l'état de départ (r2 recréé sous un nouvel uuid).
@@ -294,7 +301,7 @@ async fn connection_failure_is_not_indeterminate() {
         svc.create(KindId::of("kea.reservation"), obj(json!({"hostname": "new"})), false, &yes()).await.unwrap_err();
     assert!(matches!(err, ServiceError::Api(crate::opnsense::ApiError::Connect(_))), "{err}");
     let searches = api.posts().iter().filter(|p| p.contains("search_")).count() - searches_before;
-    assert_eq!(searches, 1, "empreinte seulement, aucune relecture de vérification");
+    assert_eq!(searches, 2, "empreinte et uuid connus avant le POST seulement, aucune relecture de vérification");
 }
 
 #[tokio::test]
@@ -310,78 +317,10 @@ async fn indeterminate_update_and_delete_are_verified() {
     assert!(api.rows(res()).contains_key("r2"));
 }
 
-// ---------- lot transactionnel et cibles ----------
+// ---------- cibles ----------
 
 #[tokio::test]
-async fn batch_write_failure_rolls_back_previous_writes() {
-    let (svc, api, backups) = svc(model());
-    let confirm = yes();
-    let ops = vec![
-        BatchOp::Create { kind: KindId::of("kea.reservation"), item: obj(json!({"hostname": "new"})) },
-        BatchOp::Update {
-            kind: KindId::of("kea.reservation"),
-            uuid: "r1".into(),
-            patch: obj(json!({"description": "x"})),
-        },
-        BatchOp::Update {
-            kind: KindId::of("kea.reservation"),
-            uuid: "r2".into(),
-            patch: obj(json!({"description": "INVALID"})),
-        },
-        BatchOp::Delete { kind: KindId::of("kea.reservation"), uuid: "r1".into() },
-    ];
-    let err = svc.transaction(ops, &confirm, &NoProgress).await.unwrap_err();
-    assert_eq!(confirm.asked.lock().unwrap().len(), 1, "une seule confirmation pour le lot");
-    let ServiceError::ApplyFailed { state, report, .. } = &err else { panic!("{err}") };
-    assert_eq!(*state, ChangesetState::Partial);
-    let statuses: Vec<_> = report.mutations.iter().map(|m| m.status).collect();
-    assert_eq!(
-        statuses,
-        vec![
-            MutationStatus::Succeeded,
-            MutationStatus::Succeeded,
-            MutationStatus::Failed,
-            MutationStatus::NotAttempted
-        ]
-    );
-    assert!(report.mutations[2].error.as_ref().unwrap().contains("valeur invalide"));
-    assert!(
-        report.mutations[..2]
-            .iter()
-            .all(|m| m.rollback.as_ref().unwrap().status == changeset::RollbackStatus::RolledBack)
-    );
-    assert_eq!(hostnames(&api), vec!["nas", "tv"]);
-    assert_eq!(api.rows(res())["r1"]["description"], "");
-    assert!(!api.posts().iter().any(|p| p.contains("reconfigure")), "rien n'est appliqué");
-    assert!(backups.pinned.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn batch_success_applies_once() {
-    let (svc, api, _) = svc(model());
-    let ops = vec![
-        BatchOp::Create { kind: KindId::of("kea.reservation"), item: obj(json!({"hostname": "new"})) },
-        BatchOp::Toggle { kind: KindId::of("kea.reservation"), uuid: "r1".into(), enabled: None },
-    ];
-    // kea.reservation n'a pas de toggle : refus avant tout effet.
-    assert!(matches!(svc.transaction(ops, &yes(), &NoProgress).await, Err(ServiceError::InvalidInput(_))));
-    assert!(api.posts().is_empty());
-    let ops = vec![
-        BatchOp::Create { kind: KindId::of("kea.reservation"), item: obj(json!({"hostname": "new"})) },
-        BatchOp::Update {
-            kind: KindId::of("kea.reservation"),
-            uuid: "r1".into(),
-            patch: obj(json!({"description": "x"})),
-        },
-    ];
-    let out = svc.transaction(ops, &yes(), &NoProgress).await.unwrap();
-    assert_eq!(out.status, "applied");
-    assert_eq!(out.report.mutations.len(), 2);
-    assert_eq!(api.posts().iter().filter(|p| p.contains("reconfigure")).count(), 1);
-}
-
-#[tokio::test]
-async fn other_pending_targets_are_listed_and_block_a_batch() {
+async fn other_pending_targets_are_listed() {
     let (svc, _, _) = svc(model());
     svc.create(
         KindId::of("unbound.host_override"),
@@ -391,22 +330,6 @@ async fn other_pending_targets_are_listed_and_block_a_batch() {
     )
     .await
     .unwrap();
-    let ops = vec![BatchOp::Update {
-        kind: KindId::of("kea.reservation"),
-        uuid: "r1".into(),
-        patch: obj(json!({"description": "x"})),
-    }];
-    let err = svc.transaction(ops, &yes(), &NoProgress).await.unwrap_err();
-    assert!(err.to_string().contains("unbound/service/reconfigure"), "{err}");
-    let mixed = vec![
-        BatchOp::Update {
-            kind: KindId::of("kea.reservation"),
-            uuid: "r1".into(),
-            patch: obj(json!({"description": "x"})),
-        },
-        BatchOp::Delete { kind: KindId::of("unbound.host_override"), uuid: "h".into() },
-    ];
-    assert!(svc.transaction(mixed, &yes(), &NoProgress).await.unwrap_err().to_string().contains("une cible d'apply"));
     // Apply d'une autre cible : les écritures Unbound restent en attente et sont signalées.
     svc.update(KindId::of("kea.reservation"), "r1", obj(json!({"description": "x"})), false, &yes()).await.unwrap();
     let confirm = yes();
@@ -455,14 +378,13 @@ async fn recent_foreign_revision_and_redacted_diff_are_reported() {
 // ---------- confirmations ----------
 
 #[tokio::test]
-async fn batch_and_drift_acceptance_never_bypass_the_human() {
+async fn deletion_and_drift_acceptance_never_bypass_the_human() {
     let (svc, api, backups) = svc(model());
     for answer in
         [Confirmation::Deferred, Confirmation::Declined, Confirmation::Unavailable("pas d'élicitation".into())]
     {
         let human = Recorder { answer, asked: Mutex::new(vec![]) };
-        let ops = vec![BatchOp::Delete { kind: KindId::of("kea.reservation"), uuid: "r1".into() }];
-        assert!(svc.transaction(ops, &human, &NoProgress).await.is_err());
+        assert!(svc.delete(KindId::of("kea.reservation"), "r1", &human).await.is_err());
         assert_eq!(human.asked.lock().unwrap().len(), 1);
     }
     assert!(api.posts().is_empty(), "rien d'écrit ni lu en POST avant l'accord");
@@ -472,9 +394,239 @@ async fn batch_and_drift_acceptance_never_bypass_the_human() {
     api.external_set(res(), "r2", "hostname", "gui", GUI_USER);
     let no = Recorder { answer: Confirmation::Declined, asked: Mutex::new(vec![]) };
     let err = svc
-        .apply_with(KindId::of("kea.reservation"), ApplyOptions { accept_drift: true }, &no, &NoProgress)
+        .apply_with(
+            KindId::of("kea.reservation"),
+            ApplyOptions { accept_drift: true, ..Default::default() },
+            &no,
+            &NoProgress,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceError::Declined), "{err}");
     assert!(!api.posts().iter().any(|p| p.contains("reconfigure")));
+}
+
+// ---------- constats d'audit : rollback ----------
+
+/// Création puis suppression du même objet, apply refusé : le rollback ne recrée pas l'objet (fantôme).
+#[tokio::test]
+async fn create_then_delete_is_not_recreated_by_rollback() {
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    let created = svc.create(k, obj(json!({"hostname": "new"})), false, &yes()).await.unwrap();
+    svc.delete(k, created.uuid.as_deref().unwrap(), &yes()).await.unwrap();
+    api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
+    let err = svc.apply(k, &yes()).await.unwrap_err();
+    let ServiceError::ApplyFailed { state, .. } = &err else { panic!("{err}") };
+    assert_eq!(*state, ChangesetState::NotLoaded);
+    assert_eq!(hostnames(&api), vec!["nas".to_owned(), "tv".to_owned()], "objet fantôme après rollback");
+}
+
+/// Création à réponse perdue pendant qu'un tiers (GUI) ajoute un objet : l'objet du tiers n'est jamais adopté,
+/// donc jamais supprimé par le rollback.
+#[tokio::test]
+async fn foreign_object_created_meanwhile_is_never_adopted() {
+    use crate::domain::kinds::CrudVerb;
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "salon"})), false, &yes()).await.unwrap();
+    api.external_set(res(), "gui-1", "hostname", "gui-printer", GUI_USER);
+    let add = res().crud_path(CrudVerb::Add).unwrap().to_string();
+    api.fail(&add, Fault::Interrupted);
+    let _ = svc.create(k, obj(json!({"hostname": "new"})), false, &yes()).await;
+    api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
+    let _ = svc.apply_with(k, ApplyOptions { accept_drift: true, ..Default::default() }, &yes(), &NoProgress).await;
+    assert!(hostnames(&api).contains(&"gui-printer".to_owned()), "objet GUI supprimé par le rollback");
+}
+
+/// Mise à jour puis suppression du même objet : il est recréé avec ses valeurs d'avant la mise à jour.
+#[tokio::test]
+async fn update_then_delete_is_restored_to_the_original_values() {
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r2", obj(json!({"description": "new"})), false, &yes()).await.unwrap();
+    svc.delete(k, "r2", &yes()).await.unwrap();
+    api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
+    let err = svc.apply(k, &yes()).await.unwrap_err();
+    let ServiceError::ApplyFailed { state, .. } = &err else { panic!("{err}") };
+    assert_eq!(*state, ChangesetState::NotLoaded);
+    let rows = api.rows(res());
+    let nas: Vec<_> = rows.values().filter(|r| r["hostname"] == "nas").collect();
+    assert_eq!(nas.len(), 1);
+    assert_eq!(nas[0]["description"], "old", "valeur d'avant non restaurée");
+}
+
+/// Objet modifié par un tiers après notre écriture : le rollback ne l'écrase pas (échec signalé, reste en attente).
+#[tokio::test]
+async fn rollback_does_not_overwrite_a_later_foreign_change() {
+    let (svc, api, backups) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "ours"})), false, &yes()).await.unwrap();
+    api.external_set(res(), "r1", "description", "gui", GUI_USER);
+    let out = svc.rollback_pending(k, &yes()).await.unwrap();
+    assert_eq!(out.status, "partial_rollback_failed");
+    assert_eq!(api.rows(res())["r1"]["description"], "gui", "modification du tiers conservée");
+    assert_eq!(*backups.pinned.lock().unwrap(), vec!["mem-1".to_owned()]);
+}
+
+/// Un objet écrasé par un tiers après notre écriture est une dérive : l'apply chargerait la valeur du tiers.
+#[tokio::test]
+async fn own_write_overwritten_by_a_third_party_is_drift() {
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "ours"})), false, &yes()).await.unwrap();
+    api.external_set(res(), "r1", "description", "gui", GUI_USER);
+    let err = svc.apply(k, &yes()).await.unwrap_err();
+    let ServiceError::Stale { report, .. } = &err else { panic!("{err}") };
+    assert!(report.drift.iter().any(|d| d.uuid == "r1" && d.change == "own_write_overwritten"), "{:?}", report.drift);
+}
+
+/// Relance du reconfigure en échec après rollback : état service_maybe_stopped.
+#[tokio::test]
+async fn failed_relaunch_after_rollback_reports_service_maybe_stopped() {
+    let (svc, api, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "x"})), false, &yes()).await.unwrap();
+    api.fail("kea/service/reconfigure", Fault::Rejected("refus"));
+    api.fail_after_effect("kea/dhcpv4/set_reservation/r1", Fault::Interrupted);
+    let posts = api.posts().len();
+    // Le rollback (set) passe malgré la réponse perdue ; la relance échoue à son tour.
+    api.fail_always("kea/service/reconfigure", Fault::Rejected("toujours"));
+    let err = svc.apply(k, &yes()).await.unwrap_err();
+    let ServiceError::ApplyFailed { state, report, .. } = &err else { panic!("{err}") };
+    assert!(matches!(state, ChangesetState::ServiceMaybeStopped | ChangesetState::PartialRollbackFailed), "{state:?}");
+    assert!(report.warnings.iter().any(|w| w.contains("arrêté")), "{:?}", report.warnings);
+    assert!(api.posts().len() > posts);
+}
+
+/// Redémarrage du processus : le changeset est perdu ; la protection `.keep` orpheline est signalée à l'apply
+/// (récente) ou levée (plus de 7 jours).
+#[tokio::test]
+async fn orphan_reference_backups_are_reported_then_released() {
+    let api = Arc::new(model());
+    let backups = Arc::new(MemoryBackupStore::default());
+    let p = ServicePolicy { allow_writes: true, redact_pubkeys: false };
+    let svc1 = OpnsenseService::new(api.clone(), backups.clone(), p);
+    svc1.create(KindId::of("kea.reservation"), obj(json!({"hostname": "agent"})), false, &yes()).await.unwrap();
+    drop(svc1);
+    let svc2 = OpnsenseService::new(api.clone(), backups.clone(), p);
+    let c2 = yes();
+    let out = svc2.apply(KindId::of("kea.reservation"), &c2).await.unwrap();
+    assert_eq!(out.report.mutations.len(), 0);
+    let asked = c2.asked.lock().unwrap()[0].clone();
+    assert!(asked.contains("processus précédent") && asked.contains("mem-1"), "{asked}");
+    assert!(asked.contains("Aucune écriture en attente connue"), "{asked}");
+    assert_eq!(*backups.pinned.lock().unwrap(), vec!["mem-1".to_owned()], "récente : conservée");
+    *backups.pin_age.lock().unwrap() = 8 * 24 * 3600;
+    let svc3 = OpnsenseService::new(api.clone(), backups.clone(), p);
+    svc3.apply(KindId::of("kea.reservation"), &yes()).await.unwrap();
+    assert!(backups.pinned.lock().unwrap().is_empty(), "ancienne : protection levée");
+}
+
+// ---------- constats d'audit : confirmations ----------
+
+/// La confirmation d'apply liste exactement les écritures chargées ; son empreinte change avec leur contenu
+/// (un accord MRTR lié au message ne vaut plus pour un autre contenu).
+#[tokio::test]
+async fn apply_confirmation_lists_pending_writes_and_binds_their_content() {
+    let (svc, _, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    svc.update(k, "r1", obj(json!({"description": "salon"})), false, &yes()).await.unwrap();
+    let no = Recorder { answer: Confirmation::Declined, asked: Mutex::new(vec![]) };
+    let _ = svc.apply(k, &no).await;
+    let first = no.asked.lock().unwrap()[0].clone();
+    assert!(first.contains("modifier kea.dhcpv4.reservation r1 : description : «» → «salon»"), "{first}");
+    assert!(first.contains("1 écriture(s) chargée(s)"), "{first}");
+    svc.update(k, "r1", obj(json!({"description": "cuisine"})), false, &yes()).await.unwrap();
+    let _ = svc.apply(k, &no).await;
+    let second = no.asked.lock().unwrap()[1].clone();
+    let digest = |m: &str| m.rsplit("Empreinte du contenu chargé : ").next().unwrap().to_owned();
+    assert_ne!(digest(&first), digest(&second));
+}
+
+/// Modification d'un objet : avant → après dans la confirmation (secrets masqués).
+#[tokio::test]
+async fn update_confirmation_shows_before_and_after_values() {
+    let (svc, _, _) = svc(model());
+    let k = KindId::of("kea.reservation");
+    let out = svc.update(k, "r2", obj(json!({"description": "new"})), false, &yes()).await.unwrap();
+    assert_eq!(out.changes[0].before.as_deref(), Some("old"));
+    // la mutation en attente garde la ligne « avant → après » pour la confirmation d'apply
+    let no = Recorder { answer: Confirmation::Declined, asked: Mutex::new(vec![]) };
+    let _ = svc.apply(k, &no).await;
+    assert!(no.asked.lock().unwrap()[0].contains("description : «old» → «new»"));
+}
+
+/// Annulation de la requête MCP pendant la question : rien n'est écrit, même avec un accord.
+#[tokio::test]
+async fn cancelled_request_has_no_effect_even_when_approved() {
+    struct Cancelled;
+    #[async_trait]
+    impl Confirmer for Cancelled {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            Confirmation::Approved
+        }
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+    let (svc, api, backups) = svc(model());
+    let err = svc.delete(KindId::of("kea.reservation"), "r1", &Cancelled).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Cancelled), "{err}");
+    assert_eq!(err.to_json()["code"], "cancelled");
+    assert!(api.rows(res()).contains_key("r1"));
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+/// Une écriture qui attend le verrou au-delà du délai échoue (busy) sans rien faire.
+#[tokio::test(start_paused = true)]
+async fn waiting_writer_gives_up_with_busy() {
+    struct Slow;
+    #[async_trait]
+    impl Confirmer for Slow {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Confirmation::Declined
+        }
+    }
+    let (svc, _, _) = svc(model());
+    let svc = Arc::new(svc);
+    let holder = {
+        let svc = svc.clone();
+        tokio::spawn(async move { svc.delete(KindId::of("kea.reservation"), "r1", &Slow).await })
+    };
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let err = svc.delete(KindId::of("kea.reservation"), "r2", &yes()).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Busy), "{err}");
+    assert!(matches!(holder.await.unwrap(), Err(ServiceError::Declined)));
+}
+
+/// Suppression : objets rattachés illisibles → refus ; rattachés modifiés pendant la question → rien n'est supprimé.
+#[tokio::test]
+async fn deletion_checks_cascade_before_and_after_the_question() {
+    let ho = KindId::of("unbound.host_override").spec();
+    let ha = KindId::of("unbound.host_alias").spec();
+    let api = model().row(ho, "h1", json!({"hostname": "nas", "domain": "lan", "server": "10.0.0.5"})).row(
+        ha,
+        "a1",
+        json!({"host": "h1", "hostname": "files", "domain": "lan"}),
+    );
+    let (svc, api, _) = svc(api);
+    struct Meddler(Arc<ModelApi>, &'static KindSpec);
+    #[async_trait]
+    impl Confirmer for Meddler {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            self.0.external_set(self.1, "a1", "hostname", "files-gui", GUI_USER);
+            Confirmation::Approved
+        }
+    }
+    let err = svc.delete(KindId::of("unbound.host_override"), "h1", &Meddler(api.clone(), ha)).await.unwrap_err();
+    assert!(matches!(err, ServiceError::ConcurrentModification { .. }), "{err}");
+    assert!(api.rows(ho).contains_key("h1"), "rien n'est supprimé");
+    let search = ha.search_path().unwrap().to_string();
+    api.fail(&search, Fault::Http(500));
+    let err = svc.delete(KindId::of("unbound.host_override"), "h1", &yes()).await.unwrap_err();
+    assert!(err.to_string().contains("rattachés"), "{err}");
+    assert!(api.rows(ho).contains_key("h1"));
 }

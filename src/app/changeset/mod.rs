@@ -27,7 +27,7 @@ use serde_json::Value;
 
 pub use fingerprint::{DriftItem, Snapshot};
 pub use revisions::ConfigDiff;
-pub(crate) use rollback::rollback_all;
+pub(crate) use rollback::{plan, undo_group};
 pub(crate) use verify::{Verified, fetch_raw, verify_create, verify_delete, verify_toggle, verify_update};
 
 use crate::{
@@ -98,6 +98,33 @@ pub(crate) struct Mutation {
     pub cascade: Vec<CascadeChild>,
     /// `false` : écriture indéterminée (réponse perdue, relecture non concluante).
     pub certain: bool,
+    /// Champs envoyés (update) : un rollback vérifie que l'objet porte encore nos valeurs avant de restaurer
+    /// (sinon un tiers l'a modifié depuis). Peut contenir un secret : jamais sérialisé ni journalisé.
+    pub sent: Option<Preimage>,
+    /// toggle : état demandé (`None` = bascule).
+    pub enabled: Option<bool>,
+    /// Résumé masqué et neutralisé montré à l'humain (question d'apply, rollback).
+    pub shown: String,
+    /// delete : parent déjà recréé sous ce nouvel uuid par un rollback précédent ; seuls les objets rattachés de
+    /// `cascade` restent à recréer (rollback idempotent).
+    pub recreated: Option<String>,
+}
+
+impl Mutation {
+    pub(crate) fn new(spec: &'static KindSpec, action: WriteAction, uuid: Option<String>, certain: bool) -> Self {
+        Self {
+            spec,
+            action,
+            uuid,
+            preimage: None,
+            cascade: vec![],
+            certain,
+            sent: None,
+            enabled: None,
+            shown: String::new(),
+            recreated: None,
+        }
+    }
 }
 
 /// Écritures non appliquées d'une cible d'apply.
@@ -145,6 +172,10 @@ impl Changeset {
                 }
                 (WriteAction::Delete, Some(u)) => {
                     exp.deleted.insert(u.clone());
+                    // Parent déjà recréé par un rollback partiel : le nouvel objet est le nôtre.
+                    if let Some(n) = &m.recreated {
+                        exp.created.insert(n.clone());
+                    }
                 }
                 _ => {}
             }
@@ -197,6 +228,9 @@ pub enum ChangesetState {
     Indeterminate,
     /// Pare-feu rechargé mais API injoignable ensuite.
     ApiUnreachable,
+    /// L'apply refusé a pu arrêter le service (reconfigure : arrêt, puis échec) et sa relance après le rollback a
+    /// échoué (ou n'a pas été tentée) : le service est peut-être arrêté.
+    ServiceMaybeStopped,
 }
 
 impl ChangesetState {
@@ -209,6 +243,7 @@ impl ChangesetState {
             ChangesetState::RefusedStale => "refused_stale",
             ChangesetState::Indeterminate => "indeterminate",
             ChangesetState::ApiUnreachable => "api_unreachable",
+            ChangesetState::ServiceMaybeStopped => "service_maybe_stopped",
         }
     }
 }
@@ -254,7 +289,7 @@ pub struct MutationReport {
     pub rollback: Option<RollbackStep>,
 }
 
-/// Autre cible d'apply avec des écritures non appliquées (non chargées par l'apply demandé).
+/// Autre cible d'apply avec des écritures non appliquées.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PendingTarget {
     pub target: String,
@@ -282,6 +317,10 @@ pub struct ApplyReport {
     pub fingerprints: Vec<FingerprintReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_targets: Vec<PendingTarget>,
+    /// Autres cibles dont les écritures en attente sont chargées par cet apply (rechargement de tout pf : règles,
+    /// NAT, groupes et alias du pare-feu, quel que soit le module qui le déclenche).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loaded_targets: Vec<PendingTarget>,
     /// Révisions enregistrées par un autre compte que celui du MCP depuis la sauvegarde de référence.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub foreign_revisions: Vec<ConfigRevision>,
@@ -314,15 +353,15 @@ mod tests {
     fn preimage_never_shows_its_content() {
         let p = Preimage::new(serde_json::json!({"psk": "TOPSECRET"}));
         assert_eq!(format!("{p:?}"), "Preimage(<masquée>)");
-        let m = Mutation {
-            spec: crate::domain::kinds::KindId::of("wireguard.client").spec(),
-            action: WriteAction::Update,
-            uuid: Some("u".into()),
-            preimage: Some(p),
-            cascade: vec![],
-            certain: true,
-        };
-        assert!(!format!("{m:?}").contains("TOPSECRET"));
+        let mut m = Mutation::new(
+            crate::domain::kinds::KindId::of("wireguard.client").spec(),
+            WriteAction::Update,
+            Some("u".into()),
+            true,
+        );
+        m.preimage = Some(p);
+        m.sent = Some(Preimage::new(serde_json::json!({"psk": "NEWSECRET"})));
+        assert!(!format!("{m:?}").contains("TOPSECRET") && !format!("{m:?}").contains("NEWSECRET"));
         assert_eq!(
             serde_json::to_value(MutationReport {
                 kind: "k",

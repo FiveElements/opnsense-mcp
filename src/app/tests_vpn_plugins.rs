@@ -112,10 +112,16 @@ async fn every_domain_kind_round_trips_through_the_service() {
             fake = fake.on(&format!("{}/{UUID}", path(CrudVerb::Del)), json!({"result": "deleted"}));
         }
         if let Some(c) = s.cascade {
-            fake = fake.on(
-                &KindId::of(c.kind).spec().search_path().unwrap().to_string(),
-                json!({"rows": [{"uuid": "c1", c.field: UUID}], "total": 1}),
-            );
+            let child = KindId::of(c.kind).spec();
+            fake = fake
+                .on(
+                    &child.search_path().unwrap().to_string(),
+                    json!({"rows": [{"uuid": "c1", c.field: UUID}], "total": 1}),
+                )
+                .on(
+                    &format!("{}/c1", child.crud_path(CrudVerb::Get).unwrap()),
+                    json!({ child.crud.as_ref().unwrap().body_key.as_str(): {c.field: UUID, "description": "enfant"} }),
+                );
         }
         if let Some(t) = &crud.toggle {
             let p = format!("{}/{UUID}", path(CrudVerb::Toggle));
@@ -161,7 +167,11 @@ async fn every_domain_kind_round_trips_through_the_service() {
             "{}",
             s.id
         );
-        assert_eq!(confirm.asked().len(), usize::from(s.critical_writes), "{} : confirmation de create", s.id);
+        // module critique (VPN, pare-feu…) ou apply qui recharge pf : création confirmée
+        let critical = s.critical_writes
+            || crate::domain::kinds::CRITICAL_APPLY_MODULES.contains(&s.module.as_str())
+            || s.reloads_filter();
+        assert_eq!(confirm.asked().len(), usize::from(critical), "{} : confirmation de create", s.id);
 
         // update : diff, enveloppe, champs préservés, confirmation selon le risque
         if crud.set.is_some() {
@@ -182,8 +192,12 @@ async fn every_domain_kind_round_trips_through_the_service() {
         if let Some(t) = &crud.toggle {
             let confirm = yes();
             let enabled = if t.mode == ToggleMode::Flip { None } else { Some(true) };
-            svc.toggle(k, UUID, enabled, &confirm).await.unwrap_or_else(|e| panic!("{} toggle: {e}", s.id));
-            let expected = usize::from(s.critical_writes || enabled.is_none());
+            let out = svc.toggle(k, UUID, enabled, &confirm).await.unwrap_or_else(|e| panic!("{} toggle: {e}", s.id));
+            let critical =
+                crate::domain::kinds::CRITICAL_APPLY_MODULES.contains(&s.module.as_str()) || s.reloads_filter();
+            // déjà dans l'état demandé : aucune écriture, aucune question
+            let noop = out.next_step.starts_with("aucun changement");
+            let expected = usize::from(!noop && (s.critical_writes || critical || enabled.is_none()));
             assert_eq!(confirm.asked().len(), expected, "{} : confirmation du toggle", s.id);
         }
 
@@ -353,6 +367,8 @@ async fn ipsec_connection_delete_announces_the_cascade_and_masks_psk() {
         .on(&format!("ipsec/connections/get_connection/{UUID}"), json!({"connection": {"description": "site-b", "enabled": "1"}}))
         .on("ipsec/connections/search_child", json!({"rows": [{"uuid": "c1", "connection": UUID}, {"uuid": "c2", "connection": UUID}, {"uuid": "c3", "connection": "other"}], "total": 3}))
         .on(&format!("ipsec/connections/del_connection/{UUID}"), json!({"result": "deleted"}))
+        .on("ipsec/connections/get_child/c1", json!({"child": {"connection": UUID, "description": "lan-a"}}))
+        .on("ipsec/connections/get_child/c2", json!({"child": {"connection": UUID, "description": "lan-b"}}))
         .on(&format!("ipsec/pre_shared_keys/get_item/{UUID}"), json!({"preSharedKey": {"ident": "a", "Key": "topsecret"}}))
         .on("ipsec/pre_shared_keys/search_item", json!({"rows": [{"uuid": UUID, "ident": "a", "Key": "topsecret"}], "total": 1}));
     let (svc, _, _) = service(api);
@@ -368,7 +384,7 @@ async fn ipsec_connection_delete_announces_the_cascade_and_masks_psk() {
 }
 
 /// Génération de clé et changeset : la pre-image d'un update reste l'objet d'avant (ancienne clé), jamais la clé
-/// générée ; rollback_pending restaure l'ancienne clé ; un lot refuse `<generate>`.
+/// générée ; rollback_pending restaure l'ancienne clé.
 #[tokio::test]
 async fn generated_key_stays_out_of_the_preimage_and_rollback_restores_the_old_one() {
     let wg_client = json!({"client": {"name": "phone", "pubkey": WG_PUB, "psk": "old-psk", "servers": {"s1": {"value": "wg0", "selected": 1}}}});
@@ -387,8 +403,4 @@ async fn generated_key_stays_out_of_the_preimage_and_rollback_restores_the_old_o
     let restore = api.calls().into_iter().rfind(|c| c.path == set).unwrap().body.unwrap();
     assert_eq!(restore["client"]["psk"], "old-psk", "pre-image = objet d'avant");
     assert!(!restore.to_string().contains(WG_PRIV), "la clé générée n'est pas dans la pre-image");
-
-    let ops = vec![BatchOp::Update { kind: k, uuid: UUID.into(), patch: obj(json!({"psk": "<generate>"})) }];
-    let err = svc.transaction(ops, &yes(), &NoProgress).await.unwrap_err();
-    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err}");
 }

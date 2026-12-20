@@ -332,7 +332,7 @@ async fn every_settings_kind_reads_diffs_confirms_and_applies() {
             .await
             .unwrap();
         let msg = human.asked()[0].clone();
-        assert!(msg.contains("general.enabled : 1 → 0"), "{k} : {msg}");
+        assert!(msg.contains("general.enabled : «1» → «0»"), "{k} : {msg}");
         assert!(!msg.contains("n3wpass") && !msg.contains("hunter2"), "{k} : {msg}");
         assert!(out.backup.is_some() && out.next_step.contains("apply"), "{k}");
         assert_eq!(

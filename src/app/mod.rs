@@ -10,8 +10,8 @@ pub use confirm::{Confirmation, Confirmer};
 pub use error::ServiceError;
 pub use progress::{EventLevel, NoProgress, ProgressSink};
 pub use service::{
-    ActionOutcome, ApiSearchPage, ApplyOptions, ApplyOutcome, BatchOp, OpnsenseService, RuleScope, SearchOptions,
-    SearchPage, ServiceAction, ServicePolicy, WriteOutcome,
+    ActionOutcome, ApiSearchPage, ApplyOptions, ApplyOutcome, OpnsenseService, RuleScope, SearchOptions, SearchPage,
+    ServiceAction, ServicePolicy, WriteOutcome,
 };
 
 #[cfg(test)]

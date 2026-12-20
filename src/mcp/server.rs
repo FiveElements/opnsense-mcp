@@ -140,6 +140,10 @@ pub struct KindArgs {
     /// appliquée ; sans cela l'apply est refusé (refused_stale). La dérive est montrée à l'humain qui confirme.
     #[serde(default)]
     pub accept_drift: bool,
+    /// Au lieu d'appliquer : défaire les écritures non appliquées de ce processus pour cette cible (chaque objet
+    /// revient à son état d'avant ; rien n'est chargé). Confirmation de l'utilisateur humain.
+    #[serde(default)]
+    pub rollback_pending: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -429,7 +433,8 @@ impl OpnsenseMcp {
 
     #[tool(
         description = "Modifie les champs donnés d'un objet (patch partiel) et renvoie le diff. dry_run=true pour seulement voir le diff. Kind « settings » : sans uuid, champs pointés de get, confirmation de l'utilisateur humain. Sauvegarde automatique avant écriture ; actif après apply.",
-        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+        // Non idempotent : `<generate>` produit une nouvelle clé à chaque appel, et chaque appel entre dans le changeset.
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn update(
         &self,
@@ -479,7 +484,7 @@ impl OpnsenseMcp {
     }
 
     #[tool(
-        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain (apply_needs_confirmation dans list_kinds), renforcée quand apply_risk=critical : pare-feu et NAT, interfaces, routes et passerelles, VPN. Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x). Refusé (refused_stale) si la configuration a changé hors de ce MCP depuis la première écriture non appliquée (accept_drift=true pour l'accepter). Si OPNsense refuse l'apply, les écritures en attente sont défaites (pre-images rejouées en ordre inverse) : status not_loaded ou partial_rollback_failed, avec mutations, diff masqué et autres cibles en attente (pending_targets).",
+        description = "Applique toutes les modifications en attente du module d'un type (reconfigure du service), pas seulement la dernière écriture. Demande une confirmation à l'utilisateur humain (apply_needs_confirmation dans list_kinds), renforcée quand apply_risk=critical : pare-feu et NAT, interfaces, routes et passerelles, VPN. Pare-feu : sauvegarde, rechargement puis vérification que l'API répond (pas de rollback automatique sur OPNsense 26.x). Refusé (refused_stale) si la configuration a changé hors de ce MCP depuis la première écriture non appliquée (accept_drift=true pour l'accepter). Si OPNsense refuse l'apply, les écritures en attente sont défaites (chaque objet revient à son état d'avant) puis le service est relancé : status not_loaded, service_maybe_stopped ou partial_rollback_failed, avec mutations, diff masqué et autres cibles en attente (pending_targets). Un apply qui recharge pf (pare-feu, alias, groupes, dnsmasq, portail captif, IPsec, interfaces, routes, Tor, WireGuard) charge aussi les règles et NAT en attente (loaded_targets) et passe par le contrôle anti-lockout. rollback_pending=true : défaire les écritures en attente au lieu d'appliquer.",
         // Non idempotent : chaque appel recharge le service (coupures possibles), même sans changement en attente.
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -487,7 +492,7 @@ impl OpnsenseMcp {
         // Observateur pris sur la requête d'origine : son progressToken reste valable pendant toute la tâche.
         let observer = self.observer(&round.ctx);
         let svc = self.svc.clone();
-        let opts = ApplyOptions { accept_drift: a.accept_drift };
+        let opts = ApplyOptions { accept_drift: a.accept_drift, rollback_pending: a.rollback_pending };
         let op: tasks::TaskOperation = Box::new(move |c| {
             Box::pin(async move { tool_result(svc.apply_with(a.kind, opts, c.as_ref(), &observer).await) })
         });
