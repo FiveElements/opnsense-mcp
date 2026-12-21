@@ -29,6 +29,14 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
   ensuite) ; le skill `firewall-change` recommande `apply(firewall.alias)` pour un lot qui touche des alias,
   `apply(firewall.rule)` ne rechargeant pas les tables d'alias.
 
+## [0.3.4](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.3...v0.3.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* **client:** écritures sur connexion neuve ; apply des alias annonce le rechargement complet ([f7e09ad](https://github.com/FiveElements/opnsense-mcp/commit/f7e09ad9c9653d75067f3d6771acf015ed258291))
+* **securite:** masquer le diff de config.xml renvoyé par apply et le remettre dans le bon sens ([75d48ef](https://github.com/FiveElements/opnsense-mcp/commit/75d48ef9e19a84d868c4d22e99f0c1696ce34358))
+
 ## [0.3.3](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.2...v0.3.3) (2026-12-20)
 
 ### Corrections
