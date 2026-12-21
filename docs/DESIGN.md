@@ -35,7 +35,8 @@
 - `wireguard/service/show` : un pair runtime sans `name` n'existe plus en configuration → changement en attente d'apply.
 - `core/backup/download/this` renvoie la dernière révision de `/conf/backup`.
 - `core/backup/backups/this` → `{items:[{id, time, time_iso, username, description, filesize}]}` (5 plus récentes, `id` = nom
-  de fichier de la révision) ; `core/backup/diff/this/{a}/{b}` → `{items:[lignes de diff unifié]}` du `config.xml` **brut**.
+  de fichier de la révision) ; `core/backup/diff/this/{a}/{b}` → `{items:[lignes de diff unifié]}` du `config.xml` **brut**, de `b` (`---`) vers
+  `a` (`+++`) : `api_get` transmet cet ordre tel quel ; `config_diff` appelle `{récente}/{référence}` (ancien → nouveau).
 - Bug 26.7.11 : une réponse de plus d'environ 64 Ko est servie en chunked corrompu → toute recherche est paginée par 50 lignes
   (`search`, empreintes, vérifications, listes internes, `rowCount`/`limit` par défaut d'`api_get`). Un corps interrompu par
   une erreur de décodage chunked, ou un JSON illisible au-delà de ~60 Ko, devient `ApiError::Oversized` : « réponse > 64 Ko
