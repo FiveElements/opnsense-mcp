@@ -1212,6 +1212,9 @@ mod tests {
         ("acmeclient.actions.action", "sftp_host", "attacker.example", false),
         ("haproxy.settings.frontend", "customOptions", "http-request lua.x", false),
         ("haproxy.settings.backend", "customOptions", "http-request lua.x", false),
+        ("haproxy.settings.server", "advanced", "check-ssl verify none", false),
+        ("haproxy.settings.action", "custom", "http-request lua.x", false),
+        ("haproxy.settings.acl", "custom_acl", "lua.x", false),
         ("cron.settings.job", "command", "system reboot", false),
     ];
 

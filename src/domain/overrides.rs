@@ -457,6 +457,18 @@ pub const OVERRIDES: &[Override] = &[
         ..Override::new("haproxy.settings.backend")
     },
     Override {
+        exec_fields: &[ExecField::critical("advanced", "options brutes injectées dans la ligne server de HAProxy")],
+        ..Override::new("haproxy.settings.server")
+    },
+    Override {
+        exec_fields: &[ExecField::critical("custom", "règle brute injectée dans la configuration HAProxy")],
+        ..Override::new("haproxy.settings.action")
+    },
+    Override {
+        exec_fields: &[ExecField::critical("custom_acl", "condition brute injectée dans la configuration HAProxy")],
+        ..Override::new("haproxy.settings.acl")
+    },
+    Override {
         exec_fields: &[
             ExecField::forbidden("remote_ssh_command", "commande shell exécutée par SSH sur un hôte distant"),
             ExecField::values(
