@@ -12,7 +12,7 @@ pub use progress::{EventLevel, NoProgress, ProgressSink};
 pub use service::batch::{BatchItemOutcome, BatchOp, BatchOutcome, BatchVerb, MAX_BATCH_OPS};
 pub use service::{
     ActionOutcome, ApiSearchPage, ApplyOptions, ApplyOutcome, OpnsenseService, RuleScope, SearchOptions, SearchPage,
-    ServiceAction, ServicePolicy, WriteOutcome,
+    ServiceAction, ServicePolicy, WriteOutcome, confirmation_needs,
 };
 
 #[cfg(test)]

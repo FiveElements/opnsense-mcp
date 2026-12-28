@@ -123,7 +123,7 @@ impl OpnsenseService {
             self.ensure_writable(spec)?;
         }
         // Verrou avant la lecture : le diff confirmé et la pre-image sont ceux de l'état écrit.
-        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes(confirmer).await?) };
         let model = self.settings_model(spec).await?;
         let (fields, collections) = split_settings(&model, &|f| spec.separator(f));
         let mut leaves = Vec::new();
@@ -166,10 +166,11 @@ impl OpnsenseService {
         self.require_confirmation(
             confirmer,
             &format!(
-                "Modifier les réglages {} ? {}.{}",
+                "Modifier les réglages {} ? {}.{}{}",
                 spec.id,
                 super::changes_line(&base.changes),
-                Self::write_warning(spec)
+                Self::write_warning(spec),
+                super::object_digest(&Value::Object(fields.clone()))
             ),
         )
         .await?;
@@ -197,8 +198,9 @@ impl OpnsenseService {
             enabled: None,
             preimage: Some(Value::Object(preimage)),
             cascade: vec![],
-            shown: format!("modifier {} : {}", spec.id, super::changes_line(&base.changes)),
+            shown: format!("modifier {} : {}", spec.id, super::loaded_changes(&base.changes)),
         };
+        Self::ensure_not_cancelled(confirmer)?;
         let (backup, reference) = self.pre_write_unit(spec).await?;
         let done = self.commit_unit(op).await?;
         Ok(WriteOutcome {

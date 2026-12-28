@@ -34,7 +34,8 @@
 - `search_rule` mêle règles utilisateur et règles automatiques/legacy (`is_automatic`, `legacy`) : ces dernières sont en lecture seule (paramètre `scope`).
 - `wireguard/service/show` : un pair runtime sans `name` n'existe plus en configuration → changement en attente d'apply.
 - `core/backup/download/this` renvoie la dernière révision de `/conf/backup`.
-- `core/backup/backups/this` → `{items:[{id, time, time_iso, username, description, filesize}]}` (5 plus récentes, `id` = nom
+- `core/backup/backups/this` → `{items:[{id, time, time_iso, username, description, filesize}]}` (toutes celles que garde OPNsense,
+  `system > backupcount`, 100 par défaut ; `id` = nom
   de fichier de la révision) ; `core/backup/diff/this/{a}/{b}` → `{items:[lignes de diff unifié]}` du `config.xml` **brut**, de `b` (`---`) vers
   `a` (`+++`) : `api_get` transmet cet ordre tel quel ; `config_diff` appelle `{récente}/{référence}` (ancien → nouveau).
 - Bug 26.7.11 : une réponse de plus d'environ 64 Ko est servie en chunked corrompu → toute recherche est paginée par 50 lignes
@@ -62,8 +63,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   après l'accord (l'humain peut mettre des minutes à répondre).
   **Limite** : un changement GUI enregistré mais non appliqué **avant** notre première écriture fait partie de l'état de départ et
   sera chargé. Il est signalé (`warnings`, et dans la question posée à l'humain) quand la révision de départ date de moins de 24 h
-  et vient d'un autre compte que celui du MCP (appris de la révision créée par sa première écriture). Les révisions d'autres
-  comptes postérieures à la référence sont listées à l'apply (`foreign_revisions`, 5 révisions visibles au plus). Faux positif
+  et vient d'un autre compte que celui du MCP (auteur de la révision dont la description cite le chemin de sa première écriture : une
+  révision GUI intercalée n'est pas prise pour la sienne). Les révisions d'autres
+  comptes postérieures à la référence sont listées à l'apply (`foreign_revisions`, dans la limite de l'historique gardé par OPNsense). Faux positif
   connu : une écriture qui change le libellé affiché dans une autre collection de la même cible (ex. CIDR d'un subnet vu
   depuis les réservations) est vue comme une dérive.
 - **Pre-images et rollback** : avant chaque update/toggle/delete, l'objet brut (`get_*`, secrets compris, en mémoire
@@ -112,19 +114,24 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   (`KindSpec::reloads_filter`, voir Pare-feu) : `loaded_targets`, contrôle de dérive, liste dans la question, fermeture après
   succès. Les autres cibles en attente sont listées (`pending_targets`). Le lot transactionnel (`transaction`) est **retiré** :
   jamais exposé en MCP, il contournait la confirmation par écriture et l'anti-lockout avant écriture.
-- **Confirmations** : create (types `critical_writes`, modules critiques ou apply qui recharge pf), update critique, toggle
+- **Confirmations** : create (types `critical_writes`, modules critiques ou apply qui recharge pf), update (types `critical_writes`,
+  kinds « settings », ou changement de `enabled`/`disabled` : mêmes règles que toggle, aussi dans un lot), toggle
   (désactivation, bascule, activation dans un module critique ; déjà dans l'état demandé → aucune écriture), delete et apply
+  (besoin réel par opération : champ `confirmation` de `list_kinds`, `confirmation_needs`)
   montrent les **valeurs** masquées (`champ : «avant» → «après»`, `sanitize` retire contrôles, bidi, largeur nulle et
-  séparateurs de ligne via `text::for_human`, qui annonce aussi la troncature). La question d'apply liste **exactement** les mutations chargées (cible et cibles chargées, 15 lignes
-  au plus) et une **empreinte salée** (SHA-256, sel aléatoire du processus) de leur contenu exact, secrets compris : liée au
-  message, donc à l'accord MRTR, elle change dès que le contenu change. La suppression porte l'empreinte de l'objet et de ses
-  rattachés. Une requête annulée (`notifications/cancelled`, `tasks/cancel`) avant le premier effet ne fait rien, même avec
-  un accord (`Confirmer::is_cancelled`, erreur `cancelled`). Le verrou d'écriture s'attend 150 s au plus (`busy`) : plus que le délai de réponse d'une
-  confirmation (`CONFIRMATION_TTL`, 120 s), sous assertion de compilation ; l'annulation de la requête interrompt l'attente.
+  séparateurs de ligne via `text::for_human`, qui annonce aussi la troncature). La question d'apply liste **exactement** les mutations chargées (cible et cibles chargées),
+  une ligne par écriture, sans en omettre ni tronquer les valeurs (longue liste : ajouts et retraits) ; au-delà de 60 000 caractères
+  l'apply est refusé en citant les issues (`rollback_pending=true`, dont la question peut être résumée, ou lots plus petits). Elle porte une **empreinte salée** (SHA-256, sel aléatoire du processus) de leur contenu exact, secrets compris : liée au
+  message, donc à l'accord MRTR, elle change dès que le contenu change. La suppression, le toggle et l'update portent
+  l'empreinte de l'objet entier (et des rattachés pour la suppression). Une requête annulée (`notifications/cancelled`, `tasks/cancel`) avant le premier effet ne fait rien, même avec
+  un accord (`Confirmer::is_cancelled`, erreur `cancelled`) : contrôlée après l'accord puis juste avant le premier effet, jamais
+  au milieu d'une écriture. Le verrou d'écriture s'attend 150 s au plus (`busy`) : plus que le délai de réponse d'une
+  confirmation (`CONFIRMATION_TTL`, 120 s), sous assertion de compilation ; l'annulation (requête ou tâche) interrompt
+  l'attente du verrou (`Confirmer::cancelled`) comme celle de la réponse.
 - **Durée de vie** : les changesets vivent en mémoire du processus. Au redémarrage, pre-images et empreintes sont perdues ;
   seuls restent les marqueurs `.keep`. Gestion unique (`backup::STALE_PIN_AGE`, 7 jours) : signalés au démarrage
   (journal, `FsBackupStore::pins_at_startup`) puis à la première écriture ou au premier apply (avertissement et question
-  d'apply, `OpnsenseService::orphan_pins`) ; levés **seulement** au-delà de 7 jours, à ce moment-là (un marqueur plus récent
+  d'apply, `OpnsenseService::orphan_pins` ; répétés jusqu'à un apply réussi) ; levés **seulement** au-delà de 7 jours, à ce moment-là (un marqueur plus récent
   peut protéger la référence d'une autre instance vivante). Un marqueur dont la sauvegarde a disparu est retiré. L'arrêt
   attend les opérations en cours (voir « Cycle de vie ») pour ne pas couper un apply ou un rollback.
 - **Erreurs typées** : champ `code` stable (`declined`, `busy`, `cancelled`, `lockout_refused`, `concurrent_modification`,
@@ -157,7 +164,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   l'id canonique est renvoyé en sortie. Le schéma JSON est une chaîne à motif, sans énumération (le registre est trop grand).
 - **Risque → confirmation** (`KindSpec::derive_risk`) : tout type qui a un apply demande une confirmation ; `apply_risk = critical`
   (message « OPÉRATION CRITIQUE ») pour `CRITICAL_APPLY_MODULES` (pare-feu et NAT, interfaces, routes, passerelles, IPsec, OpenVPN,
-  WireGuard, FRR, autres VPN) et pour tout `FirewallReload` ; `critical_writes` (create/update/toggle confirmés) pour
+  WireGuard, FRR, autres VPN) et pour tout `FirewallReload` ; `critical_writes` (toute écriture confirmée ; à `false`, d'autres règles peuvent quand même en demander une) pour
   `CRITICAL_WRITE_MODULES` (interfaces, routes, routing, trust) et par surcharge (Kea subnet et peer, WireGuard server, NAT, ACL
   Unbound, plages dnsmasq…). Delete est toujours confirmé ; désactiver ou basculer aussi.
 - **Comportements génériques du service** (objectif : aucun test sur l'identité d'un kind dans `app/service.rs` ; restent
@@ -420,8 +427,12 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   l'interface d'arrivée de ses propres états pf, à défaut à l'interface dont le réseau la contient. **Avant/après**
   (`lockout::assess`) : l'état de départ est reconstitué en défaisant les mutations en attente du MCP (pre-images) sur les
   règles relues ; un refus certain n'est refusé que s'il est nouveau, ou si l'état de départ est inconnu (mutation
-  indéterminée, groupes modifiés, dérive ou révision d'un autre compte), ou s'il bloquait déjà le chemin actuel du MCP
+  indéterminée, groupes modifiés, dérive, révision d'un autre compte, ou historique trop court pour l'exclure), ou s'il bloquait déjà le chemin actuel du MCP
   (contradiction : modification non appliquée hors MCP). Un blocage pré-existant ailleurs n'est qu'un avertissement.
+  Toutes les adresses résolues de l'API sont évaluées (4 au plus) ; une adresse que le MCP n'utilise pas ne fait refuser que si le
+  chemin du MCP est inconnu, sinon le risque est cité. Critères non simulés (planification, marquage, TOS, `received-on`,
+  passerelle imposée…) : « possible », jamais certain. Contrôle **rejoué après l'accord** (`lockout_recheck` : apply, action,
+  `service_control`) : verdict aggravé → `lockout_refused`.
   Certain et nouveau → `lockout_refused`, impossible à contourner par une confirmation ; incertain (alias, source non résolue…) → avertissement dans la confirmation renforcée ; lecture impossible ou
   aucune règle automatique lue (réponse inattendue) → contrôle déclaré incomplet ou seulement « possible ».
 - **`alias_util`** (effet immédiat sur une table pf, hors changeset) : table système (`sshlockout`, `virusprot`, `bogons`,
@@ -455,7 +466,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
     set » et un Accepter sans contenu valait refus : l'agent rappelait l'outil et la question revenait en boucle.
     L'accord reste humain : seul le client hôte remplit `inputResponses` ou répond à l'élicitation, et le jeton MRTR lie
     toujours la réponse à la question exacte ;
-  - client sans élicitation : refus (`Unavailable`) ; `OPNSENSE_SKIP_CONFIRMATION` : `AlwaysApprove`, annoncé partout :
+  - client sans élicitation : refus (`Unavailable`) ; `OPNSENSE_SKIP_CONFIRMATION` : accord automatique, annoncé partout :
     instructions du serveur, descriptions des outils qui parlent de confirmation (`metadata::disclose_skipped_confirmations`),
     résultats (`confirmation: "disabled"`, `next_step` qui n'annonce plus de question, texte régénéré).
   Un agent ne peut pas forger l'accord par ses appels d'outil : `inputResponses`/`requestState` sont des champs du protocole
@@ -497,7 +508,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   reste non déclaré : la liste est fixe.
 - **Tasks** (SEP-2663) : `apply`, `action` (hors `dry_run`) et `service_control` deviennent des tâches (`TaskManager` de rmcp, TTL 10 min, sondage 500 ms) quand
   le client déclare `io.modelcontextprotocol/tasks`. Confirmation dans la tâche (`TaskContext::request_input` → `input_required`,
-  réponse par `tasks/update`, délai 120 s) ; `tasks/cancel` n'est honoré qu'avant l'accord (statut `cancelled`), jamais au milieu
+  réponse par `tasks/update`, délai 120 s) ; `tasks/cancel` est honoré jusqu'au premier effet (attente du verrou comprise, même sans
+  question posée ; statut `cancelled`), jamais au milieu
   d'un rechargement. `notifications/tasks` : envoyées au mieux par un observateur de l'état ; rmcp 3.16 ne sait pas les router par
   `subscriptions/listen` (pas de filtre par tâche), donc elles n'arrivent que sur une session (stdio) — sinon `tasks/get`.
 - **Tâches et sessions** : `tasks/get`, `tasks/update` (réponse à la confirmation) et `tasks/cancel` sont refusés (« tâche

@@ -17,8 +17,8 @@
 //! écritures en attente** : la simulation est faite avant (état de départ, nos écritures défaites) et après
 //! ([`assess`]) ; un refus déjà présent avant n'est qu'un avertissement, sauf sur le chemin par lequel le MCP joint
 //! l'API en ce moment (la configuration enregistrée contredit alors celle chargée : refus prudent). Un verdict
-//! **possible** (alias, source restreinte, interface inconnue, aucune règle automatique lue…) exige une confirmation
-//! renforcée.
+//! **possible** (alias, source restreinte, interface inconnue, critère non simulé comme une passerelle forcée ou une
+//! planification, aucune règle automatique lue…) exige une confirmation renforcée.
 //!
 //! Chemin évalué : quand l'adresse source du MCP est connue, seule l'interface par laquelle il joint l'API (états pf
 //! TCP établis de cette source ; états illisibles : interface dont le réseau la contient, [`mcp_arrival`]) ; sinon
@@ -58,6 +58,9 @@ pub struct ApiTarget {
     pub networks: Vec<(String, IpAddr, u8)>,
     /// `true` : `arrival` est le chemin par lequel le MCP lui-même joint l'API en ce moment ([`mcp_arrival`]).
     pub observed: bool,
+    /// Périphérique de chaque interface (`opt4` → `wg1`), pour l'appartenance aux groupes système
+    /// ([`SYSTEM_GROUPS`]).
+    pub devices: Vec<(String, String)>,
 }
 
 impl ApiTarget {
@@ -74,6 +77,24 @@ impl ApiTarget {
             return self.arrival.clone();
         }
         self.interfaces.iter().map(|i| Arrival { interface: i.clone(), groups: self.groups.clone() }).collect()
+    }
+}
+
+/// Groupes d'interfaces créés par OPNsense (`GroupField::getStaticChildren`) : leurs membres, rattachés par
+/// `ifconfig … group` au démarrage du service, ne figurent pas dans `firewall/group/search_item`.
+const SYSTEM_GROUPS: [&str; 3] = ["wireguard", "openvpn", "enc0"];
+
+/// Groupe système d'un périphérique (`wg1` → `wireguard`, `ovpns2` → `openvpn`).
+fn system_group(device: &str) -> Option<&'static str> {
+    let numbered = |prefix: &str| {
+        device.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if numbered("wg") {
+        Some("wireguard")
+    } else if numbered("ovpns") || numbered("ovpnc") {
+        Some("openvpn")
+    } else {
+        (device == "enc0").then_some("enc0")
     }
 }
 
@@ -130,6 +151,13 @@ impl Hit {
     }
     fn or(self, other: Hit) -> Hit {
         self.max(other)
+    }
+    fn negate(self) -> Hit {
+        match self {
+            Hit::No => Hit::Yes,
+            Hit::Maybe => Hit::Maybe,
+            Hit::Yes => Hit::No,
+        }
     }
 }
 
@@ -233,15 +261,16 @@ fn address_hit(raw: &str, target: &ApiTarget) -> Hit {
                 Some(_) => Hit::No,
                 None => Hit::Maybe,
             }
-        } else if let Some(ifname) = lower.strip_suffix("ip") {
-            // « lanip » : adresse du pare-feu sur l'interface
+        } else if let Some(ifname) = item.strip_suffix("ip").filter(|n| looks_like_interface(n)) {
+            // « lanip » : adresse du pare-feu sur l'interface. Comme `Rule::loadAliasMap`, seulement pour `wan`, `lan`
+            // et `optN`, casse comprise : « FW_VIP », « mgmt_ip » ou « LANIP » sont des alias.
             interface_name_hit(ifname, target)
-        } else if target.interfaces.iter().any(|i| i.eq_ignore_ascii_case(&lower)) {
+        } else if target.interfaces.iter().any(|i| i == item) {
             // « lan » : réseau de l'interface, qui contient l'adresse du pare-feu sur cette interface
             Hit::Yes
-        } else if let Some(hit) = ip.and_then(|ip| network_hit(&lower, ip, target)) {
+        } else if let Some(hit) = ip.and_then(|ip| network_hit(item, ip, target)) {
             hit
-        } else if looks_like_interface(&lower) && !target.interfaces.is_empty() {
+        } else if looks_like_interface(item) && !target.interfaces.is_empty() {
             Hit::No
         } else {
             // alias (hôtes, réseaux, GeoIP…) ou interface inconnue : non résolu
@@ -268,8 +297,7 @@ fn interface_name_hit(name: &str, target: &ApiTarget) -> Hit {
 
 /// Réseau d'une interface (`lan`) contenant `ip` ; `None` si le réseau de ce nom est inconnu.
 fn network_hit(name: &str, ip: IpAddr, target: &ApiTarget) -> Option<Hit> {
-    let nets: Vec<&(String, IpAddr, u8)> =
-        target.networks.iter().filter(|(i, _, _)| i.eq_ignore_ascii_case(name)).collect();
+    let nets: Vec<&(String, IpAddr, u8)> = target.networks.iter().filter(|(i, _, _)| i == name).collect();
     if nets.is_empty() {
         return None;
     }
@@ -288,18 +316,31 @@ fn interfaces_hit(raw: &str, negated: bool, target: &ApiTarget) -> Hit {
         return Hit::Maybe;
     }
     let covered = |a: &Arrival| {
-        let listed = items
-            .iter()
-            .any(|i| i.eq_ignore_ascii_case(&a.interface) || a.groups.iter().any(|g| g.eq_ignore_ascii_case(i)));
-        listed != negated
+        let listed = items.iter().fold(Hit::No, |acc, i| {
+            acc.or(if i.eq_ignore_ascii_case(&a.interface) || a.groups.iter().any(|g| g.eq_ignore_ascii_case(i)) {
+                Hit::Yes
+            } else {
+                system_group_hit(i, a, target)
+            })
+        });
+        if negated { listed.negate() } else { listed }
     };
-    let n = arrivals.iter().filter(|a| covered(a)).count();
-    if n == arrivals.len() {
-        Hit::Yes
-    } else if n == 0 {
-        Hit::No
-    } else {
-        Hit::Maybe
+    let hits: Vec<Hit> = arrivals.iter().map(covered).collect();
+    if hits.iter().all(|h| *h == hits[0]) { hits[0] } else { Hit::Maybe }
+}
+
+/// Une règle sur un groupe système couvre-t-elle l'interface d'arrivée ? D'après son périphérique ; inconnu :
+/// peut-être.
+fn system_group_hit(group: &str, arrival: &Arrival, target: &ApiTarget) -> Hit {
+    let Some(group) = SYSTEM_GROUPS.iter().find(|g| g.eq_ignore_ascii_case(group)) else { return Hit::No };
+    // Arrivée connue par son seul groupe (tunnel non assigné, voir [`admin_flows`]).
+    if SYSTEM_GROUPS.contains(&arrival.interface.as_str()) {
+        return Hit::No;
+    }
+    match target.devices.iter().find(|(i, _)| i.eq_ignore_ascii_case(&arrival.interface)) {
+        Some((_, device)) if system_group(device) == Some(group) => Hit::Yes,
+        Some(_) => Hit::No,
+        None => Hit::Maybe,
     }
 }
 
@@ -332,7 +373,6 @@ fn source_hit(net: &str, negated: bool, port: &str, target: &ApiTarget) -> Hit {
         Hit::Maybe
     } else {
         items.iter().fold(Hit::No, |acc, item| {
-            let lower = item.to_ascii_lowercase();
             let per_client: Vec<Option<bool>> = target
                 .clients
                 .iter()
@@ -340,7 +380,7 @@ fn source_hit(net: &str, negated: bool, port: &str, target: &ApiTarget) -> Hit {
                     if let Some((n, b)) = parse_cidr(item) {
                         Some(cidr_contains(n, b, *c))
                     } else {
-                        network_hit(&lower, *c, target).map(|h| h == Hit::Yes)
+                        network_hit(item, *c, target).map(|h| h == Hit::Yes)
                     }
                 })
                 .collect();
@@ -364,6 +404,29 @@ fn source_hit(net: &str, negated: bool, port: &str, target: &ApiTarget) -> Hit {
     }
 }
 
+/// Critères de pf non évalués par la simulation qui peuvent écarter la règle (ou, pour une règle `pass`, en détourner
+/// le trafic) : planification, marque, interface de réception, TOS, priorité VLAN, passerelle forcée (route-to) et
+/// `divert-to`. Une passerelle est sans effet sur un refus (`FilterRule::parseFilterRules` la retire).
+fn unmodelled(row: &Value) -> bool {
+    let set = |f: &str| !text(row, f).is_empty();
+    ["sched", "tagged", "received-on", "tos"].iter().any(|f| set(f))
+        // règles automatiques : `prio` y est l'ordre d'évaluation, pas la priorité VLAN
+        || (!is_automatic(row) && set("prio"))
+        || (action(row) == "pass" && (set("gateway") || set("divert-to")))
+}
+
+/// Drapeaux TCP exigés par la règle (`tcpflags1` levés parmi `tcpflags2`) : satisfaits par un SYN (nouvelle
+/// connexion) ?
+fn flags_hit(row: &Value) -> Hit {
+    let mask = list(&text(row, "tcpflags2").to_ascii_lowercase());
+    if mask.is_empty() || truthy(row, "tcpflags_any") || !text(row, "protocol").eq_ignore_ascii_case("tcp") {
+        return Hit::Yes;
+    }
+    let wanted = list(&text(row, "tcpflags1").to_ascii_lowercase());
+    let syn = mask.iter().any(|f| f == "syn");
+    if wanted.iter().all(|f| f == "syn") && wanted.is_empty() != syn { Hit::Yes } else { Hit::Maybe }
+}
+
 /// Une règle de filtrage (forme MVC) laisse-t-elle passer ou bloque-t-elle le trafic vers l'API ?
 fn filter_hit(row: &Value, target: &ApiTarget) -> Hit {
     let enabled = text(row, "enabled").is_empty() || truthy(row, "enabled");
@@ -379,8 +442,9 @@ fn filter_hit(row: &Value, target: &ApiTarget) -> Hit {
         .and(protocol_hit(&text(row, "protocol")))
         .and(port_hit(&text(row, "destination_port"), target.port))
         .and(address_hit(&text(row, "destination_net"), target))
-        .and(source_hit(&text(row, "source_net"), truthy(row, "source_not"), &text(row, "source_port"), target));
-    if truthy(row, "destination_not") {
+        .and(source_hit(&text(row, "source_net"), truthy(row, "source_not"), &text(row, "source_port"), target))
+        .and(flags_hit(row));
+    if truthy(row, "destination_not") || unmodelled(row) {
         hit = hit.and(Hit::Maybe);
     }
     hit
@@ -415,7 +479,9 @@ fn order_key(row: &Value, target: &ApiTarget) -> (u64, u64) {
             0
         } else if ifaces.len() != 1 || truthy(row, "interfacenot") {
             200_000
-        } else if target.all_groups.iter().any(|g| g.eq_ignore_ascii_case(&ifaces[0])) {
+        } else if target.all_groups.iter().any(|g| g.eq_ignore_ascii_case(&ifaces[0]))
+            || SYSTEM_GROUPS.iter().any(|g| g.eq_ignore_ascii_case(&ifaces[0]))
+        {
             300_000
         } else {
             400_000
@@ -578,7 +644,7 @@ pub fn analyze(target: &ApiTarget, rules: &Ruleset<'_>) -> Vec<Finding> {
                     &text(row, "source.port"),
                     target,
                 ));
-            if truthy(row, "destination.not") {
+            if truthy(row, "destination.not") || !text(row, "tagged").is_empty() {
                 hit = hit.and(Hit::Maybe);
             }
             if hit == Hit::No {
@@ -669,6 +735,51 @@ pub fn assess(target: &ApiTarget, before: Option<&Ruleset<'_>>, after: &Ruleset<
     out
 }
 
+/// [`assess`] pour chaque adresse de l'API : `target`, puis `others` quand le nom d'hôte en a plusieurs (double pile ;
+/// le client HTTP peut utiliser l'une ou l'autre). Une adresse par laquelle le MCP est vu passer compte autant que
+/// `target`. Une autre ne fait refuser que si le blocage est nouveau **et** que le chemin du MCP est inconnu ; sinon ses
+/// blocages certains nouveaux sont signalés comme possibles (une IPv6 volontairement fermée ne refuse pas tout apply).
+pub fn assess_all(
+    target: &ApiTarget,
+    others: &[ApiTarget],
+    before: Option<&Ruleset<'_>>,
+    after: &Ruleset<'_>,
+) -> Assessment {
+    fn add(list: &mut Vec<Finding>, f: Finding) {
+        if !list.iter().any(|o| o.kind == f.kind && o.uuid == f.uuid) {
+            list.push(f);
+        }
+    }
+    let mut out = assess(target, before, after);
+    for t in others {
+        let address = t.ip().map(|ip| format!(" ; adresse {ip} de l'API")).unwrap_or_default();
+        let labelled = |f: Finding, severity: Severity, note: &str| Finding {
+            reason: format!("{}{address}{note}", f.reason),
+            severity,
+            ..f
+        };
+        let a = assess(t, before, after);
+        for f in a.refused {
+            if t.observed || (!target.observed && before.is_some()) {
+                add(&mut out.refused, labelled(f, Severity::Certain, ""));
+            } else {
+                let note = ", que le MCP n'utilise pas à sa connaissance";
+                add(&mut out.possible, labelled(f, Severity::Possible, note));
+            }
+        }
+        for f in a.preexisting {
+            // Chemin du MCP observé ailleurs : blocage sans effet sur lui et déjà là, rien à signaler.
+            if !target.observed {
+                add(&mut out.possible, labelled(f, Severity::Possible, ", blocage déjà présent"));
+            }
+        }
+        for f in a.possible {
+            add(&mut out.possible, labelled(f, Severity::Possible, ""));
+        }
+    }
+    out
+}
+
 /// État pf entrant d'une connexion TCP établie dans les deux sens (`ESTABLISHED:ESTABLISHED`) : un SYN usurpé ou
 /// une connexion en cours d'ouverture ou de fermeture n'en est pas un.
 fn established_inbound(s: &Value) -> bool {
@@ -751,7 +862,9 @@ pub fn admin_flows(states: &[Value], interfaces: &[Value], ip: IpAddr, port: u16
                     || (!shown.is_empty() && (text(i, "description") == shown || text(i, "identifier") == shown))
             })
             .map(|i| text(i, "identifier"))
-            .filter(|i| !i.is_empty());
+            .filter(|i| !i.is_empty())
+            // Tunnel non assigné : sans identifiant, il n'est visé que par les règles de son groupe système.
+            .or_else(|| system_group(&dev).map(str::to_owned));
         if let Some(ident) = ident
             && !arrival.contains(&ident)
         {
@@ -764,6 +877,12 @@ pub fn admin_flows(states: &[Value], interfaces: &[Value], ip: IpAddr, port: u16
         }
     }
     (arrival, clients)
+}
+
+/// Périphérique de chaque interface (`identifier`, `device`) d'après `interfaces_info`.
+pub fn devices_of(rows: &[Value]) -> Vec<(String, String)> {
+    let device = |r: &Value| Some(text(r, "device")).filter(|d| !d.is_empty()).unwrap_or_else(|| text(r, "if"));
+    rows.iter().map(|r| (text(r, "identifier"), device(r))).filter(|(i, d)| !i.is_empty() && !d.is_empty()).collect()
 }
 
 /// Réseaux des interfaces (`identifier`, réseau, préfixe) d'après `interfaces_info`.
@@ -892,6 +1011,101 @@ mod tests {
         assert_eq!(sev(json!({"action": "pass"})), None);
         assert_eq!(sev(json!({"direction": "out"})), None);
         assert_eq!(sev(json!({"ipprotocol": "inet6"})), None);
+    }
+
+    /// Seuls « wanip », « lanip » et « optNip » désignent une interface : tout autre nom en « ip » est un alias, non résolu.
+    #[test]
+    fn aliases_ending_in_ip_are_not_interface_addresses() {
+        let t = lan();
+        for alias in ["FW_VIP", "mgmt_ip", "LANIP", "LAN", "ip"] {
+            let rules = with_allow(block(json!({"destination_net": alias})));
+            assert_eq!(analyze_filter(&t, &rules).first().map(|f| f.severity), Some(Severity::Possible), "{alias}");
+            assert_eq!(alias_findings(&t, &rules, alias).len(), 1, "{alias} : alias du trafic d'administration");
+            // pass vers cet alias : l'accès n'est pas tenu pour coupé
+            let pass = [block(json!({"action": "pass", "destination_net": alias})), default_deny()];
+            assert_eq!(analyze_filter(&t, &pass)[0].severity, Severity::Possible, "{alias}");
+        }
+        assert_eq!(address_hit("opt3ip", &t), Hit::No);
+        assert_eq!(address_hit("lanip", &t), Hit::Yes);
+    }
+
+    /// Critères non simulés : ni refus certain, ni accès tenu pour certain ; valeurs vides ou ordinaires sans effet.
+    #[test]
+    fn unmodelled_criteria_are_uncertain() {
+        let sev = |extra: Value| analyze_filter(&lan(), &with_allow(block(extra))).first().map(|f| f.severity);
+        for extra in
+            [json!({"sched": "nuit"}), json!({"tagged": "x"}), json!({"received-on": "wan"}), json!({"prio": "3"})]
+        {
+            assert_eq!(sev(extra.clone()), Some(Severity::Possible), "{extra}");
+        }
+        // passerelle ignorée par OPNsense sur un refus ; champs vides et SYN ordinaire
+        for extra in [
+            json!({"gateway": "WAN_GW"}),
+            json!({"sched": "", "tagged": "", "gateway": "", "prio": "", "tos": ""}),
+            json!({"tcpflags1": "syn", "tcpflags2": "syn,ack"}),
+            json!({"tcpflags1": "ack", "tcpflags2": "ack", "tcpflags_any": "1"}),
+        ] {
+            assert_eq!(sev(extra.clone()), Some(Severity::Certain), "{extra}");
+        }
+        assert_eq!(sev(json!({"tcpflags1": "ack", "tcpflags2": "syn,ack"})), Some(Severity::Possible));
+        // seule règle pass avec passerelle forcée ou planification : accès signalé, pas refusé
+        for extra in [json!({"gateway": "WAN_GW"}), json!({"sched": "jour"})] {
+            let mut pass = allow_lan();
+            pass.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let f = analyze_filter(&lan(), &[pass, default_deny()]);
+            assert_eq!(f[0].severity, Severity::Possible, "{extra}");
+        }
+        // `prio` d'une règle automatique : ordre d'évaluation
+        let auto = json!({"uuid": "a", "is_automatic": true, "action": "pass", "interface": "lan", "prio": 1});
+        assert!(analyze_filter(&lan(), &[auto, default_deny()]).is_empty());
+    }
+
+    /// Groupes système : appartenance d'après le périphérique, incertaine s'il est inconnu.
+    #[test]
+    fn system_groups_follow_the_arrival_device() {
+        let on = |device: Option<&str>| ApiTarget {
+            arrival: vec![Arrival { interface: "opt4".into(), groups: vec![] }],
+            devices: device.map(|d| ("opt4".to_owned(), d.to_owned())).into_iter().collect(),
+            ..lan()
+        };
+        assert_eq!(interfaces_hit("wireguard", false, &on(Some("wg1"))), Hit::Yes);
+        assert_eq!(interfaces_hit("wireguard", true, &on(Some("wg1"))), Hit::No);
+        assert_eq!(interfaces_hit("openvpn", false, &on(Some("ovpns1"))), Hit::Yes);
+        assert_eq!(interfaces_hit("wireguard", false, &on(Some("igb1"))), Hit::No);
+        assert_eq!(interfaces_hit("wireguard", false, &on(None)), Hit::Maybe);
+        // tunnel non assigné : arrivée connue par son groupe
+        let state = json!({"iface": "wg0", "direction": "in", "src_addr": "10.8.0.2", "dst_addr": "192.168.1.1",
+            "dst_port": "443"});
+        let info = [json!({"identifier": "", "device": "wg0"}), json!({"identifier": "lan", "device": "igb1"})];
+        let (arrival, _) = admin_flows(&[state], &info, "192.168.1.1".parse().unwrap(), 443);
+        assert_eq!(arrival, ["wireguard"]);
+    }
+
+    /// Nom à deux adresses : la seconde est évaluée aussi, sans refuser pour une adresse que le MCP n'utilise pas.
+    #[test]
+    fn every_resolved_address_is_assessed() {
+        let v4 = lan();
+        let v6 = ApiTarget { interfaces: vec!["lan".into()], ..ApiTarget::new("fd00::1", 443) };
+        let allow6 = block(json!({"uuid": "allow6", "action": "pass", "ipprotocol": "inet6", "destination_net": "any",
+            "destination_port": "", "sequence": "1000"}));
+        let before = vec![allow_lan(), allow6, default_deny()];
+        let mut after = before.clone();
+        after.push(block(json!({"uuid": "block6", "ipprotocol": "inet6"})));
+        let b = Ruleset { filter: &before, ..Default::default() };
+        let a = Ruleset { filter: &after, ..Default::default() };
+        let others = std::slice::from_ref(&v6);
+        // chemin du MCP inconnu : blocage nouveau refusé ; état de départ inconnu, signalé seulement
+        let new = assess_all(&v4, others, Some(&b), &a);
+        assert_eq!(new.refused.iter().map(|f| f.uuid.as_str()).collect::<Vec<_>>(), ["block6"]);
+        assert!(new.refused[0].reason.contains("adresse fd00::1"), "{:?}", new.refused);
+        let unknown = assess_all(&v4, others, None, &a);
+        assert!(unknown.refused.is_empty() && unknown.possible.len() == 1, "{unknown:?}");
+        // MCP observé en IPv4 : signalé s'il est nouveau, passé sous silence s'il était déjà là
+        let seen = ApiTarget { observed: true, ..v4.clone() };
+        let new = assess_all(&seen, others, Some(&b), &a);
+        assert!(new.refused.is_empty() && new.possible.len() == 1, "{new:?}");
+        let old = assess_all(&seen, others, Some(&a), &a);
+        assert!(old.refused.is_empty() && old.possible.is_empty() && old.preexisting.is_empty(), "{old:?}");
     }
 
     #[test]
