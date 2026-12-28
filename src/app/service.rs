@@ -1911,7 +1911,7 @@ impl OpnsenseService {
                     Self::write_warning(spec),
                     spec.exec_notice(&patch)
                 ) + &keygen_warning(keygen)
-                    + &object_digest(&current)),
+                    + &object_digest(spec, &current)),
             )
             .await?;
             self.recheck_confirmed(spec, uuid, &current, None).await?;
@@ -2097,7 +2097,7 @@ impl OpnsenseService {
                     sanitize(uuid),
                     self.summary(spec, &current),
                     if critical_module(spec) { Self::write_warning(spec) } else { "" },
-                    object_digest(&current)
+                    object_digest(spec, &current)
                 ),
             )
             .await?;
@@ -3411,8 +3411,8 @@ fn content_digest(values: &[&Value]) -> String {
 }
 
 /// Empreinte des valeurs enregistrées d'un objet ([`batch::stored`]), à la fin d'une question qui n'en montre qu'un résumé.
-fn object_digest(current: &Value) -> String {
-    format!(" Empreinte : {}.", content_digest(&[&batch::stored(current)]))
+fn object_digest(spec: &KindSpec, current: &Value) -> String {
+    format!(" Empreinte : {}.", content_digest(&[&batch::stored(spec, current)]))
 }
 
 /// Suppression d'un type à secret en écriture seule : la question dit qu'un rollback ne pourra pas le restaurer.

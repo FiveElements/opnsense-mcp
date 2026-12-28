@@ -170,7 +170,7 @@ impl OpnsenseService {
                 spec.id,
                 super::changes_line(&base.changes),
                 Self::write_warning(spec),
-                super::object_digest(&Value::Object(fields.clone()))
+                super::object_digest(spec, &Value::Object(fields.clone()))
             ),
         )
         .await?;
