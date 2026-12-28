@@ -320,7 +320,7 @@ impl Confirmer for Unavailable {
 /// Choix du mécanisme de confirmation d'un appel, puis mise en forme de sa réponse.
 pub enum Gate<'a> {
     /// MCP 2026-07-28 : MRTR.
-    Mrtr(MrtrConfirmer<'a>),
+    Mrtr(Box<MrtrConfirmer<'a>>),
     /// Élicitation classique (2025-06-18 / 2025-11-25), confirmation désactivée par l'utilisateur, ou impossibilité.
     Direct(Box<dyn Confirmer + 'a>),
 }
@@ -337,7 +337,7 @@ impl<'a> Gate<'a> {
         } else if !round.supports_elicitation() {
             direct(Box::new(Unavailable("le client MCP ne déclare pas l'élicitation")))
         } else {
-            Gate::Mrtr(MrtrConfirmer {
+            Gate::Mrtr(Box::new(MrtrConfirmer {
                 ledger,
                 tool: &round.tool,
                 args: &round.args,
@@ -346,13 +346,13 @@ impl<'a> Gate<'a> {
                 replay_used: AtomicBool::new(false),
                 pending: Mutex::new(None),
                 cancel,
-            })
+            }))
         }
     }
 
     pub fn confirmer(&self) -> &dyn Confirmer {
         match self {
-            Gate::Mrtr(c) => c,
+            Gate::Mrtr(c) => c.as_ref(),
             Gate::Direct(c) => c.as_ref(),
         }
     }

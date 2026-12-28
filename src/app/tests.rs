@@ -1398,7 +1398,7 @@ fn every_error_json_carries_its_code() {
             ServiceError::ApplyFailed {
                 kind: "kea.reservation",
                 message: "m".into(),
-                api: Some(rejected().to_json()),
+                api: Some(Box::new(rejected().to_json())),
                 reference: None,
                 state: ChangesetState::NotLoaded,
                 report: report(),

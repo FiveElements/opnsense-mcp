@@ -5,44 +5,68 @@ use serde_json::{Map, Value};
 use super::redact::{EMPTY, Redactor, SET, mask};
 
 /// Séparateur de liste d'un champ (`,` par défaut ; `\n` pour le contenu d'un alias de pare-feu).
-pub type Separators<'a> = &'a dyn Fn(&str) -> &'static str;
+pub type Separators<'a> = &'a dyn Fn(&str) -> &'a str;
 
 fn comma(_: &str) -> &'static str {
     ","
 }
 
-/// Aplatit les champs « select » (`{opt: {value, selected}}`) en liste de clés sélectionnées séparées par des virgules.
+/// Aplatit les champs « select » (`{opt: {value, selected}}`) en liste de clés sélectionnées séparées par des virgules,
+/// dans l'ordre d'OPNsense : ordre enregistré pour un champ `AsList` ou `<Sorted>`, sinon ordre des options.
 pub fn flatten(value: &Value) -> Value {
     flatten_with(value, &comma)
 }
 
-/// Comme [`flatten`], avec un séparateur propre à chaque champ (ex. `content` d'un alias : retour ligne).
+/// Comme [`flatten`], avec un séparateur propre à chaque champ (ex. `content` d'un alias : retour ligne), cherché sous
+/// son nom pointé complet.
 pub fn flatten_with(value: &Value, seps: Separators<'_>) -> Value {
+    flatten_in(value, "", &|field, keys| keys.join(seps(field)))
+}
+
+/// Comme [`flatten_with`], pour comparer deux lectures : les clés choisies d'un champ dont l'ordre n'a pas de sens
+/// (`ordered`) sont triées. OPNsense range alors les options par libellé : renommer un autre objet changerait l'ordre
+/// des clés sans que la valeur change.
+pub fn flatten_stable(value: &Value, seps: Separators<'_>, ordered: &dyn Fn(&str) -> bool) -> Value {
+    flatten_in(value, "", &|field, mut keys| {
+        if !ordered(field) {
+            keys.sort();
+        }
+        keys.join(seps(field))
+    })
+}
+
+fn flatten_in(value: &Value, field: &str, join: &dyn Fn(&str, Vec<String>) -> String) -> Value {
     match value {
-        Value::Object(map) if is_select(map) => Value::String(selected_keys(map).join(",")),
-        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), flatten_field(k, v, seps))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(|v| flatten_with(v, seps)).collect()),
+        v if is_select(v) => Value::String(join(field, selected_keys(v))),
+        Value::Object(map) => {
+            let full = |k: &str| if field.is_empty() { k.to_owned() } else { format!("{field}.{k}") };
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), flatten_in(v, &full(k), join))).collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| flatten_in(v, field, join)).collect()),
         other => other.clone(),
     }
 }
 
-fn flatten_field(field: &str, value: &Value, seps: Separators<'_>) -> Value {
-    match value {
-        Value::Object(map) if is_select(map) => Value::String(selected_keys(map).join(seps(field))),
-        other => flatten_with(other, seps),
+/// Select d'OPNsense : objet `{clé: {value, selected}}`, ou **liste** `[{value, selected}, …]` quand les clés sont
+/// 0, 1, 2… (`json_encode` d'un tableau PHP séquentiel : version IPsec, verbosité OpenVPN…) ; la clé est alors l'index.
+fn is_select(v: &Value) -> bool {
+    let option = |v: &Value| v.as_object().is_some_and(|o| o.contains_key("selected"));
+    match v {
+        Value::Object(map) => !map.is_empty() && map.values().all(option),
+        Value::Array(items) => !items.is_empty() && items.iter().all(option),
+        _ => false,
     }
 }
 
-fn is_select(map: &Map<String, Value>) -> bool {
-    !map.is_empty() && map.values().all(|v| v.as_object().is_some_and(|o| o.contains_key("selected")))
-}
-
-fn selected_keys(map: &Map<String, Value>) -> Vec<String> {
-    map.iter()
-        .filter(|(_, v)| v.get("selected").is_some_and(|s| s == 1 || s == true || s == "1"))
-        .filter(|(k, _)| !k.is_empty())
-        .map(|(k, _)| k.clone())
-        .collect()
+fn selected_keys(select: &Value) -> Vec<String> {
+    let chosen = |v: &Value| v.get("selected").is_some_and(|s| s == 1 || s == true || s == "1");
+    match select {
+        Value::Object(map) => map.iter().filter(|(k, v)| chosen(v) && !k.is_empty()).map(|(k, _)| k.clone()).collect(),
+        Value::Array(items) => {
+            items.iter().enumerate().filter(|(_, v)| chosen(v)).map(|(i, _)| i.to_string()).collect()
+        }
+        _ => vec![],
+    }
 }
 
 /// Retire récursivement les champs vides ("", null, [], {}) pour réduire le volume renvoyé à l'agent.
@@ -74,12 +98,17 @@ pub fn as_text(v: &Value) -> String {
 /// Forme textuelle avec un séparateur de liste donné.
 pub fn as_text_sep(v: &Value, sep: &str) -> String {
     match v {
+        select if is_select(select) => selected_keys(select).join(sep),
         Value::Null => String::new(),
         Value::Bool(b) => if *b { "1" } else { "0" }.into(),
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
         Value::Array(items) => items.iter().map(|i| as_text_sep(i, sep)).collect::<Vec<_>>().join(sep),
-        Value::Object(_) => flatten(v).to_string(),
+        Value::Object(_) => {
+            let mut flat = flatten(v);
+            flat.sort_all_objects();
+            flat.to_string()
+        }
     }
 }
 
@@ -90,7 +119,8 @@ pub fn as_text_sep(v: &Value, sep: &str) -> String {
 ///
 /// Conteneurs du modèle (`option_data` d'un sous-réseau Kea…) : un objet ordinaire ou un nom pointé
 /// (`"option_data.routers"`) donnent un objet imbriqué, comme l'attend `setNodes` ; le séparateur d'une feuille est
-/// cherché sous son nom pointé complet. Profondeur limitée à [`MAX_DEPTH`].
+/// cherché sous son nom pointé complet. Profondeur limitée à [`MAX_DEPTH`]. Champs parcourus et rendus dans l'ordre
+/// alphabétique : le diff et la question à l'humain (liée à son accord MRTR) ne dépendent pas de l'ordre des clés reçues.
 pub fn normalize_patch(patch: &Map<String, Value>, seps: Separators<'_>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     normalize_into(&mut out, patch, "", 0, seps)?;
@@ -107,7 +137,9 @@ fn normalize_into(
     depth: usize,
     seps: Separators<'_>,
 ) -> Result<(), String> {
-    for (key, v) in patch {
+    let mut entries: Vec<(&String, &Value)> = patch.iter().collect();
+    entries.sort_by_key(|(k, _)| *k);
+    for (key, v) in entries {
         let full = format!("{prefix}{key}");
         let segments: Vec<&str> = key.split('.').collect();
         if segments.iter().any(|s| s.is_empty()) {
@@ -126,7 +158,7 @@ fn normalize_into(
                 .ok_or_else(|| format!("champ '{full}' : '{p}' est déjà une valeur simple"))?;
         }
         match v {
-            Value::Object(map) if !is_select(map) => {
+            Value::Object(map) if !is_select(v) => {
                 let child = target
                     .entry((*last).to_owned())
                     .or_insert_with(|| Value::Object(Map::new()))
@@ -197,13 +229,13 @@ pub fn check_values(patch: &Map<String, Value>, newline_sep: &dyn Fn(&str) -> bo
 
 fn leaf_text(field: &str, v: &Value, sep: &str) -> Result<String, String> {
     Ok(match v {
+        select if is_select(select) => selected_keys(select).join(sep),
         Value::Array(items) => {
             if items.iter().any(|i| i.is_array() || i.is_object()) {
                 return Err(format!("champ '{field}' : liste imbriquée non supportée, envoyer des valeurs simples"));
             }
             as_text_sep(v, sep)
         }
-        Value::Object(map) => selected_keys(map).join(sep),
         scalar => as_text_sep(scalar, sep),
     })
 }
@@ -247,7 +279,7 @@ fn check_containers_in(current: &Value, patch: &Map<String, Value>, prefix: &str
         let Value::Object(child) = v else { continue };
         let full = format!("{prefix}{k}");
         match current.get(k) {
-            Some(c @ Value::Object(m)) if !is_select(m) => check_containers_in(c, child, &format!("{full}."))?,
+            Some(c @ Value::Object(_)) if !is_select(c) => check_containers_in(c, child, &format!("{full}."))?,
             _ => {
                 return Err(format!(
                     "champ '{full}' : ce n'est pas un conteneur de ce type, envoyer une valeur simple"
@@ -263,7 +295,7 @@ pub fn leaves<'a>(map: &'a Map<String, Value>, prefix: &str, out: &mut Vec<(Stri
     for (k, v) in map {
         let full = format!("{prefix}{k}");
         match v {
-            Value::Object(m) if !is_select(m) => leaves(m, &format!("{full}."), out),
+            Value::Object(m) if !is_select(v) => leaves(m, &format!("{full}."), out),
             _ => out.push((full, v)),
         }
     }
@@ -361,6 +393,50 @@ mod tests {
     fn flatten_handles_multi_select_and_empty() {
         let v = json!({"a": {"x": {"value": "X", "selected": 1}, "y": {"value": "Y", "selected": 1}, "": {"value": "none", "selected": 0}}});
         assert_eq!(flatten(&v)["a"], json!("x,y"));
+    }
+
+    /// Clés 0, 1, 2… : `json_encode` rend une liste, dont l'index est la clé.
+    #[test]
+    fn select_sent_as_a_list_uses_the_index_as_key() {
+        let version = json!([
+            {"value": "IKEv1+IKEv2", "selected": 0}, {"value": "IKEv1", "selected": 0}, {"value": "IKEv2", "selected": 1}
+        ]);
+        let v = json!({"version": version, "tiers": [{"name": "a"}], "none": []});
+        assert_eq!(flatten(&v), json!({"version": "2", "tiers": [{"name": "a"}], "none": []}));
+        assert_eq!(as_text(&v["version"]), "2");
+        let patch = normalize_patch(v.as_object().unwrap(), &comma);
+        assert!(patch.is_err(), "une liste d'objets ordinaires reste refusée");
+        let patch = normalize_patch(json!({"version": version}).as_object().unwrap(), &comma).unwrap();
+        assert_eq!(patch["version"], "2");
+        assert!(diff(&v, &patch, &Redactor::default()).is_empty());
+        let nested = normalize_patch(json!({"version.x": "1"}).as_object().unwrap(), &comma).unwrap();
+        assert!(check_containers(&v, &nested).is_err(), "un select n'est pas un conteneur");
+    }
+
+    #[test]
+    fn selected_keys_keep_the_order_sent_by_opnsense() {
+        let on = |v: &str| json!({"value": v, "selected": 1});
+        let raw = r#"{"o": {"dns": {"9.9.9.9": {"selected": 1}, "1.1.1.1": {"selected": 1}}}, "set": {"b": {"selected": 1}, "a": {"selected": 1}}}"#;
+        let v: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(flatten(&v), json!({"o": {"dns": "9.9.9.9,1.1.1.1"}, "set": "b,a"}));
+        // Pour comparer : seuls les champs déclarés ordonnés (nom pointé) gardent leur ordre.
+        let stable = flatten_stable(&v, &comma, &|f| f == "o.dns");
+        assert_eq!(stable, json!({"o": {"dns": "9.9.9.9,1.1.1.1"}, "set": "a,b"}));
+        let patch = normalize_patch(json!({"set": {"z": on("z"), "a": on("a")}}).as_object().unwrap(), &comma).unwrap();
+        assert_eq!(patch["set"], "z,a");
+    }
+
+    /// Même patch, clés dans un autre ordre : même corps, même diff (question liée à l'accord MRTR).
+    #[test]
+    fn patch_does_not_depend_on_key_order() {
+        let read = |raw: &str| {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            normalize_patch(v.as_object().unwrap(), &comma).unwrap()
+        };
+        let a = read(r#"{"name": "x", "c": {"z": 1, "b": 2}, "c.a": 3}"#);
+        let b = read(r#"{"c.a": 3, "c": {"b": 2, "z": 1}, "name": "x"}"#);
+        assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+        assert_eq!(diff(&json!({}), &a, &Redactor::default()), diff(&json!({}), &b, &Redactor::default()));
     }
 
     #[test]

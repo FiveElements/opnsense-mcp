@@ -167,7 +167,8 @@ impl Prepared {
 /// alias). Supprimer l'alias A plus tôt dans le lot retirait A des options de l'alias B : la lecture brute de B
 /// changeait sans que B change, et le lot échouait en `concurrent_modification`. Une modification réelle (valeur
 /// d'un champ, option choisie, objet rattaché) change toujours ces valeurs : elle reste détectée.
-pub(super) fn stored(v: &Value) -> Value {
+/// L'ordre des options choisies ne compte que pour les listes ordonnées ([`KindSpec::stable_values`]).
+pub(super) fn stored(spec: &KindSpec, v: &Value) -> Value {
     fn empty_selects(v: Value) -> Value {
         match v {
             Value::Object(m) if m.is_empty() => Value::String(String::new()),
@@ -177,7 +178,16 @@ pub(super) fn stored(v: &Value) -> Value {
             other => other,
         }
     }
-    empty_selects(item::flatten(v))
+    empty_selects(spec.stable_values(v))
+}
+
+/// [`stored`] de chaque objet rattaché d'une `cascade_value`.
+pub(super) fn stored_cascade(cascade: &Value) -> Value {
+    let child = |c: &Value| {
+        let spec = c["kind"].as_str().and_then(KindId::parse).map(KindId::spec);
+        json!({"uuid": c["uuid"], "kind": c["kind"], "pre": spec.map(|s| stored(s, &c["pre"]))})
+    };
+    Value::Array(cascade.as_array().into_iter().flatten().map(child).collect())
 }
 
 /// Changements montrés en entier (aucune limite de champs ni de longueur : la taille de la question est bornée à
@@ -693,7 +703,7 @@ impl OpnsenseService {
             total,
             message,
             cause: error.code(),
-            api,
+            api: api.map(Box::new),
             reference,
             state,
             report: Box::new(report),

@@ -4,8 +4,8 @@
 //! Une collection est lue **en entier**, par pages de 50 lignes, réduites à 10 puis à 1 sur une page de plus d'environ
 //! 64 Ko (OPNsense 26.7 la sert corrompue, voir [`fetch_range`]) ; une lecture incomplète (lignes ≠ `total`, ou `total` absent) est refusée :
 //! une liste partielle ressemblerait à une suppression ou masquerait une modification.
-//! Chaque ligne est mise en forme canonique (clés triées à toute profondeur, champs volatils retirés au
-//! premier niveau seulement) puis hachée en SHA-256.
+//! Chaque ligne est mise en forme canonique (clés triées à toute profondeur, champs volatils, communs ou propres au
+//! kind, retirés au premier niveau seulement) puis hachée en SHA-256.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -147,7 +147,8 @@ where
 }
 
 /// Champ recalculé par OPNsense indépendamment de la configuration (compteurs pf, tailles de tables,
-/// libellés d'affichage, colonnes de tri) : exclu de l'empreinte.
+/// libellés d'affichage, colonnes de tri) : exclu de l'empreinte de tous les kinds. Les colonnes propres à un kind sont
+/// dans [`crate::domain::overrides::VOLATILE_FIELDS`].
 pub fn is_volatile(key: &str) -> bool {
     matches!(key, "current_items" | "last_updated" | "eval_match" | "eval_nomatch")
         || key.starts_with('%')
@@ -186,7 +187,7 @@ async fn fetch_settings(api: &dyn OpnsenseApi, spec: &'static KindSpec) -> Resul
     let resp = api.get(&path).await?;
     let model = resp.get(crud.body_key.as_str()).filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
     let model = model.ok_or_else(|| unreadable("réponse sans modèle"))?;
-    let (fields, _) = crate::app::service::settings::split_settings(model, &|f| spec.separator(f));
+    let (fields, _) = crate::app::service::settings::split_settings(&spec.stable_values(model), &|f| spec.separator(f));
     Ok(fields.into_iter().map(|(field, value)| json!({"uuid": field, "value": value})).collect())
 }
 
@@ -221,13 +222,13 @@ pub(crate) async fn fetch_all(
     Ok(fetched.rows)
 }
 
-/// Forme canonique d'une ligne : clés triées partout, champs volatils retirés au premier niveau seulement
-/// (plus bas, une clé est une option choisie par l'utilisateur et peut porter n'importe quel nom).
-pub fn canonical(row: &Value) -> String {
+/// Forme canonique d'une ligne : clés triées partout, champs volatils et champs refusés par `keep` retirés au premier
+/// niveau seulement (plus bas, une clé est une option choisie par l'utilisateur et peut porter n'importe quel nom).
+pub fn canonical(row: &Value, keep: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::new();
     match row {
         Value::Object(map) => {
-            let filtered: BTreeMap<&String, &Value> = map.iter().filter(|(k, _)| !is_volatile(k)).collect();
+            let filtered: BTreeMap<&String, &Value> = map.iter().filter(|(k, _)| !is_volatile(k) && keep(k)).collect();
             write_object(filtered.into_iter(), &mut out);
         }
         other => write_canonical(other, &mut out),
@@ -278,20 +279,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub struct Snapshot {
     pub rows: BTreeMap<String, String>,
     pub fingerprint: String,
+    /// Hachage par ligne sans les champs liés à un autre kind (`KindSpec::linked_fields`) ; vide si le kind n'en a pas.
+    unlinked: BTreeMap<String, String>,
 }
 
 impl Snapshot {
-    pub fn of(rows: &[Value]) -> Self {
+    pub fn of(spec: &KindSpec, rows: &[Value]) -> Self {
+        let linked: Vec<&str> = spec.linked_fields().map(|l| l.field).collect();
         let mut map = BTreeMap::new();
+        let mut unlinked = BTreeMap::new();
         for row in rows {
-            let hash = sha256_hex(canonical(row).as_bytes());
+            let hash = sha256_hex(canonical(row, &|k| !spec.is_live_column(k)).as_bytes());
             let key = match row.get("uuid").and_then(Value::as_str) {
                 Some(u) if !u.is_empty() => u.to_owned(),
                 _ => format!("#{hash}"),
             };
+            if !linked.is_empty() {
+                let rest = canonical(row, &|k| !spec.is_live_column(k) && !linked.contains(&k));
+                unlinked.insert(key.clone(), sha256_hex(rest.as_bytes()));
+            }
             map.insert(key, hash);
         }
-        Self { fingerprint: Self::global(&map), rows: map }
+        Self { fingerprint: Self::global(&map), rows: map, unlinked }
     }
 
     fn global(rows: &BTreeMap<String, String>) -> String {
@@ -299,13 +308,17 @@ impl Snapshot {
         format!("sha256:{}", sha256_hex(all.as_bytes()))
     }
 
-    /// Remplace la ligne `old` (si donnée) par `uuid` de hachage `hash` (objet restauré ou recréé par un
+    /// Remplace la ligne `old` (si donnée) par la ligne `uuid` relue dans `now` (objet restauré ou recréé par un
     /// rollback, état de départ retrouvé) et recalcule l'empreinte globale.
-    pub fn replace_row(&mut self, old: Option<&str>, uuid: &str, hash: String) {
-        if let Some(old) = old {
-            self.rows.remove(old);
+    pub fn replace_row(&mut self, old: Option<&str>, uuid: &str, now: &Snapshot) {
+        for (mine, theirs) in [(&mut self.rows, &now.rows), (&mut self.unlinked, &now.unlinked)] {
+            if let Some(old) = old {
+                mine.remove(old);
+            }
+            if let Some(hash) = theirs.get(uuid) {
+                mine.insert(uuid.to_owned(), hash.clone());
+            }
         }
-        self.rows.insert(uuid.to_owned(), hash);
         self.fingerprint = Self::global(&self.rows);
     }
 }
@@ -320,6 +333,9 @@ pub struct Expectations {
     pub uncertain: BTreeSet<String>,
     /// Créations dont l'uuid n'a pas pu être établi (écriture indéterminée).
     pub unknown_creates: usize,
+    /// Nous avons aussi écrit dans un kind dont dépendent des champs de celui-ci (`KindSpec::linked_fields`) : une
+    /// ligne qui ne diffère que par eux n'est pas une dérive.
+    pub linked_writes: bool,
 }
 
 /// Écart constaté entre l'état attendu et l'état relu.
@@ -363,6 +379,10 @@ pub fn drift(kind: &'static str, baseline: &Snapshot, current: &Snapshot, exp: &
         }
         match baseline.rows.get(u) {
             Some(h) if h == hash => {}
+            Some(_)
+                if exp.linked_writes
+                    && baseline.unlinked.contains_key(u)
+                    && baseline.unlinked.get(u) == current.unlinked.get(u) => {}
             Some(_) => push(u, "modified"),
             None if unknown_creates > 0 => unknown_creates -= 1,
             None => push(u, "added"),
@@ -380,8 +400,16 @@ pub fn drift(kind: &'static str, baseline: &Snapshot, current: &Snapshot, exp: &
 mod tests {
     use super::*;
 
+    fn spec(kind: &str) -> &'static KindSpec {
+        crate::domain::kinds::KindId::of(kind).spec()
+    }
+
     fn snap(rows: Value) -> Snapshot {
-        Snapshot::of(rows.as_array().unwrap())
+        Snapshot::of(spec("kea.reservation"), rows.as_array().unwrap())
+    }
+
+    fn canonical(row: &Value) -> String {
+        super::canonical(row, &|_| true)
     }
 
     #[test]
@@ -420,6 +448,31 @@ mod tests {
     }
 
     #[test]
+    fn live_columns_are_ignored_for_their_kind_only() {
+        let rows = |delay: &str, status: &str| {
+            [json!({"uuid": "g", "name": "WAN", "delay": delay, "status": status, "upstream": true})]
+        };
+        let gateway = spec("routing.settings.gateway");
+        assert_eq!(Snapshot::of(gateway, &rows("1 ms", "Online")), Snapshot::of(gateway, &rows("9 ms", "Loss")));
+        let other = spec("kea.reservation");
+        assert_ne!(Snapshot::of(other, &rows("1 ms", "a")), Snapshot::of(other, &rows("1 ms", "b")));
+    }
+
+    /// Un champ lié n'est excusé que si nous avons écrit dans l'autre kind, et seulement s'il change seul.
+    #[test]
+    fn linked_fields_are_excused_only_by_our_own_linked_writes() {
+        let server = spec("wireguard.server");
+        let rows = |peers: &str, port: &str| [json!({"uuid": "s", "peers": peers, "port": port})];
+        let base = Snapshot::of(server, &rows("p1", "51820"));
+        let peers = Snapshot::of(server, &rows("p1,p2", "51820"));
+        let port = Snapshot::of(server, &rows("p1,p2", "1"));
+        let ours = Expectations { linked_writes: true, ..Default::default() };
+        assert!(drift("k", &base, &peers, &ours).is_empty());
+        assert_eq!(drift("k", &base, &peers, &Expectations::default()).len(), 1);
+        assert_eq!(drift("k", &base, &port, &ours).len(), 1);
+    }
+
+    #[test]
     fn drift_ignores_own_mutations_and_reports_others() {
         let baseline =
             snap(json!([{"uuid": "a", "v": 1}, {"uuid": "b", "v": 1}, {"uuid": "c", "v": 1}, {"uuid": "d", "v": 1}]));
@@ -452,7 +505,7 @@ mod tests {
     fn replaced_row_is_the_snapshot_of_the_new_state() {
         let mut base = snap(json!([{"uuid": "a", "v": 1}, {"uuid": "b", "v": 2}]));
         let now = snap(json!([{"uuid": "a", "v": 1}, {"uuid": "n", "v": 2}]));
-        base.replace_row(Some("b"), "n", now.rows["n"].clone());
+        base.replace_row(Some("b"), "n", &now);
         assert_eq!(base, now);
         assert!(drift("k", &base, &now, &Expectations::default()).is_empty());
     }

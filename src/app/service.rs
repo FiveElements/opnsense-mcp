@@ -34,7 +34,10 @@ use crate::{
         overrides,
         redact::Redactor,
     },
-    opnsense::{ApiError, ApiPath, OpnsenseApi},
+    opnsense::{
+        ApiError, ApiPath, OpnsenseApi,
+        outcome::{self, ApplyAnswer},
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -1229,7 +1232,7 @@ impl OpnsenseService {
         if !self.changesets(|m| m.get(&target).is_some_and(|c| c.baselines.contains_key(spec.id.as_str()))) {
             match fingerprint::fetch_collection(&*self.api, spec).await {
                 Ok(rows) => {
-                    let snap = Snapshot::of(&rows);
+                    let snap = Snapshot::of(spec, &rows);
                     self.changesets(|m| {
                         if let Some(c) = m.get_mut(&target) {
                             c.baselines.insert(spec.id.as_str(), (spec, snap));
@@ -1490,13 +1493,13 @@ impl OpnsenseService {
             detail: detail.into(),
         };
         let again = self.fetch(spec, uuid).await?;
-        if batch::stored(&again) != batch::stored(current) {
+        if batch::stored(spec, &again) != batch::stored(spec, current) {
             return Err(changed("objet modifié pendant la confirmation"));
         }
         if let Some(before) = cascade {
             let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
-            let now = self.cascade_children(kind, uuid).await.map(|c| batch::stored(&cascade_value(&c)));
-            if now != Some(batch::stored(before)) {
+            let now = self.cascade_children(kind, uuid).await.map(|c| batch::stored_cascade(&cascade_value(&c)));
+            if now != Some(batch::stored_cascade(before)) {
                 return Err(changed("objets rattachés modifiés ou illisibles"));
             }
         }
@@ -2193,7 +2196,7 @@ impl OpnsenseService {
                 }
                 Err(e) => return Err(e),
             };
-            let now = Snapshot::of(&rows);
+            let now = Snapshot::of(kspec, &rows);
             report.fingerprints.push(FingerprintReport {
                 kind,
                 baseline: baseline.fingerprint.clone(),
@@ -2480,15 +2483,15 @@ impl OpnsenseService {
                 ));
                 continue;
             };
-            let now = Snapshot::of(&rows);
+            let now = Snapshot::of(spec, &rows);
             self.changesets(|m| {
                 let Some((_, base)) = m.get_mut(target).and_then(|c| c.baselines.get_mut(spec.id.as_str())) else {
                     return;
                 };
                 for (_, old, new) in refresh.iter().filter(|(s, _, _)| s.id == spec.id) {
                     let known = base.rows.contains_key(old.as_deref().unwrap_or(new));
-                    if let (true, Some(h)) = (known, now.rows.get(new)) {
-                        base.replace_row(old.as_deref(), new, h.clone());
+                    if known && now.rows.contains_key(new) {
+                        base.replace_row(old.as_deref(), new, &now);
                     }
                 }
             });
@@ -2619,7 +2622,7 @@ impl OpnsenseService {
         ServiceError::ApplyFailed {
             kind: spec.id.as_str(),
             message,
-            api,
+            api: api.map(Box::new),
             reference: reference.map(|r| r.file),
             state,
             report: Box::new(report),
@@ -2627,20 +2630,24 @@ impl OpnsenseService {
     }
 
     /// Relance le reconfigure après un rollback complet : le service, peut-être arrêté par l'apply refusé, repart
-    /// avec la configuration restaurée.
+    /// avec la configuration restaurée. Une réponse 200 qui n'annonce pas un succès compte comme un échec.
     async fn relaunch(&self, spec: &'static KindSpec, report: &mut ApplyReport) -> ChangesetState {
         let Apply::Reconfigure(e) = &spec.apply else { return ChangesetState::NotLoaded };
         let path = ApiPath::new(e.module.as_str(), e.controller.as_str(), e.command.as_str());
-        match self.api.post(&path, None).await {
-            Ok(_) => {
+        let failure = match self.api.post(&path, None).await.map(|resp| outcome::apply_answer(&resp)) {
+            Ok(ApplyAnswer::Done(_)) => None,
+            Ok(ApplyAnswer::Failed(s) | ApplyAnswer::Unknown(s)) => Some(format!("réponse « {} »", sanitize(&s))),
+            Err(err) => Some(self.redactor.redact_error(err).to_string()),
+        };
+        match failure {
+            None => {
                 report.warnings.push(format!("{} relancé avec la configuration restaurée", spec.apply_label()));
                 ChangesetState::NotLoaded
             }
-            Err(err) => {
+            Some(why) => {
                 report.warnings.push(format!(
-                    "relance de {} avec la configuration restaurée en échec ({}) : le service a pu rester arrêté (voir services)",
-                    spec.apply_label(),
-                    self.redactor.redact_error(err)
+                    "relance de {} avec la configuration restaurée en échec ({why}) : le service a pu rester arrêté (voir services)",
+                    spec.apply_label()
                 ));
                 ChangesetState::ServiceMaybeStopped
             }
@@ -2687,20 +2694,24 @@ impl OpnsenseService {
         steps.event(EventLevel::Info, &format!("sauvegarde {} prise avant apply de {}", backup.file, spec.id)).await;
         // Le POST peut échouer alors que pf est déjà rechargé : les sondes ont lieu dans tous les cas.
         let (problem, detail) = match self.api.post(&path, None).await {
-            Ok(resp) => {
-                let status = resp
-                    .get("status")
-                    .or_else(|| resp.get("result"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("ok")
-                    .trim()
-                    .to_owned();
-                if spec.apply == Apply::FirewallReload && status != "OK" {
+            // OPNsense rend aussi ses échecs en HTTP 200 (« error (1) », « error reloading routes (…) »).
+            Ok(resp) => match outcome::apply_answer(&resp) {
+                ApplyAnswer::Done(status) => (None, status),
+                ApplyAnswer::Failed(status) => {
                     (Some((format!("{label} a renvoyé status=« {} »", sanitize(&status)), None, false)), status)
-                } else {
-                    (None, status)
                 }
-            }
+                ApplyAnswer::Unknown(status) => (
+                    Some((
+                        format!(
+                            "{label} n'a pas dit son issue (status=« {} » : configd muet, délai de 120 s dépassé ou démon injoignable)",
+                            sanitize(&status)
+                        ),
+                        None,
+                        true,
+                    )),
+                    status,
+                ),
+            },
             // Plugin absent : rien n'a été chargé ; les écritures (s'il y en a) restent en attente.
             Err(e @ ApiError::Http { status: 404, .. }) if spec.group == "plugins" => {
                 return Err(module_missing(spec, ServiceError::Api(e)));
@@ -3258,6 +3269,15 @@ mod unit {
         let mut other = Map::new();
         preserve_implicit_fields(KindId::of("kea.reservation").spec(), &current, &mut other);
         assert!(other.is_empty());
+    }
+
+    /// `serde_json` garde l'ordre reçu (`preserve_order`) : l'empreinte liée à l'accord n'en dépend pas.
+    #[test]
+    fn content_digest_ignores_key_order_at_any_depth() {
+        let a: Value = serde_json::from_str(r#"{"b": 1, "a": {"y": [{"d": 1, "c": 2}], "x": 2}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a": {"x": 2, "y": [{"c": 2, "d": 1}]}, "b": 1}"#).unwrap();
+        assert_ne!(a.to_string(), b.to_string(), "l'ordre reçu est gardé");
+        assert_eq!(content_digest(&[&a]), content_digest(&[&b]));
     }
 
     #[test]

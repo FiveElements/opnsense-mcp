@@ -174,8 +174,9 @@ impl OpnsenseService {
         )
         .await?;
         // Réglages modifiés pendant la question (GUI, autre session) : le diff montré et la pre-image seraient faux.
-        let (again, _) = split_settings(&self.settings_model(spec).await?, &|f| spec.separator(f));
-        if again != fields {
+        // Valeurs comparables : renommer un autre objet peut changer l'ordre d'affichage des options sans rien modifier.
+        let stable = |m: &Value| split_settings(&spec.stable_values(m), &|f| spec.separator(f)).0;
+        if stable(&self.settings_model(spec).await?) != stable(&model) {
             return Err(ServiceError::ConcurrentModification {
                 kind: spec.id.as_str(),
                 uuid: SETTINGS_ROW.into(),

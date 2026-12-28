@@ -88,7 +88,8 @@ fn path(spec: &'static KindSpec, verb: CrudVerb) -> Result<ApiPath, ApiError> {
 }
 
 /// Corps d'écriture reconstruit depuis une pre-image : selects aplatis selon les séparateurs du type, puis chaque
-/// feuille ramenée à une chaîne ([`form_values`]) ; uuid et champs d'affichage (`%…`) retirés.
+/// feuille ramenée à une chaîne ([`form_values`]) ; uuid, champs d'affichage (`%…`) et champs déduits d'autres objets
+/// retirés (le reflet `aliases` d'un override Unbound recréerait des alias que [`readd_children`] recrée aussi).
 fn write_body(spec: &'static KindSpec, preimage: &Value, overrides: &[(&str, &str)]) -> Value {
     let seps = |f: &str| spec.separator(f);
     let mut flat = match item::flatten_with(preimage, &seps) {
@@ -96,7 +97,7 @@ fn write_body(spec: &'static KindSpec, preimage: &Value, overrides: &[(&str, &st
         _ => Map::new(),
     };
     flat.remove("uuid");
-    flat.retain(|k, _| !k.starts_with('%'));
+    flat.retain(|k, _| !k.starts_with('%') && spec.derived_field(k).is_none());
     for (k, v) in overrides {
         flat.insert((*k).to_owned(), json!(v));
     }
@@ -434,6 +435,21 @@ mod tests {
             m(WriteAction::Delete, "b"),
         ];
         assert_eq!(plan(&ms), vec![vec![1, 4], vec![3], vec![0, 2]]);
+    }
+
+    #[test]
+    fn replayed_body_omits_derived_fields_and_keeps_list_order() {
+        let on = |v: &str| (v.to_owned(), json!({"value": v, "selected": 1}));
+        let host = json!({"hostname": "x", "aliases": Map::from_iter([on("www.lan")])});
+        assert_eq!(
+            write_body(KindId::of("unbound.host_override").spec(), &host, &[]),
+            json!({"host": {"hostname": "x"}})
+        );
+        let subnet = json!({"option_data": {"domain_name_servers": Map::from_iter([on("9.9.9.9"), on("1.1.1.1")])}});
+        assert_eq!(
+            write_body(KindId::of("kea.subnet").spec(), &subnet, &[]),
+            json!({"subnet4": {"option_data": {"domain_name_servers": "9.9.9.9,1.1.1.1"}}})
+        );
     }
 
     /// Corps rejoué : uniquement des chaînes (un tableau ou un objet vide donnait HTTP 500 à OPNsense), conteneurs

@@ -27,7 +27,9 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 rmcp = { version = "3.16.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server", "elicitation", "request-state"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# preserve_order : OPNsense rend un select dans l'ordre enregistré (règles HAProxy, serveurs DNS). Ne jamais hacher ni
+# signer un Value sans en trier les clés (empreintes, digests de confirmation, jetons MRTR).
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "io-std", "net", "signal", "time", "sync"] }

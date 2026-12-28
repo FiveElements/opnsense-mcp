@@ -42,12 +42,16 @@ pub(crate) async fn fetch_raw(
     })
 }
 
-/// Égalité de valeurs telles qu'OPNsense les stocke (listes comparées sans tenir compte de l'ordre).
-fn same(a: Option<&Value>, b: Option<&Value>, sep: &str) -> bool {
+/// Égalité de valeurs du champ `field` telles qu'OPNsense les stocke ; l'ordre d'une liste ne compte que s'il a un sens
+/// ([`KindSpec::is_ordered`]).
+fn same(a: Option<&Value>, b: Option<&Value>, spec: &KindSpec, field: &str) -> bool {
+    let sep = spec.separator(field);
     let norm = |v: Option<&Value>| -> Vec<String> {
         let text = v.map(|v| item::as_text_sep(v, sep)).unwrap_or_default();
         let mut parts: Vec<String> = text.split(sep).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-        parts.sort();
+        if !spec.is_ordered(field) {
+            parts.sort();
+        }
         parts
     };
     match (a, b) {
@@ -91,9 +95,9 @@ pub(crate) async fn verify_update(
     if sent_any && leaves.is_empty() {
         return Verified::Unknown(WRITE_ONLY_UNVERIFIABLE.into());
     }
-    if leaves.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec.separator(k))) {
+    if leaves.iter().all(|(k, v)| same(item::field(&now, k), Some(v), spec, k)) {
         Verified::Applied(None)
-    } else if leaves.iter().all(|(k, _)| same(item::field(&now, k), item::field(&before, k), spec.separator(k))) {
+    } else if leaves.iter().all(|(k, _)| same(item::field(&now, k), item::field(&before, k), spec, k)) {
         Verified::NotApplied
     } else {
         Verified::Unknown("l'objet relu ne correspond ni à l'état d'avant ni à l'état demandé".into())
@@ -172,8 +176,7 @@ pub(crate) async fn verify_create(
         let flat = item::flatten_with(r, &|f| spec.separator(f));
         let comparable: Vec<&(String, &Value)> =
             leaves.iter().filter(|(k, _)| !spec.is_write_only(k) && item::field(&flat, k).is_some()).collect();
-        !comparable.is_empty()
-            && comparable.iter().all(|(k, v)| same(item::field(&flat, k), Some(v), spec.separator(k)))
+        !comparable.is_empty() && comparable.iter().all(|(k, v)| same(item::field(&flat, k), Some(v), spec, k))
     };
     if fresh.is_empty() {
         return Verified::NotApplied;

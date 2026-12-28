@@ -53,9 +53,11 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - **Dérive** (`fingerprint`) : avant la première écriture d'un type, sa collection est lue en entier par pages de 50 (lecture
   incomplète — lignes ≠ `total` ou `total` absent — refusée : l'écriture n'a pas lieu), chaque ligne mise en forme canonique (clés
   triées, champs volatils retirés au premier niveau : `current_items`, `last_updated`, `eval_match`/`eval_nomatch`,
-  `in_|out_` `block|pass` `_*`, `%*`, `sort_*`) et hachée en SHA-256 ; seuls les hachages sont gardés. À l'apply, la
+  `in_|out_` `block|pass` `_*`, `%*`, `sort_*`, et les colonnes d'état du kind, `overrides::VOLATILE_FIELDS` : `status` ou
+  `source` sont de la configuration ailleurs) et hachée en SHA-256 ; seuls les hachages sont gardés. À l'apply, la
   collection relue doit être celle de départ modifiée par nos seules mutations (créés présents, supprimés absents, modifiés libres,
-  issues inconnues tolérées) ; sinon `refused_stale` sans rien écrire ni charger, avec la liste `drift` et les empreintes.
+  issues inconnues tolérées ; une ligne qui ne diffère que par un champ de `overrides::LINKED_FIELDS` est la nôtre si nous
+  avons écrit dans le kind lié : `peers` d'une instance WireGuard après un pair) ; sinon `refused_stale` sans rien écrire ni charger, avec la liste `drift` et les empreintes.
   `apply(accept_drift=true)` charge quand même, après avoir montré la dérive à l'humain dans la confirmation. Contrôle refait
   après l'accord (l'humain peut mettre des minutes à répondre).
   **Limite** : un changement GUI enregistré mais non appliqué **avant** notre première écriture fait partie de l'état de départ et
@@ -77,7 +79,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les objets rattachés au nouveau
   parent, via `cascade.field`). Une recréation partielle (parent recréé, enfants non) laisse une mutation résiduelle avec le
   nouvel uuid et les enfants restants : un nouveau rollback est idempotent. Le changeset est mis à jour **après chaque objet**
-  (une interruption ne laisse jamais une écriture défaite marquée en attente). Après un rollback complet d'un `reconfigure`
+  (une interruption ne laisse jamais une écriture défaite marquée en attente). Les champs déduits d'autres objets
+  (`overrides::DERIVED_FIELDS`, ex. `aliases` d'une surcharge d'hôte : l'écrire crée ou supprime les alias) ne sont jamais
+  rejoués, et refusés dans un patch (`check_write`). Après un rollback complet d'un `reconfigure`
   refusé (qui a pu arrêter le service avant d'échouer), le reconfigure est **relancé** une fois avec la configuration restaurée ;
   pas de relance pour le pare-feu (pf garde l'ancien jeu de règles) ni quand la relance rechargerait aussi des règles en attente.
   La sauvegarde de référence reste le filet de dernier recours.
@@ -86,6 +90,10 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   concernées restent en attente, référence toujours protégée), `refused_stale`, `indeterminate` (réponse de l'apply perdue :
   rien n'est défait ni relancé), `api_unreachable` (sondes en échec après un rechargement de pf ou un apply critique). Chaque
   mutation : `succeeded` / `failed` / `not_attempted` / `indeterminate`, et son `rollback`.
+- **Réponse d'un apply** (`outcome::apply_answer`) : OPNsense rend ses échecs en HTTP 200 (`failed`, `error (1)`,
+  `error reloading routes (…)`, `error installing…`). Seuls `ok` (toute casse) et une réponse sans `status` ni `result`
+  valent succès ; un `status` vide (`Backend::configdRun` après 120 s ou configd injoignable) est une issue inconnue
+  (`indeterminate`) ; le reste est un échec, rollback compris. Même lecture pour la relance après rollback.
 - **Objets écrasés** : à l'apply, un objet modifié par nous qui n'a plus ni nos valeurs ni celles d'avant est une dérive
   `own_write_overwritten` (l'apply chargerait la valeur d'un tiers).
 - **Processus arrêté** : marqueurs `.keep` sans changeset signalés puis levés au-delà de 7 jours (voir « Durée de vie »).
@@ -155,7 +163,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - **Comportements génériques du service** (objectif : aucun test sur l'identité d'un kind dans `app/service.rs` ; restent
   `core.service`, le module `firewall` pour l'anti-lockout, les avertissements d'apply par module et les listes de services protégés) : `system_rows` (lignes
   générées en lecture seule, paramètre `scope`), `cascades` (compte des objets supprimés avec l'objet, cité dans la confirmation),
-  `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide), `secret_fields` (masqués en plus des noms
+  `preserve_fields` (champs réinjectés quand le contrôleur les remettrait à vide ou les recalculerait : adresse d'une VIP,
+  nom d'un VLAN), `ordered_fields` (listes dont l'ordre compte : relations `<Sorted>` relevées par le générateur et
+  `ORDERED_FIELDS` ; ailleurs les comparaisons ignorent l'ordre), `secret_fields` (masqués en plus des noms
   reconnus, y compris dans les diffs), séparateurs par champ, toggle `Flip`/`Target`/`Inverted` (un `toggle(enabled=…)` sur une bascule `Flip` lit
   d'abord l'état, `KindSpec::enabled_state` : `enabled`, sinon `disabled` inversé ; rien n'est envoyé si l'état est déjà
   le bon, refus si l'état est illisible), `exec_fields` (section « Exécution de commandes »).
@@ -200,7 +210,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - Contrôleurs dont `get`/`set` (hérités d'`ApiMutableModelControllerBase`) lisent et écrivent tout le modèle, enveloppé
   dans `internalModelName` (`syslog`, `monit`, `settings`, `trust`, `ids`, `hasync`, `hostdiscovery`, `ddclient`).
   Déclarés par `SettingsKind` (`KindSpec::singleton`), sans search/add/del/toggle ; `critical_writes` toujours vrai.
-- **Lecture** (`get` sans uuid) : selects aplatis, feuilles en champs pointés (`general.enabled`), secrets masqués ;
+- **Lecture** (`get` sans uuid) : selects aplatis (clés choisies dans l'ordre enregistré : `serde_json/preserve_order`), feuilles en champs pointés (`general.enabled`), secrets masqués ;
   les collections (objets dont toutes les clés sont des uuid, ou listes) sont retirées et comptées (`collections`) :
   elles ont leur propre kind. `raw` = forme OPNsense sans les collections.
 - **Écriture** (`update` sans uuid) : patch pointé normalisé comme un patch d'objet ; **toute clé absente des champs lus
@@ -248,7 +258,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `arguments` NRPE, `command` d'un userparameter Zabbix, `content` d'un script Lua HAProxy, `remote_ssh_command` et
   `type=configd_remote_ssh` du client ACME, `path` de relayd par `ACTION_EXEC_FIELDS`). Choisir une action configd dans
   une liste fermée (`command`/`parameters` de cron, `configd` et `configd_generic_command` ACME), injecter des options
-  brutes (`customOptions` HAProxy) ou désigner un hôte de destination (`sftp_host`, `remote_ssh_host`) reste permis en
+  brutes (`customOptions`, `advanced`, `custom`, `custom_acl` HAProxy) ou désigner un hôte de destination (`sftp_host`, `remote_ssh_host`) reste permis en
   `Critical` : `critical_writes` et apply critique forcés, et `KindSpec::exec_notice` ajoute à la confirmation chaque
   valeur envoyée **en entier** (secrets masqués, invisibles retirés). `KindSpec::check_write` refuse avant toute question
   (create, update, settings) ; `actions::check_body` refuse le même champ dans le corps d'une action du module (un `set`

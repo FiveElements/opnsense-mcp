@@ -22,6 +22,8 @@ mod tests;
 #[cfg(test)]
 mod tests_batch;
 #[cfg(test)]
+mod tests_domaine;
+#[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
 mod tests_secrets;
