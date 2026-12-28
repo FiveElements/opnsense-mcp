@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    app::{OpnsenseService, SearchOptions, ServiceError},
+    app::{OpnsenseService, SearchOptions, ServiceError, confirmation_needs},
     domain::kinds::{Apply, CrudVerb, KindId, Registry},
 };
 
@@ -61,6 +61,9 @@ pub fn kind_view(k: KindId) -> Value {
         "apply_risk": s.apply_risk,
         "apply_needs_confirmation": s.apply_needs_confirmation,
         "critical_writes": s.critical_writes,
+        // besoin réel par opération (critical_writes seul n'en dit qu'une partie) : always, when_disabling,
+        // when_enabled_changes ou no
+        "confirmation": confirmation_needs(s),
     });
     if let Some(o) = v.as_object_mut() {
         if !s.aliases.is_empty() {
@@ -142,4 +145,28 @@ pub async fn read(svc: &OpnsenseService, uri: &str) -> Option<Result<Value, Serv
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `list_kinds` annonce le besoin réel de confirmation, que `critical_writes: false` laissait croire nul.
+    #[test]
+    fn kind_view_tells_what_each_operation_asks() {
+        let needs = |k: &str| kind_view(KindId::of(k))["confirmation"].clone();
+        assert_eq!(kind_view(KindId::of("firewall.rule"))["critical_writes"], false);
+        assert_eq!(
+            needs("firewall.rule"),
+            json!({"create": "always", "update": "when_enabled_changes", "delete": "always", "toggle": "always",
+                "apply": "always"})
+        );
+        assert_eq!(
+            needs("unbound.host_override"),
+            json!({"create": "no", "update": "when_disabling", "delete": "always", "toggle": "when_disabling",
+                "apply": "always"})
+        );
+        assert_eq!(needs("kea.subnet")["update"], "always");
+        assert_eq!(needs("kea.lease"), json!({}), "lecture seule");
+    }
 }
