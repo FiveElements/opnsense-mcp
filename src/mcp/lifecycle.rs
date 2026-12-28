@@ -13,9 +13,10 @@ use tokio::sync::Notify;
 
 /// Compteur des appels d'outils qui peuvent écrire (écriture, apply, rollback, action, service) en cours d'exécution.
 ///
-/// rmcp exécute chaque requête dans une tâche tokio détachée et ne l'attend pas quand le transport se ferme (fin de
-/// stdin, Ctrl-C en HTTP) : sans ce compteur, la fin de `main` détruirait le runtime au milieu d'un apply ou d'un
-/// rollback. L'arrêt attend qu'il revienne à zéro (voir [`super::OpnsenseMcp::drain`]).
+/// rmcp exécute chaque requête dans une tâche tokio détachée et ne l'attend que quelques secondes quand le transport se
+/// ferme (5 s à la fin de stdin, 2 s sur un signal ; pas du tout pour une tâche SEP-2663) : sans ce compteur, la fin de
+/// `main` détruirait le runtime au milieu d'un apply ou d'un rollback. L'arrêt attend qu'il revienne à zéro (voir
+/// [`super::OpnsenseMcp::drain`]).
 #[derive(Debug, Default)]
 pub struct InFlight {
     count: AtomicUsize,
@@ -96,6 +97,11 @@ impl TaskOwners {
         let mut owners = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         owners.retain(|id, _| alive(id));
         owners.insert(task_id.to_owned(), owner);
+    }
+
+    /// Tâches enregistrées (l'arrêt les annule, voir [`super::OpnsenseMcp::drain`]).
+    pub fn task_ids(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect()
     }
 
     /// La session `requester` peut-elle agir sur la tâche ? Une tâche sans entrée est inconnue du gestionnaire, qui

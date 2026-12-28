@@ -1,7 +1,7 @@
 # opnsense-mcp — conception
 
 ## Principes
-- **Peu d'outils, paramétrés par `kind`** (16 outils) plutôt qu'un outil par endpoint (2 480 dans l'API OPNsense 26.7.11).
+- **Peu d'outils, paramétrés par `kind`** (17 outils) plutôt qu'un outil par endpoint (2 480 dans l'API OPNsense 26.7.11).
 - **Les kinds sont des données** : générés depuis le code d'OPNsense, ajustés par une table de surcharges (voir plus bas).
 - **Sûr par défaut** : lecture seule, secrets masqués côté serveur, sauvegarde locale avant toute écriture,
   dry-run/diff, confirmation de l'humain (élicitation MCP) pour les actions destructives.
@@ -436,8 +436,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   Certain et nouveau → `lockout_refused`, impossible à contourner par une confirmation ; incertain (alias, source non résolue…) → avertissement dans la confirmation renforcée ; lecture impossible ou
   aucune règle automatique lue (réponse inattendue) → contrôle déclaré incomplet ou seulement « possible ».
 - **`alias_util`** (effet immédiat sur une table pf, hors changeset) : table système (`sshlockout`, `virusprot`, `bogons`,
-  `bogonsv6`, `__*`) ou alias cité par une règle du trafic d'administration → critique, avec les règles citées dans la
-  question ; corps exact montré (refus au-delà de 1500 caractères) ; l'action inverse est proposée dans `undo`.
+  `bogonsv6`, `__*`) → refusée, même en `dry_run` ; alias cité par une règle du trafic d'administration → critique, avec
+  les règles citées dans la question ; corps exact montré (refus au-delà de 1500 caractères) ; l'action inverse est proposée dans `undo`.
 - Générateur : les types `BooleanField`, `OptionField`, `IntegerField`… ne sont plus marqués secrets d'après leur nom
   (`NON_SECRET_TYPES` ; faux positifs comme `d_nat.pass`), ni la liste de communautés BGP de FRR
   (`NAME_ONLY_FALSE_POSITIVES`). À l'exécution, le `Redactor` masque par nom selon la valeur (voir Masquage).
@@ -506,7 +506,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   public : test sans IP ni nom de domaine local), une page par skill, sans redite du flux CRUD. Prompts recoupant les
   skills retirés (`open-port`, `publish-service`, `dns-override`) ; `wireguard-peer` sert le skill. `listChanged`
   reste non déclaré : la liste est fixe.
-- **Tasks** (SEP-2663) : `apply`, `action` (hors `dry_run`) et `service_control` deviennent des tâches (`TaskManager` de rmcp, TTL 10 min, sondage 500 ms) quand
+- **Tasks** (SEP-2663) : `apply`, `action` et `batch` (hors `dry_run`), `service_control` deviennent des tâches (`TaskManager` de rmcp, TTL 10 min, sondage 500 ms) quand
   le client déclare `io.modelcontextprotocol/tasks`. Confirmation dans la tâche (`TaskContext::request_input` → `input_required`,
   réponse par `tasks/update`, délai 120 s) ; `tasks/cancel` est honoré jusqu'au premier effet (attente du verrou comprise, même sans
   question posée ; statut `cancelled`), jamais au milieu
@@ -514,7 +514,8 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `subscriptions/listen` (pas de filtre par tâche), donc elles n'arrivent que sur une session (stdio) — sinon `tasks/get`.
 - **Tâches et sessions** : `tasks/get`, `tasks/update` (réponse à la confirmation) et `tasks/cancel` sont refusés (« tâche
   inconnue ») depuis une autre session HTTP que celle qui a créé la tâche (`Mcp-Session-Id`, `mcp::lifecycle::TaskOwners`) ;
-  une tâche créée hors session (stdio, HTTP 2026-07-28 sans session) reste accessible au seul principal, le porteur du jeton.
+  une tâche créée en stdio appartient au seul pair. En HTTP sans session (2026-07-28), rien ne distingue deux porteurs du
+  jeton : aucune tâche n'est créée (`lifecycle::task_owner`), l'opération s'exécute directement, confirmation en MRTR.
 - **`OPNSENSE_SKIP_CONFIRMATION`** : avertissement au démarrage, instructions préfixées d'un avertissement, champ
   `confirmation: "disabled"` ajouté au résultat structuré de chaque opération (appel direct ou tâche).
 - **Métadonnées** : `title` de chaque outil, `serverInfo` (titre, description, site, icône SVG en `data:`). Pas d'`outputSchema` :
@@ -522,13 +523,15 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   OPNsense libre ; un schéma de sortie ferait rejeter ces réponses par les clients qui le valident.
 
 ## Cycle de vie, transport et journaux
-- **Arrêt propre** (`main.rs`, `mcp::lifecycle`) : rmcp exécute chaque requête dans une tâche détachée et ne l'attend pas
-  quand le transport se ferme ; la fin de `main` détruirait alors le runtime au milieu d'un apply ou d'un rollback. Chaque
-  outil susceptible d'écrire (`create`, `update`, `delete`, `toggle`, `apply`, `service_control`, `action`) tient un
+- **Arrêt propre** (`main.rs`, `mcp::lifecycle`) : rmcp exécute chaque requête dans une tâche détachée et ne l'attend que
+  quelques secondes (5 s au plus) quand le transport se ferme ; la fin de `main` détruirait alors le runtime au milieu d'un apply ou d'un rollback. Chaque
+  outil susceptible d'écrire (`create`, `update`, `delete`, `toggle`, `batch`, `apply`, `service_control`, `action`) tient un
   garde `InFlight` ; à la fin de stdin, sur Ctrl-C ou SIGTERM (stdio et HTTP), `OpnsenseMcp::drain` attend que ces appels
   et les tâches SEP-2663 non terminées (`TaskManager::running_task_count`) reviennent à zéro, au plus `OPNSENSE_SHUTDOWN_SECS`.
-  Le registre et le catalogue embarqués sont chargés au démarrage. Limite : rmcp interrompt toujours une tâche au bout de son
-  TTL (10 min).
+  Les tâches sont d'abord annulées (`cancel_task`, coopératif) : une confirmation à laquelle plus personne ne peut répondre
+  ne retient pas l'arrêt ; une opération qui a produit son premier effet va à son terme.
+  Le registre et le catalogue embarqués sont chargés au démarrage. Au bout de son TTL (10 min), rmcp clôt
+  la tâche, sans interrompre l'opération (`tasks::detached`).
 - **HTTP** : boucle locale limitée à `127.0.0.1` et `::1` (la validation `Host` de rmcp n'accepte que `localhost`, `127.0.0.1`
   et `::1`) ; schéma `Bearer` insensible à la casse ; 401 avec `WWW-Authenticate: Bearer realm="opnsense-mcp"`.
 - **Journaux** : `config::log_filter` combine le filtre `OPNSENSE_MCP_LOG` et un plafond `info` pour toute cible hors

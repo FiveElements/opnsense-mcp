@@ -1287,3 +1287,159 @@ async fn shutdown_waits_for_in_flight_writes() {
     assert_ne!(res.unwrap().is_error, Some(true));
     client.cancel().await.unwrap();
 }
+
+/// Attend qu'OPNsense ait reçu un POST dont le chemin contient `fragment`.
+async fn wait_for_post(opn: &MockServer, fragment: &str) {
+    for _ in 0..1000 {
+        let requests = opn.received_requests().await.unwrap_or_default();
+        if requests.iter().any(|r| r.method.as_str() == "POST" && r.url.path().contains(fragment)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("POST {fragment} jamais envoyé");
+}
+
+/// Chaque outil qui écrit retient l'arrêt : `drain` attend la fin du POST en cours.
+#[tokio::test]
+async fn shutdown_waits_for_every_writing_tool() {
+    let reservation = json!({"kind": "kea.reservation", "uuid": UUID});
+    let cases = [
+        ("create", json!({"kind": "kea.reservation", "item": {"hostname": "tv"}}), "add_reservation"),
+        ("update", json!({"kind": "kea.reservation", "uuid": UUID, "item": {"description": "TV"}}), "set_reservation"),
+        ("delete", reservation.clone(), "del_reservation"),
+        ("toggle", json!({"kind": "unbound.host_override", "uuid": UUID, "enabled": true}), "toggle_host_override"),
+        ("batch", json!({"ops": [{"op": "delete", "kind": "kea.reservation", "uuid": UUID}]}), "del_reservation"),
+        ("apply", json!({"kind": "kea.reservation"}), "kea/service/reconfigure"),
+        ("service_control", json!({"name": "unbound", "action": "restart"}), "core/service/restart"),
+        ("action", json!({"path": "diagnostics/firewall/kill_states", "body": {"filter": "10.0.0.5"}}), "kill_states"),
+    ];
+    for (tool, arguments, slow) in cases {
+        let (opn, server, _dir) = setup_with(true, true).await;
+        for (p, body) in [
+            ("kea/dhcpv4/get_reservation", json!({"reservation": {"hostname": "tv", "description": ""}})),
+            ("unbound/settings/get_host_override", json!({"host": {"hostname": "nas", "enabled": "0"}})),
+        ] {
+            Mock::given(path(format!("/api/{p}/{UUID}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&opn)
+                .await;
+        }
+        Mock::given(path("/api/core/backup/download/this"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<?xml version=\"1.0\"?><opnsense></opnsense>"))
+            .mount(&opn)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(slow))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"result": "ok", "status": "ok", "uuid": UUID}))
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .with_priority(1)
+            .mount(&opn)
+            .await;
+        let drain = server.clone();
+        let client = connect(server).await;
+        let running = tokio::spawn(async move { (call(&client, tool, arguments).await, client) });
+        wait_for_post(&opn, slow).await;
+        assert!(!drain.drain(Duration::from_millis(50)).await, "{tool} : l'arrêt n'attend pas l'opération en cours");
+        assert!(drain.drain(Duration::from_secs(20)).await, "{tool} : opération jamais terminée");
+        let (_, client) = running.await.unwrap();
+        client.cancel().await.unwrap();
+    }
+}
+
+/// À l'arrêt, une tâche qui attend une confirmation est annulée : plus personne ne peut répondre, et l'attendre
+/// retiendrait l'arrêt jusqu'au délai de réponse (120 s).
+#[tokio::test]
+async fn shutdown_cancels_tasks_waiting_for_a_confirmation() {
+    let (opn, server, dir) = setup(true).await;
+    mount_firewall_apply(&opn, 0).await;
+    let drain = server.clone();
+    let client = connect_2026(server, Human2026 { tasks: true, ..Human2026::new(true) }).await;
+    let CallToolResponse::Task(created) = client.call_tool_once(apply_firewall()).await.unwrap() else {
+        panic!("tâche attendue")
+    };
+    wait_for(&client, &created.task.task_id, |t| t.status() == TaskStatus::InputRequired).await;
+    client.cancel().await.unwrap();
+    assert!(drain.drain(Duration::from_secs(20)).await, "la question sans réponse retient l'arrêt");
+    assert_eq!(backup_count(dir.path()), 0, "rien n'a été fait");
+}
+
+/// L'annulation à l'arrêt reste coopérative : un apply déjà envoyé va à son terme.
+#[tokio::test]
+async fn shutdown_lets_a_started_task_finish() {
+    let (opn, server, _dir) = setup(true).await;
+    Mock::given(method("POST"))
+        .and(path("/api/firewall/filter/apply"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"status": "OK\n"})).set_delay(Duration::from_millis(600)),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&opn)
+        .await;
+    mount_firewall_apply(&opn, 0).await;
+    let drain = server.clone();
+    let client = connect_2026(server, Human2026 { tasks: true, ..Human2026::new(true) }).await;
+    let CallToolResponse::Task(created) = client.call_tool_once(apply_firewall()).await.unwrap() else {
+        panic!("tâche attendue")
+    };
+    let id = created.task.task_id;
+    wait_for(&client, &id, |t| t.status() == TaskStatus::InputRequired).await;
+    let accepted = InputResponses::from([("confirm-0".to_owned(), json!({"action": "accept"}))]);
+    client.peer().update_task(UpdateTaskParams::new(id.clone(), accepted)).await.unwrap();
+    wait_for_post(&opn, "firewall/filter/apply").await;
+    assert!(drain.drain(Duration::from_secs(20)).await);
+    let done = client.peer().get_task(GetTaskParams::new(id)).await.unwrap().task;
+    let TaskPayload::Completed { result } = done.payload else { panic!("{done:?}") };
+    assert_eq!(result["structuredContent"]["status"], "applied", "{result:?}");
+    client.cancel().await.unwrap();
+}
+
+/// Deux sessions HTTP du même jeton : la tâche de l'une reste inconnue de l'autre (lecture, confirmation, annulation).
+#[tokio::test]
+async fn tasks_are_isolated_between_http_sessions() {
+    let (opn, server, dir) = setup(true).await;
+    mount_firewall_apply(&opn, 0).await;
+    let token = "0123456789abcdef".repeat(3);
+    let ct = tokio_util::sync::CancellationToken::new();
+    let app = http::router(server, SecretString::new(token.clone()), &[], ct.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let shutdown = ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).with_graceful_shutdown(shutdown.cancelled_owned()).await;
+    });
+    let session = || async {
+        let config =
+            rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url.clone())
+                .auth_header(token.clone());
+        let transport = rmcp::transport::StreamableHttpClientTransport::from_config(config);
+        Human2026 { tasks: true, ..Human2026::new(true) }.serve(transport).await.unwrap()
+    };
+    let (owner, other) = (session().await, session().await);
+    let CallToolResponse::Task(created) = owner.call_tool_once(apply_firewall()).await.unwrap() else {
+        panic!("tâche attendue")
+    };
+    let id = created.task.task_id;
+    wait_for(&owner, &id, |t| t.status() == TaskStatus::InputRequired).await;
+
+    let unknown = |e: rmcp::ServiceError| assert!(e.to_string().contains("tâche inconnue"), "{e}");
+    unknown(other.peer().get_task(GetTaskParams::new(id.clone())).await.unwrap_err());
+    let accepted = InputResponses::from([("confirm-0".to_owned(), json!({"action": "accept"}))]);
+    unknown(other.peer().update_task(UpdateTaskParams::new(id.clone(), accepted)).await.unwrap_err());
+    unknown(other.peer().cancel_task(CancelTaskParams::new(id.clone())).await.unwrap_err());
+
+    // Ni confirmée ni annulée : elle attend toujours sa créatrice, qui garde la main.
+    let task = owner.peer().get_task(GetTaskParams::new(id.clone())).await.unwrap().task;
+    assert_eq!(task.status(), TaskStatus::InputRequired);
+    owner.peer().cancel_task(CancelTaskParams::new(id.clone())).await.unwrap();
+    let done = wait_for(&owner, &id, |t| t.status().is_terminal()).await;
+    assert_eq!(done.status(), TaskStatus::Cancelled);
+    assert_eq!(backup_count(dir.path()), 0);
+    owner.cancel().await.unwrap();
+    other.cancel().await.unwrap();
+    ct.cancel();
+}

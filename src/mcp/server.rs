@@ -444,6 +444,10 @@ impl OpnsenseMcp {
 
     /// Attend la fin des appels d'outils en cours et des tâches (écritures, apply, rollback) avant l'arrêt du
     /// processus, au plus `timeout`. Renvoie `false` si des opérations tournaient encore au terme du délai.
+    ///
+    /// Les tâches sont d'abord annulées : plus aucun client ne peut répondre à leur confirmation, qui retiendrait
+    /// l'arrêt (et le verrou d'écriture) jusqu'à son délai. L'annulation est coopérative : une tâche qui a produit son
+    /// premier effet va à son terme.
     pub async fn drain(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         let calls = self.inflight.count();
@@ -451,16 +455,23 @@ impl OpnsenseMcp {
         if calls + tasks > 0 {
             tracing::info!(calls, tasks, "arrêt : attente des opérations en cours");
         }
-        if !self.inflight.wait_idle(timeout).await {
-            return false;
-        }
-        while self.tasks.running_task_count() > 0 {
-            if tokio::time::Instant::now() >= deadline {
+        loop {
+            // À chaque tour : une requête reçue juste avant la fermeture a pu créer sa tâche depuis.
+            for id in self.task_owners.task_ids() {
+                // Tâche terminée ou oubliée du gestionnaire : sans effet.
+                let _ = self.tasks.cancel_task(&id);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let step = left.min(Duration::from_millis(50));
+            if self.inflight.wait_idle(step).await && self.tasks.running_task_count() == 0 {
+                return true;
+            }
+            if left.is_zero() {
                 return false;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Appels terminés mais tâche pas encore close : le gestionnaire l'enregistre juste après.
+            tokio::time::sleep(step.min(Duration::from_millis(5))).await;
         }
-        true
     }
 
     #[tool(

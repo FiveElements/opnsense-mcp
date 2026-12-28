@@ -3,7 +3,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     opnsense-mcp = {
-      url = "github:FiveElements/opnsense-mcp"; # ou une version : "github:FiveElements/opnsense-mcp/v0.4.0"
+      url = "github:FiveElements/opnsense-mcp"; # ou une version : "github:FiveElements/opnsense-mcp/v0.3.4"
       inputs.nixpkgs.follows = "nixpkgs"; # rustPackages_1_100 est présent dans nixos-26.11
     };
     agenix = {

@@ -3,7 +3,11 @@
 # Prérequis : Settings > General > "Allow auto-merge" et protection de main exigeant "ci-success" et "flake-check".
 #
 # Périmètre volontairement étroit (chaîne d'approvisionnement) :
-# - correctifs (semver patch) de crates uniquement, déjà retardés de 7 jours par le cooldown de dependabot.yml ;
+# - correctifs (semver patch) de crates du groupe « rust-minor-patch » uniquement, déjà retardés de 7 jours par le
+#   cooldown de dependabot.yml ;
+# - mises à jour de SÉCURITÉ : revue humaine. Dependabot ne leur applique pas le cooldown (« only available for version
+#   updates, not security updates ») : fusionnées seules, elles entreraient sans délai. Un groupe sans `applies-to` ne
+#   reçoit que des mises à jour de version, donc une PR de sécurité n'a pas ce groupe ;
 # - mineures et majeures de crates, et TOUTES les mises à jour d'actions GitHub : revue humaine (les actions
 #   s'exécutent avec contents: write et id-token: write dans release.yml).
 name: Dependabot auto-merge
@@ -26,7 +30,7 @@ jobs:
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - if: steps.meta.outputs.package-ecosystem == 'cargo' && steps.meta.outputs.update-type == 'version-update:semver-patch'
+      - if: steps.meta.outputs.package-ecosystem == 'cargo' && steps.meta.outputs.dependency-group == 'rust-minor-patch' && steps.meta.outputs.update-type == 'version-update:semver-patch'
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}

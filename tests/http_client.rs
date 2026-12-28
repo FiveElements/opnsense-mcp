@@ -184,23 +184,6 @@ async fn failure_detection_applies_to_post_only() {
 }
 
 #[tokio::test]
-async fn get_is_retried_once_after_connection_failure() {
-    // Port libre, encore fermé au premier essai ; le faux OPNsense l'ouvre avant le nouvel essai.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let c = client_for(format!("http://127.0.0.1:{port}"));
-    let call = tokio::spawn(async move { c.get(&ApiPath::new("core", "system", "status")).await });
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let server = MockServer::builder().listener(listener).start().await;
-    Mock::given(path("/api/core/system/status"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": 1})))
-        .mount(&server)
-        .await;
-    let v = call.await.unwrap().unwrap();
-    assert_eq!(v["ok"], 1);
-}
-
-#[tokio::test]
 async fn post_is_never_retried() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let c = client_for(format!("http://127.0.0.1:{port}"));

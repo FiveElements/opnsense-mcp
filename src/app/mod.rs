@@ -26,6 +26,8 @@ mod tests_domaine;
 #[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
+mod tests_read_only;
+#[cfg(test)]
 mod tests_secrets;
 #[cfg(test)]
 mod tests_system;

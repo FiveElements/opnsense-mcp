@@ -31,10 +31,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 pub const WATCHABLE: &[&str] = &["opnsense://status/wireguard", "opnsense://kea/leases", "opnsense://status/services"];
 
 /// Champs qui changent à chaque lecture sans changement d'état utile : exclus de l'empreinte.
-/// - WireGuard : compteurs d'octets (un nouveau handshake reste notifié) ;
+/// - WireGuard : compteurs d'octets, et âge du dernier handshake, calculé par OPNsense à chaque lecture
+///   (`time() - latest-handshake`) ; un nouveau handshake et un changement de `peer-status` restent notifiés ;
 /// - Kea : renouvellement d'un bail existant (seuls un nouveau bail, une expiration ou un changement
 ///   d'adresse/nom/état sont notifiés).
-const VOLATILE_KEYS: &[&str] = &["transfer-rx", "transfer-tx", "transfer_rx", "transfer_tx", "expire", "cltt"];
+const VOLATILE_KEYS: &[&str] =
+    &["transfer-rx", "transfer-tx", "transfer_rx", "transfer_tx", "latest-handshake-age", "expire", "cltt"];
 
 pub fn is_watchable(uri: &str) -> bool {
     WATCHABLE.contains(&uri)
@@ -318,6 +320,19 @@ mod tests {
         let lease = json!({"rows": [{"address": "10.0.0.2", "expire": 1}]});
         let renewed = json!({"rows": [{"address": "10.0.0.2", "expire": 2}]});
         assert_eq!(fingerprint(&lease), fingerprint(&renewed), "renouvellement ignoré");
+    }
+
+    /// Champs ajoutés par `Wireguard/Api/ServiceController::showAction` (26.7.11) : l'âge change à chaque sonde.
+    #[test]
+    fn wireguard_handshake_age_is_not_a_change() {
+        let peer = |handshake: u64, age: u64, status: &str| {
+            json!({"peers": [{"type": "peer", "if": "wg0", "name": "p", "latest-handshake": handshake,
+                "latest-handshake-age": age, "latest-handshake-epoch": "2026-01-01 00:00:00", "peer-status": status}]})
+        };
+        let first = fingerprint(&peer(1_767_225_600, 12, "online"));
+        assert_eq!(first, fingerprint(&peer(1_767_225_600, 42, "online")), "seul l'âge a changé");
+        assert_ne!(first, fingerprint(&peer(1_767_225_600, 312, "stale")), "pair devenu inactif");
+        assert_ne!(first, fingerprint(&peer(1_767_225_720, 5, "online")), "nouveau handshake");
     }
 
     #[test]
