@@ -45,6 +45,36 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Réponse HTTP 200 d'un `apply` ou d'un `reconfigure` (déjà passée par [`check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyAnswer {
+    /// Fait (texte de `status` ou `result`).
+    Done(String),
+    /// Échec annoncé par OPNsense.
+    Failed(String),
+    /// configd n'a rien répondu en 120 s (ou est injoignable) : la commande tourne peut-être encore.
+    Unknown(String),
+}
+
+/// Lit `status`, sinon `result`. Relevé des contrôleurs d'OPNsense 26.7.11 : un succès est toujours `ok` ou `OK`
+/// (retours ligne compris quand la sortie de configd est rendue telle quelle : `firewall/filter/apply`,
+/// `unbound/service/dnsbl`, `proxy/acl/apply`) ; un script en échec donne `error (1)`, `Error (1)` ou `error reloading
+/// routes (Error (1))` ; `Backend::configdRun` rend une chaîne vide après son délai de 120 s, seule ou entre
+/// parenthèses. Une réponse sans aucun des deux champs n'annonce pas d'échec.
+pub fn apply_answer(resp: &Value) -> ApplyAnswer {
+    let Some(answer) = resp.get("status").or_else(|| resp.get("result")) else {
+        return ApplyAnswer::Done("ok".into());
+    };
+    let text = answer.as_str().unwrap_or_default().trim();
+    if text.eq_ignore_ascii_case("ok") {
+        ApplyAnswer::Done(text.to_owned())
+    } else if text.is_empty() || text.ends_with("()") {
+        ApplyAnswer::Unknown(text.to_owned())
+    } else {
+        ApplyAnswer::Failed(text.to_owned())
+    }
+}
+
 /// Les validations peuvent être une chaîne, une liste ou un objet imbriqué : on les aplatit.
 fn flatten_validations(v: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -112,6 +142,35 @@ mod tests {
             json!({"validations": {}}),
         ] {
             assert!(check(&ok).is_ok(), "{ok}");
+        }
+    }
+
+    /// Toutes les formes de réponse des applies du registre (source 26.7.11).
+    #[test]
+    fn apply_answers_of_opnsense() {
+        for ok in [
+            json!({"status": "ok"}),
+            json!({"status": "OK"}),
+            json!({"status": "OK\n\n"}),
+            json!({"result": "ok"}),
+            json!({}),
+            json!([]),
+        ] {
+            assert!(matches!(apply_answer(&ok), ApplyAnswer::Done(_)), "{ok}");
+        }
+        for failed in [
+            json!({"status": "error (1)"}),
+            json!({"status": "Error (99)\n\n"}),
+            json!({"status": "error reloading routes (Error (1))"}),
+            json!({"status": "error installing ids rules (Error (1))"}),
+            json!({"status": "error"}),
+            json!({"status": "action not allowed or missing"}),
+            json!({"result": "error (1)"}),
+        ] {
+            assert!(matches!(apply_answer(&failed), ApplyAnswer::Failed(_)), "{failed}");
+        }
+        for unknown in [json!({"status": ""}), json!({"status": null}), json!({"status": "error reloading ipfw ()"})] {
+            assert!(matches!(apply_answer(&unknown), ApplyAnswer::Unknown(_)), "{unknown}");
         }
     }
 

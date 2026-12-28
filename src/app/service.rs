@@ -34,7 +34,10 @@ use crate::{
         overrides,
         redact::Redactor,
     },
-    opnsense::{ApiError, ApiPath, OpnsenseApi},
+    opnsense::{
+        ApiError, ApiPath, OpnsenseApi,
+        outcome::{self, ApplyAnswer},
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -2627,20 +2630,24 @@ impl OpnsenseService {
     }
 
     /// Relance le reconfigure après un rollback complet : le service, peut-être arrêté par l'apply refusé, repart
-    /// avec la configuration restaurée.
+    /// avec la configuration restaurée. Une réponse 200 qui n'annonce pas un succès compte comme un échec.
     async fn relaunch(&self, spec: &'static KindSpec, report: &mut ApplyReport) -> ChangesetState {
         let Apply::Reconfigure(e) = &spec.apply else { return ChangesetState::NotLoaded };
         let path = ApiPath::new(e.module.as_str(), e.controller.as_str(), e.command.as_str());
-        match self.api.post(&path, None).await {
-            Ok(_) => {
+        let failure = match self.api.post(&path, None).await.map(|resp| outcome::apply_answer(&resp)) {
+            Ok(ApplyAnswer::Done(_)) => None,
+            Ok(ApplyAnswer::Failed(s) | ApplyAnswer::Unknown(s)) => Some(format!("réponse « {} »", sanitize(&s))),
+            Err(err) => Some(self.redactor.redact_error(err).to_string()),
+        };
+        match failure {
+            None => {
                 report.warnings.push(format!("{} relancé avec la configuration restaurée", spec.apply_label()));
                 ChangesetState::NotLoaded
             }
-            Err(err) => {
+            Some(why) => {
                 report.warnings.push(format!(
-                    "relance de {} avec la configuration restaurée en échec ({}) : le service a pu rester arrêté (voir services)",
-                    spec.apply_label(),
-                    self.redactor.redact_error(err)
+                    "relance de {} avec la configuration restaurée en échec ({why}) : le service a pu rester arrêté (voir services)",
+                    spec.apply_label()
                 ));
                 ChangesetState::ServiceMaybeStopped
             }
@@ -2687,20 +2694,24 @@ impl OpnsenseService {
         steps.event(EventLevel::Info, &format!("sauvegarde {} prise avant apply de {}", backup.file, spec.id)).await;
         // Le POST peut échouer alors que pf est déjà rechargé : les sondes ont lieu dans tous les cas.
         let (problem, detail) = match self.api.post(&path, None).await {
-            Ok(resp) => {
-                let status = resp
-                    .get("status")
-                    .or_else(|| resp.get("result"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("ok")
-                    .trim()
-                    .to_owned();
-                if spec.apply == Apply::FirewallReload && status != "OK" {
+            // OPNsense rend aussi ses échecs en HTTP 200 (« error (1) », « error reloading routes (…) »).
+            Ok(resp) => match outcome::apply_answer(&resp) {
+                ApplyAnswer::Done(status) => (None, status),
+                ApplyAnswer::Failed(status) => {
                     (Some((format!("{label} a renvoyé status=« {} »", sanitize(&status)), None, false)), status)
-                } else {
-                    (None, status)
                 }
-            }
+                ApplyAnswer::Unknown(status) => (
+                    Some((
+                        format!(
+                            "{label} n'a pas dit son issue (status=« {} » : configd muet, délai de 120 s dépassé ou démon injoignable)",
+                            sanitize(&status)
+                        ),
+                        None,
+                        true,
+                    )),
+                    status,
+                ),
+            },
             // Plugin absent : rien n'a été chargé ; les écritures (s'il y en a) restent en attente.
             Err(e @ ApiError::Http { status: 404, .. }) if spec.group == "plugins" => {
                 return Err(module_missing(spec, ServiceError::Api(e)));
