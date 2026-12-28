@@ -20,7 +20,9 @@ Compléter avec le skill firewall-change (ordre, apply unique, anti-lockout).
    pass="" : règle manuelle à créer dans le même lot, firewall.rule {action: "pass", interface, direction: "in",
    protocol, destination_net: "<IP interne>", destination_port: "<port interne>", description reprenant celle de la
    redirection}.
-5. Alias, redirection et règle dans un seul `batch`, puis un seul apply(kind="firewall.port_forward").
+5. Alias, redirection et règle dans un seul `batch`, puis un seul apply : lot avec un alias →
+   apply(kind="firewall.alias"), qui charge aussi redirections et règles en attente ; sans alias →
+   apply(kind="firewall.port_forward"), qui ne recharge pas les tables d'alias.
 6. **Vérifier** : search de la redirection, api_get diagnostics/firewall/log filtré sur le port, test depuis
    l'extérieur par l'utilisateur.
 
@@ -29,7 +31,8 @@ Compléter avec le skill firewall-change (ordre, apply unique, anti-lockout).
 1. get de la redirection : relever pass, la description, la cible et l'alias de source.
 2. Règle manuelle liée (pass="") : la retrouver (search firewall.rule sur la description ou l'IP interne).
 3. Un seul `batch` : supprimer la redirection, puis la règle manuelle ; l'alias en dernier et seulement s'il ne sert
-   plus ailleurs (OPNsense refuse sinon). Puis un seul apply.
+   plus ailleurs (OPNsense refuse sinon). Puis un seul apply, choisi comme à la création
+   (alias supprimé dans le lot → firewall.alias).
 
 ## Pièges
 
