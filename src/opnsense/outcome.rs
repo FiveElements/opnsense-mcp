@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{ApiError, client::MAX_ERROR_CHARS};
+use super::{ApiError, client::agent_message};
 
 /// Champs portant un message d'échec global, par ordre de préférence.
 const MESSAGE_FIELDS: &[&str] = &["status_msg", "message", "errorMessage", "errorTitle"];
@@ -37,12 +37,41 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
         {
             validations.entry("_message".into()).or_insert_with(|| msg.to_owned());
         }
-        // Chaque message est tronqué : OPNsense peut y recopier une valeur soumise (renvoyée à l'agent).
-        let validations =
-            validations.into_iter().map(|(k, v)| (k, super::client::truncate_chars(&v, MAX_ERROR_CHARS))).collect();
+        // Chaque message est masqué puis tronqué : OPNsense peut y recopier une valeur soumise (renvoyée à l'agent).
+        let validations = validations.into_iter().map(|(k, v)| (k, agent_message(&v))).collect();
         return Err(ApiError::Rejected { result: result.or(status).unwrap_or_else(|| "failed".into()), validations });
     }
     Ok(())
+}
+
+/// Réponse HTTP 200 d'un `apply` ou d'un `reconfigure` (déjà passée par [`check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyAnswer {
+    /// Fait (texte de `status` ou `result`).
+    Done(String),
+    /// Échec annoncé par OPNsense.
+    Failed(String),
+    /// configd n'a rien répondu en 120 s (ou est injoignable) : la commande tourne peut-être encore.
+    Unknown(String),
+}
+
+/// Lit `status`, sinon `result`. Relevé des contrôleurs d'OPNsense 26.7.11 : un succès est toujours `ok` ou `OK`
+/// (retours ligne compris quand la sortie de configd est rendue telle quelle : `firewall/filter/apply`,
+/// `unbound/service/dnsbl`, `proxy/acl/apply`) ; un script en échec donne `error (1)`, `Error (1)` ou `error reloading
+/// routes (Error (1))` ; `Backend::configdRun` rend une chaîne vide après son délai de 120 s, seule ou entre
+/// parenthèses. Une réponse sans aucun des deux champs n'annonce pas d'échec.
+pub fn apply_answer(resp: &Value) -> ApplyAnswer {
+    let Some(answer) = resp.get("status").or_else(|| resp.get("result")) else {
+        return ApplyAnswer::Done("ok".into());
+    };
+    let text = answer.as_str().unwrap_or_default().trim();
+    if text.eq_ignore_ascii_case("ok") {
+        ApplyAnswer::Done(text.to_owned())
+    } else if text.is_empty() || text.ends_with("()") {
+        ApplyAnswer::Unknown(text.to_owned())
+    } else {
+        ApplyAnswer::Failed(text.to_owned())
+    }
 }
 
 /// Les validations peuvent être une chaîne, une liste ou un objet imbriqué : on les aplatit.
@@ -101,6 +130,15 @@ mod tests {
         assert!(validations.values().all(|m| m.chars().count() < 300), "{validations:?}");
     }
 
+    /// Une clé coupée par la troncature n'aurait plus la forme reconnue par le masquage : elle est masquée avant.
+    #[test]
+    fn secrets_are_masked_before_truncation() {
+        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let msg = format!("{} {key} invalide", "x".repeat(210));
+        let err = check(&json!({"result": "failed", "validations": {"a": msg}})).unwrap_err();
+        assert!(!err.to_string().contains(&key[..10]) && err.to_string().contains("<set>"), "{err}");
+    }
+
     #[test]
     fn success_responses_pass() {
         for ok in [
@@ -112,6 +150,35 @@ mod tests {
             json!({"validations": {}}),
         ] {
             assert!(check(&ok).is_ok(), "{ok}");
+        }
+    }
+
+    /// Toutes les formes de réponse des applies du registre (source 26.7.11).
+    #[test]
+    fn apply_answers_of_opnsense() {
+        for ok in [
+            json!({"status": "ok"}),
+            json!({"status": "OK"}),
+            json!({"status": "OK\n\n"}),
+            json!({"result": "ok"}),
+            json!({}),
+            json!([]),
+        ] {
+            assert!(matches!(apply_answer(&ok), ApplyAnswer::Done(_)), "{ok}");
+        }
+        for failed in [
+            json!({"status": "error (1)"}),
+            json!({"status": "Error (99)\n\n"}),
+            json!({"status": "error reloading routes (Error (1))"}),
+            json!({"status": "error installing ids rules (Error (1))"}),
+            json!({"status": "error"}),
+            json!({"status": "action not allowed or missing"}),
+            json!({"result": "error (1)"}),
+        ] {
+            assert!(matches!(apply_answer(&failed), ApplyAnswer::Failed(_)), "{failed}");
+        }
+        for unknown in [json!({"status": ""}), json!({"status": null}), json!({"status": "error reloading ipfw ()"})] {
+            assert!(matches!(apply_answer(&unknown), ApplyAnswer::Unknown(_)), "{unknown}");
         }
     }
 

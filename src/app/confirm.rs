@@ -7,6 +7,9 @@ use async_trait::async_trait;
 /// service) : une écriture en attente n'échoue jamais en `busy` alors que la question qui la bloque court encore.
 pub const CONFIRMATION_TTL: Duration = Duration::from_secs(120);
 
+/// Intervalle d'observation de l'annulation pendant l'attente du verrou d'écriture.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
 /// Réponse de l'utilisateur à une demande de confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmation {
@@ -32,10 +35,19 @@ pub enum Confirmation {
 pub trait Confirmer: Send + Sync {
     async fn confirm(&self, message: &str) -> Confirmation;
 
-    /// La requête MCP qui porte l'opération a été annulée (`notifications/cancelled`) : vérifié après l'accord, avant
-    /// le premier effet ; une opération annulée ne fait rien.
+    /// La requête MCP qui porte l'opération a été annulée (`notifications/cancelled`, `tasks/cancel`) : vérifié avant
+    /// d'attendre le verrou d'écriture, après l'accord et juste avant le premier effet ; une opération annulée ne fait
+    /// rien.
     fn is_cancelled(&self) -> bool {
         false
+    }
+
+    /// Se termine quand [`Self::is_cancelled`] devient vrai (jamais sinon) : mis en concurrence avec l'attente du
+    /// verrou d'écriture.
+    async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
     }
 }
 

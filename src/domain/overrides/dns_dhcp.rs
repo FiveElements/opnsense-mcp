@@ -28,7 +28,7 @@ pub const OVERRIDES: &[Override] = &[
         notes: &[
             "rr=A ou AAAA : server (IP) obligatoire ; rr=MX : mx et mxprio ; rr=TXT : txtdata",
             "hostname vide ou « * » = tout le domaine ; domain obligatoire",
-            "aliases est un reflet en lecture : créer les noms supplémentaires avec unbound.host_alias (host = uuid de l'override)",
+            "aliases est un reflet en lecture, refusé à l'écriture : créer les noms supplémentaires avec unbound.host_alias (host = uuid de l'override)",
             "supprimer un override supprime aussi ses alias (cascade, comptés dans la confirmation)",
         ],
         ..Override::new("unbound.settings.host_override")

@@ -13,11 +13,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    FILTER_TARGET, OpnsenseService, WriteAction, WriteOp, cascade_value, changes_line, content_digest, critical_module,
-    crud_path, enabled_state, keygen_request, module_missing, sanitize, toggle_verb,
+    FILTER_TARGET, OpnsenseService, WriteAction, WriteOp, cascade_value, content_digest, create_confirmed,
+    critical_module, crud_path, enabled_state, keygen_request, loaded_changes, module_missing, sanitize, state_label,
+    toggle_confirmed, toggle_verb, update_confirmed,
 };
 use crate::{
-    app::{ApplyReport, ChangesetState, Confirmer, NoProgress, ProgressSink, ServiceError, progress::Steps},
+    app::{
+        ApplyReport, ChangesetState, Confirmer, NoProgress, ProgressSink, ServiceError,
+        changeset::{CascadeChild, image::linked_by_us},
+        progress::Steps,
+    },
     backup::BackupRecord,
     domain::{
         item::{self, FieldChange},
@@ -167,7 +172,8 @@ impl Prepared {
 /// alias). Supprimer l'alias A plus tôt dans le lot retirait A des options de l'alias B : la lecture brute de B
 /// changeait sans que B change, et le lot échouait en `concurrent_modification`. Une modification réelle (valeur
 /// d'un champ, option choisie, objet rattaché) change toujours ces valeurs : elle reste détectée.
-pub(super) fn stored(v: &Value) -> Value {
+/// L'ordre des options choisies ne compte que pour les listes ordonnées ([`KindSpec::stable_values`]).
+pub(crate) fn stored(spec: &KindSpec, v: &Value) -> Value {
     fn empty_selects(v: Value) -> Value {
         match v {
             Value::Object(m) if m.is_empty() => Value::String(String::new()),
@@ -177,12 +183,21 @@ pub(super) fn stored(v: &Value) -> Value {
             other => other,
         }
     }
-    empty_selects(item::flatten(v))
+    empty_selects(spec.stable_values(v))
+}
+
+/// [`stored`] de chaque objet rattaché d'une `cascade_value`.
+pub(super) fn stored_cascade(cascade: &Value) -> Value {
+    let child = |c: &Value| {
+        let spec = c["kind"].as_str().and_then(KindId::parse).map(KindId::spec);
+        json!({"uuid": c["uuid"], "kind": c["kind"], "pre": spec.map(|s| stored(s, &c["pre"]))})
+    };
+    Value::Array(cascade.as_array().into_iter().flatten().map(child).collect())
 }
 
 /// Changements montrés en entier (aucune limite de champs ni de longueur : la taille de la question est bornée à
 /// part) ; valeurs déjà masquées par le diff.
-fn full_changes(changes: &[FieldChange]) -> String {
+pub(super) fn full_changes(changes: &[FieldChange]) -> String {
     let q = |s: &str| format!("«{}»", text::for_human(s, usize::MAX));
     changes
         .iter()
@@ -204,7 +219,7 @@ struct Failure<'a> {
     index: usize,
     total: usize,
     touched: &'a [String],
-    recorded: &'a [(String, usize)],
+    recorded: &'a [usize],
     from: &'a HashMap<String, usize>,
 }
 
@@ -279,10 +294,16 @@ impl OpnsenseService {
             }
         }
         // Verrou avant les lectures : l'état lu (diff, pre-images, cascades) est celui qui sera écrit.
-        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes(confirmer).await?) };
         let mut prepared = Vec::with_capacity(ops.len());
+        // Objets supprimés par les opérations déjà lues : un parent supprimé ensuite ne les a plus comme rattachés.
+        let mut deleted: BTreeSet<(&str, String)> = BTreeSet::new();
         for (i, op) in ops.iter().enumerate() {
-            prepared.push(self.prepare_batch_op(i + 1, op).await?);
+            let p = self.prepare_batch_op(i + 1, op, &deleted).await?;
+            if let (BatchVerb::Delete, Some(u)) = (p.verb, &p.uuid) {
+                deleted.insert((p.spec.id.as_str(), u.clone()));
+            }
+            prepared.push(p);
         }
         let total = prepared.len();
         let writes = prepared.iter().filter(|p| p.op.is_some()).count();
@@ -317,6 +338,7 @@ impl OpnsenseService {
             self.require_confirmation(confirmer, &message).await?;
             fingerprint = Some(digest);
         }
+        Self::ensure_not_cancelled(confirmer)?;
         // Écritures déjà en attente par cible : un échec ne défait que celles du lot.
         let from: HashMap<String, usize> = targets
             .iter()
@@ -326,18 +348,24 @@ impl OpnsenseService {
         let mut steps = Steps::new(progress, u32::try_from(writes).unwrap_or(u32::MAX));
         let mut results = Vec::with_capacity(total);
         let mut touched: Vec<String> = Vec::new();
-        // Écritures enregistrées (réussies ou d'issue inconnue), dans l'ordre : (cible, rang de l'opération).
-        let mut recorded: Vec<(String, usize)> = Vec::new();
-        for (i, p) in prepared.into_iter().enumerate() {
+        // Écritures enregistrées (réussies ou d'issue inconnue), dans l'ordre : rang de l'opération.
+        let mut recorded: Vec<usize> = Vec::new();
+        // Objets écrits par le lot : un parent supprimé ensuite peut les avoir comme rattachés.
+        let mut written: BTreeSet<(&'static str, String)> = BTreeSet::new();
+        for (i, mut p) in prepared.into_iter().enumerate() {
             let index = i + 1;
             let mut item = p.outcome(index, "unchanged");
-            let Some(op) = p.op else {
+            let Some(mut op) = p.op.take() else {
                 results.push(item);
                 continue;
             };
             let spec = p.spec;
             let step = async {
-                self.recheck_batch_op(&p.verb, spec, p.uuid.as_deref(), p.current.as_ref(), p.cascade.as_ref()).await?;
+                if p.verb == BatchVerb::Delete && !written.is_empty() && !spec.cascades.is_empty() {
+                    self.refresh_cascade(&mut p, &mut op, &written).await?;
+                }
+                let wrote: BTreeSet<&'static str> = written.iter().map(|(k, _)| *k).collect();
+                self.recheck_batch_op(&p, &linked_by_us(spec, &wrote)).await?;
                 match &saved {
                     None => {
                         let pair = self.pre_write(spec).await.map_err(|e| module_missing(spec, e))?;
@@ -359,7 +387,7 @@ impl OpnsenseService {
                     let before = count();
                     let done = self.commit(op).await.map_err(|e| module_missing(spec, e));
                     if count() > before {
-                        recorded.push((target, index));
+                        recorded.push(index);
                     }
                     done
                 }
@@ -370,6 +398,9 @@ impl OpnsenseService {
                     item.status = "written";
                     if p.verb == BatchVerb::Create {
                         item.uuid = c.uuid;
+                    }
+                    if let Some(u) = &item.uuid {
+                        written.insert((spec.id.as_str(), u.clone()));
                     }
                     item.warnings = c.warnings;
                     results.push(item);
@@ -425,7 +456,13 @@ impl OpnsenseService {
     }
 
     /// Lit et contrôle une opération sans rien écrire (mêmes contrôles que l'outil unitaire).
-    async fn prepare_batch_op(&self, index: usize, op: &BatchOp) -> Result<Prepared, ServiceError> {
+    /// `deleted` : objets (kind, uuid) que des opérations précédentes du lot suppriment.
+    async fn prepare_batch_op(
+        &self,
+        index: usize,
+        op: &BatchOp,
+        deleted: &BTreeSet<(&str, String)>,
+    ) -> Result<Prepared, ServiceError> {
         let spec = op.kind.spec();
         spec.crud.as_ref().ok_or(ServiceError::ReadOnlyKind(spec.id.as_str()))?;
         let need_uuid =
@@ -459,7 +496,7 @@ impl OpnsenseService {
                 let (w, changes, ignored) = Self::prepare_create(spec, need_item()?, &self.redactor)?;
                 no_generate(&w.sent)?;
                 let line = format!("créer {} : {}.{}", spec.id, full_changes(&changes), spec.exec_notice(&w.sent));
-                let confirm = spec.critical_writes || critical_module(spec);
+                let confirm = create_confirmed(spec);
                 Ok(Prepared { changes, ignored, line, confirm, ..base(Some(w), None) })
             }
             BatchVerb::Update => {
@@ -474,6 +511,7 @@ impl OpnsenseService {
                 let changes = self.diff(spec, &current, &patch);
                 let summary = self.summary(spec, &current);
                 let head = format!("modifier {} {} ({summary})", spec.id, sanitize(&uuid));
+                let confirm = update_confirmed(spec, &changes);
                 let mut w = None;
                 let mut note = None;
                 let line = if changes.is_empty() {
@@ -482,7 +520,7 @@ impl OpnsenseService {
                 } else {
                     let notice = spec.exec_notice(&patch);
                     let mut prepared = Self::prepare_update(op.kind, &uuid, patch, &current)?;
-                    prepared.shown = format!("modifier {} {} : {}", spec.id, sanitize(&uuid), changes_line(&changes));
+                    prepared.shown = format!("modifier {} {} : {}", spec.id, sanitize(&uuid), loaded_changes(&changes));
                     w = Some(prepared);
                     format!("{head} : {}.{notice}", full_changes(&changes))
                 };
@@ -492,7 +530,7 @@ impl OpnsenseService {
                     changes,
                     ignored,
                     line,
-                    confirm: spec.critical_writes,
+                    confirm,
                     note,
                     ..base(w, Some(uuid))
                 })
@@ -504,10 +542,11 @@ impl OpnsenseService {
                 let uuid = need_uuid()?;
                 let path = crud_path(spec, CrudVerb::Del)?.arg(&uuid)?;
                 let current = self.fetch_writable(spec, &uuid).await.map_err(|e| module_missing(spec, e))?;
-                let cascade = self
+                let mut cascade = self
                     .cascade_children(op.kind, &uuid)
                     .await
                     .ok_or_else(|| invalid(index, "objets rattachés (suppression en cascade) illisibles : refus"))?;
+                cascade.retain(|c| !deleted.contains(&(c.spec.id.as_str(), c.uuid.clone())));
                 let summary = self.summary(spec, &current);
                 let children = if cascade.is_empty() {
                     String::new()
@@ -574,11 +613,6 @@ impl OpnsenseService {
                 let current = self.fetch_writable(spec, &uuid).await.map_err(|e| module_missing(spec, e))?;
                 let before = enabled_state(spec, &current);
                 let needed = Self::flip_needed(spec, &current, op.enabled)?;
-                let state = |s: Option<bool>| match s {
-                    Some(true) => "activé",
-                    Some(false) => "désactivé",
-                    None => "inconnu",
-                };
                 let summary = self.summary(spec, &current);
                 let verb = toggle_verb(op.enabled).to_lowercase();
                 let unchanged = !needed || matches!((op.enabled, before), (Some(want), Some(now)) if want == now);
@@ -587,13 +621,13 @@ impl OpnsenseService {
                         verb: BatchVerb::Toggle,
                         current: Some(current),
                         line: format!("{verb} {} {} ({summary})", spec.id, sanitize(&uuid)),
-                        note: Some(format!("aucun changement : déjà {}", state(before.or(op.enabled)))),
+                        note: Some(format!("aucun changement : déjà {}", state_label(before.or(op.enabled)))),
                         ..base(None, Some(uuid))
                     });
                 }
                 let path = Self::toggle_path(spec, &uuid, op.enabled)?;
                 let after = op.enabled.or(before.map(|b| !b));
-                let change = format!("{} → {}", state(before), state(after));
+                let change = format!("{} → {}", state_label(before), state_label(after));
                 let line = format!("{verb} {} {} ({summary}) : {change}", spec.id, sanitize(&uuid));
                 let w = WriteOp {
                     spec,
@@ -611,31 +645,56 @@ impl OpnsenseService {
                     verb: BatchVerb::Toggle,
                     current: Some(current),
                     line,
-                    confirm: spec.critical_writes || critical_module(spec) || after != Some(true),
+                    confirm: toggle_confirmed(spec, after),
                     ..base(Some(w), Some(uuid))
                 })
             }
         }
     }
 
-    /// Juste avant d'écrire : l'objet (et ses rattachés) doit être celui montré à l'humain.
-    async fn recheck_batch_op(
+    /// Suppression d'un parent dont le lot a déjà écrit des objets rattachés (alias supprimé ou modifié, puis son
+    /// override) : la cascade lue avant la question ne vaut plus pour eux. Elle est relue ; les rattachés que le lot n'a
+    /// pas touchés doivent être ceux montrés à l'humain. Un rattaché supprimé par sa propre opération n'est plus dans la
+    /// cascade : le rollback ne le recrée qu'une fois.
+    async fn refresh_cascade(
         &self,
-        verb: &BatchVerb,
-        spec: &'static KindSpec,
-        uuid: Option<&str>,
-        current: Option<&Value>,
-        cascade: Option<&Value>,
+        p: &mut Prepared,
+        op: &mut WriteOp,
+        written: &BTreeSet<(&'static str, String)>,
     ) -> Result<(), ServiceError> {
-        let (Some(uuid), Some(current)) = (uuid, current) else { return Ok(()) };
-        // Suppression sans objets rattachés lus : aucun n'est attendu (côté refus).
-        let none = Value::Array(vec![]);
-        let cascade = (*verb == BatchVerb::Delete).then(|| cascade.unwrap_or(&none));
-        self.recheck_confirmed(spec, uuid, current, cascade).await.map(|_| ())
+        let spec = p.spec;
+        let uuid = p.uuid.clone().unwrap_or_default();
+        let changed = |detail: &str| ServiceError::ConcurrentModification {
+            kind: spec.id.as_str(),
+            uuid: sanitize(&uuid),
+            detail: detail.into(),
+        };
+        let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
+        let now = self.cascade_children(kind, &uuid).await.ok_or_else(|| changed("objets rattachés illisibles"))?;
+        let untouched = |all: &[CascadeChild]| {
+            let ours = |c: &&CascadeChild| !written.contains(&(c.spec.id.as_str(), c.uuid.clone()));
+            stored_cascade(&cascade_value(&all.iter().filter(ours).cloned().collect::<Vec<_>>()))
+        };
+        if untouched(&now) != untouched(&op.cascade) {
+            return Err(changed("objets rattachés modifiés"));
+        }
+        p.cascade = Some(cascade_value(&now));
+        op.cascade = now;
+        Ok(())
     }
 
-    /// Échec d'une opération : défait les écritures du lot (cibles dans l'ordre inverse de leur dernière écriture ;
-    /// dans une cible, objets dans l'ordre inverse de leur écriture). Le message dit exactement ce qui a été fait,
+    /// Juste avant d'écrire : l'objet (et ses rattachés) doit être celui montré à l'humain.
+    /// `skip` : champs liés changés par des opérations précédentes du lot.
+    async fn recheck_batch_op(&self, p: &Prepared, skip: &[&str]) -> Result<(), ServiceError> {
+        let (Some(uuid), Some(current)) = (&p.uuid, &p.current) else { return Ok(()) };
+        // Suppression sans objets rattachés lus : aucun n'est attendu (côté refus).
+        let none = Value::Array(vec![]);
+        let cascade = (p.verb == BatchVerb::Delete).then(|| p.cascade.as_ref().unwrap_or(&none));
+        self.recheck_confirmed(p.spec, uuid, current, cascade, skip).await.map(|_| ())
+    }
+
+    /// Échec d'une opération : défait les écritures du lot, objets dans l'ordre inverse de leur écriture, toutes cibles
+    /// confondues. Le message dit exactement ce qui a été fait,
     /// défait et laissé en place ; `mutations[]` est rendu dans l'ordre d'exécution, chaque écriture portant le rang
     /// de son opération (`index`).
     async fn batch_failed(
@@ -653,24 +712,13 @@ impl OpnsenseService {
             other => other,
         };
         let mut report = ApplyReport::default();
-        let mut state = ChangesetState::Partial;
-        for target in touched.iter().rev() {
-            let mut part = ApplyReport::default();
-            let s = self
-                .rollback_target(target, &mut part, ChangesetState::Partial, from.get(target).copied().unwrap_or(0))
-                .await;
-            // k-ième écriture du lot sur cette cible ↔ k-ième opération enregistrée pour elle.
-            let mut ranks = recorded.iter().filter(|(t, _)| t == target).map(|(_, i)| *i);
-            for mut m in part.mutations {
-                m.index = ranks.next();
-                report.mutations.push(m);
-            }
-            report.warnings.extend(part.warnings);
-            if s != ChangesetState::Partial {
-                state = s;
-            }
+        let targets: Vec<(String, usize)> =
+            touched.iter().map(|t| (t.clone(), from.get(t).copied().unwrap_or(0))).collect();
+        let state = self.rollback_targets(&targets, &mut report, ChangesetState::Partial).await;
+        // Écritures du lot rendues dans l'ordre d'exécution : k-ième écriture ↔ k-ième opération enregistrée.
+        for (m, rank) in report.mutations.iter_mut().zip(recorded) {
+            m.index = Some(*rank);
         }
-        report.mutations.sort_by_key(|m| m.index.unwrap_or(usize::MAX));
         report.pending_targets = self.pending_targets("");
         // « rien n'a été modifié » d'une modification concurrente ne vaut que pour l'opération refusée, pas pour le lot.
         let message = match &error {
@@ -693,7 +741,7 @@ impl OpnsenseService {
             total,
             message,
             cause: error.code(),
-            api,
+            api: api.map(Box::new),
             reference,
             state,
             report: Box::new(report),

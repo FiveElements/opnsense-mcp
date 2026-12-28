@@ -227,6 +227,19 @@ mod tests {
         }
     }
 
+    /// L'apply des règles et NAT est un `filter reload skip_alias` : un lot qui contient un alias s'applique par
+    /// `firewall.alias`, sinon l'alias reste en attente.
+    #[test]
+    fn port_forward_skill_applies_the_alias_target_when_the_batch_has_an_alias() {
+        let text = read(&uri("port-forward")).unwrap_or_default();
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("lot avec un alias → apply(kind=\"firewall.alias\")"), "{flat}");
+        assert!(flat.contains("sans alias → apply(kind=\"firewall.port_forward\")"), "{flat}");
+        assert!(flat.contains("alias supprimé dans le lot → firewall.alias"), "{flat}");
+        let reloads = |kind: &str| KindId::parse(kind).is_some_and(|k| k.spec().reloads_filter());
+        assert!(reloads("firewall.alias") && reloads("firewall.port_forward"));
+    }
+
     #[test]
     fn frontmatter_parsing_accepts_crlf() {
         let (name, description, body) = split("---\r\nname: x\r\ndescription: d\r\n---\r\n\r\n# T\r\n");

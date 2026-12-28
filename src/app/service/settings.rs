@@ -123,7 +123,7 @@ impl OpnsenseService {
             self.ensure_writable(spec)?;
         }
         // Verrou avant la lecture : le diff confirmé et la pre-image sont ceux de l'état écrit.
-        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes(confirmer).await?) };
         let model = self.settings_model(spec).await?;
         let (fields, collections) = split_settings(&model, &|f| spec.separator(f));
         let mut leaves = Vec::new();
@@ -166,16 +166,18 @@ impl OpnsenseService {
         self.require_confirmation(
             confirmer,
             &format!(
-                "Modifier les réglages {} ? {}.{}",
+                "Modifier les réglages {} ? {}.{}{}",
                 spec.id,
                 super::changes_line(&base.changes),
-                Self::write_warning(spec)
+                Self::write_warning(spec),
+                super::object_digest(spec, &Value::Object(fields.clone()))
             ),
         )
         .await?;
         // Réglages modifiés pendant la question (GUI, autre session) : le diff montré et la pre-image seraient faux.
-        let (again, _) = split_settings(&self.settings_model(spec).await?, &|f| spec.separator(f));
-        if again != fields {
+        // Valeurs comparables : renommer un autre objet peut changer l'ordre d'affichage des options sans rien modifier.
+        let stable = |m: &Value| split_settings(&spec.stable_values(m), &|f| spec.separator(f)).0;
+        if stable(&self.settings_model(spec).await?) != stable(&model) {
             return Err(ServiceError::ConcurrentModification {
                 kind: spec.id.as_str(),
                 uuid: SETTINGS_ROW.into(),
@@ -196,8 +198,9 @@ impl OpnsenseService {
             enabled: None,
             preimage: Some(Value::Object(preimage)),
             cascade: vec![],
-            shown: format!("modifier {} : {}", spec.id, super::changes_line(&base.changes)),
+            shown: format!("modifier {} : {}", spec.id, super::loaded_changes(&base.changes)),
         };
+        Self::ensure_not_cancelled(confirmer)?;
         let (backup, reference) = self.pre_write_unit(spec).await?;
         let done = self.commit_unit(op).await?;
         Ok(WriteOutcome {

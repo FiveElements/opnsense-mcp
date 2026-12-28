@@ -534,15 +534,14 @@ async fn a_lost_response_in_a_batch_is_verified_by_rereading() {
     assert_eq!(api.posts().iter().filter(|p| p.ends_with("set_reservation/r2")).count(), 1, "jamais renvoyée");
 }
 
-/// Écriture du lot dont la réponse est perdue et qui n'a pas eu lieu (relecture) : le lot échoue, ses écritures
-/// précédentes sont défaites.
+/// Écriture du lot dont la réponse est perdue, sans effet visible : issue inconnue, le lot échoue et tout est défait.
 #[tokio::test]
 async fn a_batch_write_that_did_not_happen_fails_and_undoes_the_batch() {
     let (svc, api, _) = svc(model());
     api.fail("kea/dhcpv4/set_reservation/r2", Fault::Interrupted);
     let err = svc.batch(three_ops(), false, &Recorder::new(Confirmation::Approved)).await.unwrap_err();
     let ServiceError::BatchFailed { index, cause, .. } = &err else { panic!("{err}") };
-    assert_eq!((*index, *cause), (2, "not_applied"));
+    assert_eq!((*index, *cause), (2, "indeterminate"));
     let rows = api.rows(res());
     assert_eq!(rows.len(), 3, "création du lot défaite, r3 jamais supprimé");
     assert_eq!(rows["r2"]["description"], "old");

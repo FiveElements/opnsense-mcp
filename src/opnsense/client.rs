@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{ApiError, ApiPath, outcome};
-use crate::config::SecretString;
+use crate::{config::SecretString, domain::redact::Redactor};
 
 /// Port d'accès à OPNsense ; implémenté en HTTP et par un faux en test.
 #[async_trait]
@@ -142,7 +142,7 @@ impl HttpClient {
             timeout: opts.timeout,
             base: format!("{}/api", opts.base_url.trim_end_matches('/')),
             endpoint,
-            proxied: proxy_configured(|k| std::env::var_os(k)),
+            proxied: !is_plain_http(&opts.base_url) && proxy_configured(|k| std::env::var_os(k)),
             key: opts.api_key,
             secret: opts.api_secret,
         })
@@ -168,6 +168,11 @@ impl HttpClient {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::CONNECTION, reqwest::header::HeaderValue::from_static("close"));
             builder = builder.pool_max_idle_per_host(0).default_headers(headers);
+        }
+        if is_plain_http(&opts.base_url) {
+            // Vers la boucle locale seulement (`validate_base_url`) : un proxy d'environnement recevrait les
+            // identifiants Basic en clair.
+            builder = builder.no_proxy();
         }
         if let Some(fingerprint) = pin {
             builder = builder.tls_backend_preconfigured(super::pin::client_config(fingerprint));
@@ -288,7 +293,7 @@ fn describe(e: reqwest::Error, timeout: Duration) -> String {
         text.push_str(" : ");
         text.push_str(&cause);
     }
-    let mut text = truncate_chars(&text, MAX_ERROR_CHARS);
+    let mut text = agent_message(&text);
     if timed_out {
         text.push_str(&format!(
             " (délai de {} s dépassé, OPNSENSE_TIMEOUT_SECS : à relever, 300 s au plus, si OPNsense est lent à répondre, \
@@ -356,10 +361,9 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize, timeout: Durati
 /// HTTP n'est toléré que vers une IP de boucle locale littérale (tests, tunnels SSH) : le nom `localhost` est refusé,
 /// sa résolution dépend du système (fichier hosts, résolveur) et pourrait sortir de la machine.
 fn validate_base_url(raw: &str) -> Result<(), ApiError> {
-    let url =
-        reqwest::Url::parse(raw).map_err(|e| ApiError::Transport(format!("OPNSENSE_URL invalide ({raw}): {e}")))?;
+    // Ne jamais recopier l'URL : même invalide, elle peut contenir des identifiants.
+    let url = reqwest::Url::parse(raw).map_err(|e| ApiError::Transport(format!("OPNSENSE_URL invalide : {e}")))?;
     if !url.username().is_empty() || url.password().is_some() {
-        // Ne pas recopier l'URL : elle contient des identifiants.
         return Err(ApiError::Transport(
             "OPNSENSE_URL ne doit pas contenir d'identifiants (user:pass@) : utiliser OPNSENSE_API_KEY/SECRET".into(),
         ));
@@ -382,14 +386,13 @@ fn validate_base_url(raw: &str) -> Result<(), ApiError> {
 /// Longueur maximale (en caractères) d'un message d'erreur d'OPNsense renvoyé à l'agent.
 pub const MAX_ERROR_CHARS: usize = 240;
 
-/// Extrait le message d'un corps d'erreur (`errorMessage`/`message` OPNsense), tronqué à [`MAX_ERROR_CHARS`].
+/// Extrait le message d'un corps d'erreur (`errorMessage`/`message` OPNsense), masqué et tronqué ([`agent_message`]).
 /// Un corps non JSON (page HTML, trace PHP…) n'est jamais renvoyé : il peut citer des valeurs de configuration.
-/// Le masquage des secrets est appliqué ensuite par la couche MCP.
 fn error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body)
         && let Some(msg) = v.get("errorMessage").or_else(|| v.get("message")).and_then(Value::as_str)
     {
-        return truncate_chars(msg, MAX_ERROR_CHARS);
+        return agent_message(msg);
     }
     if body.trim().is_empty() {
         return "corps vide".into();
@@ -398,8 +401,19 @@ fn error_message(body: &str) -> String {
     format!("corps non JSON de {} octets, non renvoyé (voir le journal du pare-feu)", body.len())
 }
 
+/// Message d'OPNsense ou du client HTTP pour l'agent : secrets masqués **avant** la troncature à [`MAX_ERROR_CHARS`]
+/// (une clé coupée n'a plus la forme que le masquage reconnaît).
+pub fn agent_message(text: &str) -> String {
+    truncate_chars(&Redactor::default().redact_text(text), MAX_ERROR_CHARS)
+}
+
+/// URL en `http` (boucle locale, voir [`validate_base_url`]).
+fn is_plain_http(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|u| u.scheme() == "http")
+}
+
 /// Tronque à `max` caractères, avec une ellipse quand le texte est coupé.
-pub fn truncate_chars(text: &str, max: usize) -> String {
+fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_owned()
     } else {
@@ -540,6 +554,44 @@ mod tests {
             timeout: Duration::from_secs(5),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn invalid_url_is_not_quoted() {
+        let err = validate_base_url("https://user:s3cr3t@hote:99999").unwrap_err().to_string();
+        assert!(err.contains("OPNSENSE_URL invalide") && !err.contains("s3cr3t") && !err.contains("hote"), "{err}");
+    }
+
+    #[test]
+    fn error_messages_are_masked_before_truncation() {
+        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let body = serde_json::json!({"errorMessage": format!("{} {key}", "x".repeat(210))}).to_string();
+        let msg = error_message(&body);
+        assert!(!msg.contains(&key[..10]) && msg.contains("<set>"), "{msg}");
+    }
+
+    /// `HTTP_PROXY` n'est jamais utilisé vers `http://127.0.0.1` : le proxy lirait la clé API en clair. reqwest lit
+    /// l'environnement du processus : le test se relance lui-même avec les variables posées.
+    #[tokio::test]
+    async fn plain_http_ignores_the_environment_proxy() {
+        const TARGET: &str = "OPNSENSE_MCP_TEST_PROXY_TARGET";
+        if let Ok(url) = std::env::var(TARGET) {
+            let client = local_client(url);
+            assert!(!client.proxied);
+            client.get(&ApiPath::new("core", "system", "status")).await.unwrap();
+            return;
+        }
+        let (url, direct) = counting_server();
+        let (proxy, proxied) = counting_server();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "opnsense::client::tests::plain_http_ignores_the_environment_proxy"]).env(TARGET, url);
+        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(k, &proxy);
+        }
+        let out = child.env_remove("NO_PROXY").env_remove("no_proxy").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let seen = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((seen(&direct), seen(&proxied)), (1, 0), "(direct, proxy)");
     }
 
     /// La sonde après rechargement du pare-feu ouvre une connexion neuve à chaque appel (pas de keep-alive) ;

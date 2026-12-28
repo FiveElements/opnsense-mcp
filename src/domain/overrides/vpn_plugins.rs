@@ -237,7 +237,13 @@ pub const OVERRIDES: &[Override] = &[
         ..Override::new("caddy.reverse_proxy.basic_auth")
     },
     safe("caddy.reverse_proxy.access_list"),
-    safe("caddy.reverse_proxy.header"),
+    Override {
+        description: Some(
+            "En-têtes HTTP Caddy (valeur masquée si le nom est secret : Authorization, Cookie, X-Api-Key…)",
+        ),
+        notes: SAFE_DELETE,
+        ..Override::new("caddy.reverse_proxy.header")
+    },
     safe("caddy.reverse_proxy.layer4"),
     safe("caddy.reverse_proxy.layer4_openvpn"),
     safe("caddy.reverse_proxy.subdomain"),

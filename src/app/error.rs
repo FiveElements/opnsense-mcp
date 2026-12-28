@@ -44,11 +44,6 @@ pub enum ServiceError {
         "{kind} {action} : réponse d'OPNsense perdue ({message}) et relecture non concluante ({detail}) : l'écriture a peut-être eu lieu. Aucun nouvel essai automatique : vérifier avec get/search"
     )]
     Indeterminate { kind: &'static str, action: &'static str, message: String, detail: String },
-    /// Réponse perdue après un POST d'écriture, mais la relecture montre que rien n'a été enregistré.
-    #[error(
-        "{kind} {action} non enregistré (vérifié par relecture après « {message} ») : aucune modification, un nouvel essai est possible"
-    )]
-    NotApplied { kind: &'static str, action: &'static str, message: String },
     /// L'application des modifications en attente (ou un lot) a échoué : état final, mutations, rollback et
     /// sauvegarde de référence (prise avant la première modification non appliquée) sont rapportés.
     #[error("échec de l'application de {kind} ({}) : {message}{}", state.as_str(), reference_hint(reference.as_deref()))]
@@ -56,7 +51,7 @@ pub enum ServiceError {
         kind: &'static str,
         message: String,
         /// Erreur OPNsense d'origine (validations comprises), si elle existe.
-        api: Option<Value>,
+        api: Option<Box<Value>>,
         reference: Option<String>,
         state: ChangesetState,
         report: Box<ApplyReport>,
@@ -75,7 +70,7 @@ pub enum ServiceError {
         /// Code de l'erreur d'origine.
         cause: &'static str,
         /// Erreur OPNsense d'origine (validations comprises), si elle existe.
-        api: Option<Value>,
+        api: Option<Box<Value>>,
         reference: Option<String>,
         state: ChangesetState,
         report: Box<ApplyReport>,
@@ -201,7 +196,6 @@ impl ServiceError {
             ServiceError::IncompleteListing { .. } => "incomplete_listing",
             ServiceError::Stale { .. } => "refused_stale",
             ServiceError::Indeterminate { .. } => "indeterminate",
-            ServiceError::NotApplied { .. } => "not_applied",
             ServiceError::ApplyFailed { .. } => "apply_failed",
             ServiceError::BatchFailed { .. } => "batch_failed",
             ServiceError::ModuleMissing { .. } => "module_missing",
@@ -271,7 +265,7 @@ impl ServiceError {
             ServiceError::ApplyFailed { api, reference, state, report, .. } => {
                 let mut v =
                     json!({ "error": self.to_string(), "status": state.as_str(), "reference_backup": reference });
-                if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {
+                if let (Some(Value::Object(src)), Some(o)) = (api.as_deref(), v.as_object_mut()) {
                     for (k, val) in src.iter().filter(|(k, _)| k.as_str() != "error") {
                         o.insert(k.clone(), val.clone());
                     }
@@ -304,7 +298,7 @@ impl ServiceError {
                     "order": "opérations exécutées dans l'ordre donné ; mutations[] dans cet ordre (index = rang de l'opération) ; rollback en ordre inverse",
                     "reference_backup": reference,
                 });
-                if let (Some(Value::Object(src)), Some(o)) = (api, v.as_object_mut()) {
+                if let (Some(Value::Object(src)), Some(o)) = (api.as_deref(), v.as_object_mut()) {
                     for (k, val) in src.iter().filter(|(k, _)| !matches!(k.as_str(), "error" | "code" | "status")) {
                         o.insert(k.clone(), val.clone());
                     }

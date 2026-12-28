@@ -1,6 +1,6 @@
 //! Bout en bout du binaire tel que lancé par systemd : écoute sur socket Unix (mode 0660, jeton exigé), clé API et
 //! jeton lus dans `$CREDENTIALS_DIRECTORY`, notification `READY=1` sur `NOTIFY_SOCKET`. Aucun appel à OPNsense : le
-//! démarrage n'en fait pas (adresse réservée à la documentation).
+//! démarrage n'en fait pas (adresse réservée à la documentation). SIGTERM arrête proprement le serveur.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
@@ -66,8 +66,13 @@ fn serves_mcp_on_a_unix_socket_with_systemd_credentials() {
     let ready = UnixDatagram::bind(&notify).unwrap();
     ready.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_opnsense-mcp"))
-        .env_clear()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opnsense-mcp"));
+    cmd.env_clear();
+    // Couverture du binaire (cargo llvm-cov) : écrite à l'arrêt propre.
+    if let Some(v) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", v);
+    }
+    let child = cmd
         .env("OPNSENSE_URL", "https://192.0.2.1")
         // Épinglage : aucun magasin de certificats système requis (sandbox de build).
         .env("OPNSENSE_CERT_SHA256", "AA".repeat(32))
@@ -81,7 +86,7 @@ fn serves_mcp_on_a_unix_socket_with_systemd_credentials() {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let _server = KillOnDrop(child);
+    let mut server = KillOnDrop(child);
 
     // READY=1 n'est envoyé qu'une fois le socket ouvert.
     let mut buf = [0u8; 64];
@@ -97,4 +102,18 @@ fn serves_mcp_on_a_unix_socket_with_systemd_credentials() {
     assert!(wrong.ends_with(" 401 Unauthorized"), "{wrong}");
     let ok = status_line(&socket, Some(TOKEN));
     assert!(ok.ends_with(" 200 OK"), "{ok}");
+
+    // Arrêt par systemd (SIGTERM, envoyé par le shell : le dépôt est sans `unsafe`) : code 0, socket retiré.
+    let pid = server.0.id().to_string();
+    assert!(Command::new("sh").args(["-c", "kill -TERM \"$1\"", "sh", &pid]).status().unwrap().success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "le serveur doit s'arrêter sur SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}");
+    assert!(!socket.exists(), "socket retiré à l'arrêt");
 }

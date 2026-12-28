@@ -10,29 +10,39 @@
 //!   à l'apply, la collection relue doit être celle de départ modifiée par nos seules mutations ;
 //! - les **pre-images** : objet complet (brut, non masqué, en mémoire seulement, jamais journalisé) avant
 //!   chaque update/delete, uuid créé après chaque create ; en cas d'échec, elles sont rejouées en ordre
-//!   inverse ([`rollback`]).
+//!   inverse ([`rollback`]) ;
+//! - l'**image** de chaque objet relu juste après notre écriture ([`image`]) : un objet que nous avons touché puis
+//!   qu'un tiers a changé est une dérive à l'apply, et n'est ni restauré ni supprimé par un rollback.
 //!
 //! Limite : une modification faite dans la GUI, enregistrée mais non appliquée **avant** notre première
 //! écriture, fait partie de l'état de départ et sera chargée par l'apply ; elle est seulement signalée quand
 //! l'historique des révisions montre une révision récente d'un autre compte que celui du MCP.
 pub mod fingerprint;
+pub(crate) mod image;
 pub mod revisions;
 mod rollback;
 mod verify;
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::Serialize;
 use serde_json::Value;
 
 pub use fingerprint::{DriftItem, Snapshot};
+pub(crate) use image::Image;
 pub use revisions::ConfigDiff;
-pub(crate) use rollback::{plan, undo_group};
-pub(crate) use verify::{Verified, fetch_raw, verify_create, verify_delete, verify_toggle, verify_update};
+pub(crate) use rollback::{Renamed, UndoContext, plan, undo_group};
+pub(crate) use verify::{
+    Check, Verified, check_object, fetch_raw, not_as_sent, settle, verify_create, verify_delete, verify_toggle,
+    verify_update,
+};
 
 use crate::{
     backup::{BackupRecord, ConfigRevision},
-    domain::kinds::KindSpec,
+    domain::{kinds::KindSpec, overrides::LINKED_FIELDS},
 };
 use fingerprint::Expectations;
 
@@ -85,6 +95,8 @@ pub(crate) struct CascadeChild {
     pub uuid: String,
     pub preimage: Preimage,
     pub parent_field: &'static str,
+    /// Recréation envoyée dont la réponse a été perdue : uuid présents juste avant ([`Mutation::attempted`]).
+    pub attempted: Option<BTreeSet<String>>,
 }
 
 /// Écriture enregistrée (réussie, ou d'issue inconnue) d'un changeset.
@@ -108,6 +120,22 @@ pub(crate) struct Mutation {
     /// delete : parent déjà recréé sous ce nouvel uuid par un rollback précédent ; seuls les objets rattachés de
     /// `cascade` restent à recréer (rollback idempotent).
     pub recreated: Option<String>,
+    /// Rang de l'écriture dans le processus, toutes cibles confondues : ordre d'un rollback qui en couvre plusieurs.
+    pub seq: u64,
+    /// Valeurs enregistrées relues juste après l'écriture ; `None` : issue incertaine, suppression ou objet non relu
+    /// (seuls les champs envoyés sont alors contrôlés).
+    pub image: Option<Image>,
+    /// Champs changés par un tiers entre notre écriture précédente de cet objet et celle-ci (valeurs dans `preimage`).
+    pub foreign: Vec<String>,
+    /// Ce que la relecture après écriture n'a pas pu établir (montré à l'humain avec l'écriture).
+    pub unverified: Option<String>,
+    /// Création d'issue inconnue : uuid présents juste avant l'envoi, pour la retrouver au rollback.
+    pub known: Option<BTreeSet<String>>,
+    /// delete : recréation envoyée par un rollback, réponse perdue et objet non retrouvé ; uuid présents juste avant.
+    /// Le rollback suivant cherche l'objet avant d'en créer un second.
+    pub attempted: Option<BTreeSet<String>>,
+    /// Objets recréés sous un nouvel uuid depuis cette écriture ([`Self::follow`]).
+    pub renames: Vec<Renamed>,
 }
 
 impl Mutation {
@@ -123,6 +151,13 @@ impl Mutation {
             enabled: None,
             shown: String::new(),
             recreated: None,
+            seq: 0,
+            image: None,
+            foreign: vec![],
+            unverified: None,
+            known: None,
+            attempted: None,
+            renames: vec![],
         }
     }
 }
@@ -134,16 +169,26 @@ pub(crate) struct Changeset {
     pub baselines: BTreeMap<&'static str, (&'static KindSpec, Snapshot)>,
     pub mutations: Vec<Mutation>,
     pub warnings: Vec<String>,
+    /// Kinds écrits depuis l'ouverture, y compris par des écritures défaites depuis (elles ont pu changer les champs
+    /// liés d'autres objets, voir `LINKED_FIELDS`).
+    pub wrote: BTreeSet<&'static str>,
 }
 
 impl Changeset {
     pub(crate) fn new(reference: BackupRecord) -> Self {
-        Self { reference, baselines: BTreeMap::new(), mutations: Vec::new(), warnings: Vec::new() }
+        Self {
+            reference,
+            baselines: BTreeMap::new(),
+            mutations: Vec::new(),
+            warnings: Vec::new(),
+            wrote: BTreeSet::new(),
+        }
     }
 
     /// Ce que nos mutations autorisent à avoir changé dans la collection d'un type.
     pub(crate) fn expectations(&self, kind: &str) -> Expectations {
-        let mut exp = Expectations::default();
+        let linked_writes = LINKED_FIELDS.iter().any(|l| l.kind == kind && self.wrote.contains(l.written_by));
+        let mut exp = Expectations { linked_writes, ..Default::default() };
         for m in &self.mutations {
             for c in m.cascade.iter().filter(|c| c.spec.id == kind) {
                 exp.deleted.insert(c.uuid.clone());

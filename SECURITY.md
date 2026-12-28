@@ -36,7 +36,8 @@ hypothèses, à respecter au déploiement :
    à faire (`System: Firmware`, `Diagnostics: Backup & Restore`, gestion des utilisateurs et des clés…).
 3. **Les sauvegardes sont en clair** : chaque écriture enregistre un `config.xml` complet (clés privées WireGuard et
    IPsec, PSK, clés de certificats, hachages de mots de passe) dans `OPNSENSE_BACKUP_DIR`, réservé au propriétaire
-   (0700/0600 sous Unix ; ACL limitée à l'utilisateur courant, sans héritage, sous Windows). Seul le nom de fichier est
+   (0700/0600 sous Unix ; ACL limitée à l'utilisateur courant, sans héritage, sous Windows, l'écriture étant refusée
+   si un autre compte y garde un droit). Seul le nom de fichier est
    renvoyé à l'agent. Placer ce répertoire sur un disque chiffré et hors de portée de l'agent.
 4. **`OPNSENSE_SKIP_CONFIRMATION` est une décision de l'utilisateur** : elle supprime toutes les confirmations
    humaines. Le serveur l'annonce au démarrage (journal `warn`), dans ses instructions et dans chaque réponse

@@ -494,7 +494,7 @@ async fn kea_subnet_pools_are_newline_separated_and_option_data_is_nested() {
     let fields: Vec<&str> = out.changes.iter().map(|c| c.field.as_str()).collect();
     assert_eq!(fields, vec!["option_data.domain_name_servers", "option_data.routers", "pools"]);
     assert_eq!(out.ignored_fields, vec!["ddns_domain_key_secret".to_string()], "secret masqué recopié : ignoré");
-    let body = api.calls().last().unwrap().body.clone().unwrap();
+    let body = api.last_write().body.unwrap();
     assert_eq!(
         body,
         json!({"subnet4": {
@@ -555,7 +555,7 @@ async fn unbound_toggle_uses_target_state_and_dnsmasq_kea_have_none() {
     let conf = yes();
     svc.toggle(KindId::of("unbound.acl"), UUID, Some(false), &conf).await.unwrap();
     assert_eq!(conf.asked().len(), 1, "désactiver une ACL est confirmé");
-    assert_eq!(api.paths().last().unwrap(), &format!("POST unbound/settings/toggle_acl/{UUID}/0"));
+    assert_eq!(api.last_write().path, format!("unbound/settings/toggle_acl/{UUID}/0"));
     for kind in ["dnsmasq.host", "kea.reservation", "kea.subnet6"] {
         let err = svc.toggle(KindId::of(kind), UUID, Some(true), &yes()).await.unwrap_err();
         assert!(err.to_string().contains("toggle"), "{kind}: {err}");
@@ -573,7 +573,7 @@ async fn dnsmasq_option_update_keeps_its_type() {
         .on(&format!("dnsmasq/settings/set_option/{UUID}"), json!({"result": "saved"}));
     let (svc, api, _) = service(api);
     svc.update(KindId::of("dnsmasq.option"), UUID, obj(json!({"set_tag": "t2"})), false, &yes()).await.unwrap();
-    assert_eq!(api.calls().last().unwrap().body, Some(json!({"option": {"set_tag": "t2", "type": "match"}})));
+    assert_eq!(api.last_write().body, Some(json!({"option": {"set_tag": "t2", "type": "match"}})));
 }
 
 #[tokio::test]

@@ -82,6 +82,8 @@ pub struct GeneratedKind {
     pub secret_fields: Vec<String>,
     #[serde(default)]
     pub list_separators: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ordered_fields: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +295,8 @@ pub struct KindSpec {
     pub critical_writes: bool,
     /// Séparateur de liste par champ quand ce n'est pas la virgule (ex. `content` d'un alias : retour ligne).
     pub list_separators: Vec<(String, String)>,
+    /// Listes (noms pointés) dont l'ordre a un sens : relations `<Sorted>` du modèle et [`overrides::ORDERED_FIELDS`].
+    pub ordered_fields: Vec<String>,
     /// Champs secrets connus du modèle (PasswordField…), masqués en plus des règles par nom du `Redactor`.
     pub secret_fields: Vec<String>,
     /// La recherche mêle des lignes générées par OPNsense (`is_automatic`, `legacy`) : lecture seule, filtrées par `scope`.
@@ -390,17 +394,50 @@ impl KindSpec {
         self.list_separators.iter().find(|(f, _)| f == field).map_or(",", |(_, s)| s.as_str())
     }
 
+    /// L'ordre des éléments de `field` (nom pointé) a-t-il un sens ?
+    pub fn is_ordered(&self, field: &str) -> bool {
+        self.ordered_fields.iter().any(|f| f == field)
+    }
+
+    /// Valeurs enregistrées d'un objet lu (`get_*`), comparables d'une lecture à l'autre
+    /// ([`super::item::flatten_stable`]).
+    pub fn stable_values(&self, raw: &Value) -> Value {
+        super::item::flatten_stable(raw, &|f| self.separator(f), &|f| self.is_ordered(f))
+    }
+
+    /// Champ déduit d'autres objets ([`overrides::DERIVED_FIELDS`]) : lu, jamais écrit par ce type.
+    pub fn derived_field(&self, field: &str) -> Option<&'static overrides::DerivedField> {
+        overrides::DERIVED_FIELDS.iter().find(|d| d.kind == self.id && d.field == field)
+    }
+
+    /// Colonne d'état de la recherche de ce type ([`overrides::VOLATILE_FIELDS`]).
+    pub fn is_live_column(&self, column: &str) -> bool {
+        overrides::VOLATILE_FIELDS.iter().any(|(k, columns)| *k == self.id && columns.contains(&column))
+    }
+
+    /// Champs de ce type que change l'écriture d'un autre ([`overrides::LINKED_FIELDS`]).
+    pub fn linked_fields(&self) -> impl Iterator<Item = &'static overrides::LinkedField> + '_ {
+        overrides::LINKED_FIELDS.iter().filter(move |l| l.kind == self.id)
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.crud.is_none()
     }
 
     /// Refuse un patch (normalisé, noms pointés dans les conteneurs) qui écrit un champ d'exécution de commande
-    /// interdit (voir [`ExecField`]) : appelé avant toute confirmation, pour create, update et les réglages.
+    /// interdit (voir [`ExecField`]) ou un champ déduit d'autres objets : appelé avant toute confirmation, pour create,
+    /// update et les réglages.
     pub fn check_write(&self, patch: &Map<String, Value>) -> Result<(), String> {
         super::item::check_values(patch, &|f| self.separator(f) == "\n")?;
         let mut leaves = Vec::new();
         super::item::leaves(patch, "", &mut leaves);
         for (name, v) in &leaves {
+            if let Some(d) = self.derived_field(name) {
+                return Err(format!(
+                    "{} : {name} est déduit par OPNsense, non modifiable ici ; {}",
+                    self.id, d.instead
+                ));
+            }
             for e in self.exec_fields.iter().filter(|e| e.matches(name)) {
                 if let Some(why) = e.refusal(&self.id, &super::text::for_human(name, 80), v) {
                     return Err(why);
@@ -495,6 +532,7 @@ impl KindSpec {
             apply_needs_confirmation: false,
             critical_writes: false,
             list_separators: g.list_separators.into_iter().collect(),
+            ordered_fields: g.ordered_fields,
             secret_fields: g.secret_fields,
             system_rows: false,
             cascades: vec![],
@@ -538,6 +576,7 @@ impl KindSpec {
             apply_needs_confirmation: false,
             critical_writes: false,
             list_separators: m.separators.iter().map(|(f, s)| ((*f).to_owned(), (*s).to_owned())).collect(),
+            ordered_fields: vec![],
             secret_fields: m.secret_fields.iter().map(|s| (*s).to_owned()).collect(),
             system_rows: false,
             cascades: vec![],
@@ -576,6 +615,7 @@ impl KindSpec {
             apply_needs_confirmation: false,
             critical_writes: false,
             list_separators: vec![],
+            ordered_fields: vec![],
             secret_fields: s.secret_fields.iter().map(|f| (*f).to_owned()).collect(),
             system_rows: false,
             cascades: vec![],
@@ -749,6 +789,11 @@ impl Registry {
             }
             spec.apply_override(o);
         }
+        for (id, fields) in overrides::ORDERED_FIELDS {
+            let spec =
+                kinds.iter_mut().find(|k| k.id == *id).ok_or_else(|| format!("ordre pour un kind inconnu : {id}"))?;
+            spec.ordered_fields.extend(fields.iter().map(|f| (*f).to_owned()));
+        }
         for (id, secrets, read_only) in before {
             let k = kinds.iter().find(|k| k.id == id).ok_or_else(|| format!("kind disparu : {id}"))?;
             if let Some(s) = secrets.iter().find(|s| !k.secret_fields.contains(s)) {
@@ -896,6 +941,7 @@ pub fn all_secret_fields() -> &'static [String] {
 /// Le contrôleur porte un kind à champs secrets : sa recherche OPNsense (`searchBase` sans liste de champs) cherche
 /// la phrase dans **tous** les champs du modèle, secrets compris, et un `total` non nul suffirait à reconstruire un
 /// secret par sous-chaînes. La phrase n'y est donc jamais transmise : elle est appliquée localement après masquage.
+/// Même règle pour un contrôleur sans modèle dont les lignes d'exécution portent des secrets (`ipsec/sad`).
 pub fn controller_has_secrets(module: &str, controller: &str) -> bool {
     static CONTROLLERS: OnceLock<BTreeSet<(String, String)>> = OnceLock::new();
     CONTROLLERS
@@ -907,6 +953,7 @@ pub fn controller_has_secrets(module: &str, controller: &str) -> bool {
                 .collect()
         })
         .contains(&(module.to_owned(), controller.to_owned()))
+        || super::catalog::Catalog::has_runtime_secrets(module, controller)
 }
 
 // ---------- identifiant ----------
@@ -1212,6 +1259,9 @@ mod tests {
         ("acmeclient.actions.action", "sftp_host", "attacker.example", false),
         ("haproxy.settings.frontend", "customOptions", "http-request lua.x", false),
         ("haproxy.settings.backend", "customOptions", "http-request lua.x", false),
+        ("haproxy.settings.server", "advanced", "check-ssl verify none", false),
+        ("haproxy.settings.action", "custom", "http-request lua.x", false),
+        ("haproxy.settings.acl", "custom_acl", "lua.x", false),
         ("cron.settings.job", "command", "system reboot", false),
     ];
 
@@ -1248,6 +1298,28 @@ mod tests {
         let patch = serde_json::json!({"action": ["alert", "exec"]});
         assert!(monit.check_write(patch.as_object().unwrap()).is_err());
         assert_eq!(monit.check_write(serde_json::json!({"action": "alert"}).as_object().unwrap()), Ok(()));
+    }
+
+    /// Les tables de champs déduits, d'état et liés désignent des kinds du registre ; un champ lié est écrit par un kind
+    /// de la même cible d'apply (même changeset).
+    #[test]
+    fn field_tables_name_known_kinds() {
+        let known = |id: &str| {
+            KindId::all().map(KindId::spec).find(|s| s.id == id).unwrap_or_else(|| panic!("kind inconnu : {id}"))
+        };
+        for d in overrides::DERIVED_FIELDS {
+            assert!(known(d.kind).crud.is_some(), "{}", d.kind);
+        }
+        for (kind, _) in overrides::VOLATILE_FIELDS {
+            assert!(known(kind).search_command.is_some(), "{kind}");
+        }
+        for l in overrides::LINKED_FIELDS {
+            assert_eq!(known(l.kind).apply, known(l.written_by).apply, "{} / {}", l.kind, l.written_by);
+        }
+        // relevé par le générateur (<Sorted>Y</Sorted>) et table écrite à la main
+        assert!(known("haproxy.settings.backend").is_ordered("linkedActions"));
+        assert!(known("kea.dhcpv4.subnet").is_ordered("option_data.domain_name_servers"));
+        assert!(!known("firewall.alias.item").is_ordered("content"));
     }
 
     #[test]
