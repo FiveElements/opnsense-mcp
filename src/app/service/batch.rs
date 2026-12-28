@@ -693,7 +693,7 @@ impl OpnsenseService {
             total,
             message,
             cause: error.code(),
-            api,
+            api: api.map(Box::new),
             reference,
             state,
             report: Box::new(report),

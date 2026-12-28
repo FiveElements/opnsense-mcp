@@ -261,16 +261,20 @@ fn invalid(msg: impl Into<String>) -> Result<CallToolResult, McpError> {
     respond::<Value>(Err(ServiceError::InvalidInput(msg.into())))
 }
 
-fn check_uuid(uuid: &str) -> Result<(), Result<CallToolResult, McpError>> {
-    if is_uuid(uuid) { Ok(()) } else { Err(invalid(format!("uuid attendu (8-4-4-4-12 hexadécimal), reçu {uuid:?}"))) }
+fn check_uuid(uuid: &str) -> Result<(), Box<Result<CallToolResult, McpError>>> {
+    if is_uuid(uuid) {
+        Ok(())
+    } else {
+        Err(Box::new(invalid(format!("uuid attendu (8-4-4-4-12 hexadécimal), reçu {uuid:?}"))))
+    }
 }
 
-fn check_search(a: &SearchArgs) -> Result<(), Result<CallToolResult, McpError>> {
+fn check_search(a: &SearchArgs) -> Result<(), Box<Result<CallToolResult, McpError>>> {
     if a.page == Some(0) {
-        return Err(invalid("page commence à 1"));
+        return Err(Box::new(invalid("page commence à 1")));
     }
     if let Some(r) = a.rows.filter(|r| !(1..=MAX_ROWS).contains(r)) {
-        return Err(invalid(format!("rows doit être entre 1 et {MAX_ROWS} (reçu {r})")));
+        return Err(Box::new(invalid(format!("rows doit être entre 1 et {MAX_ROWS} (reçu {r})"))));
     }
     Ok(())
 }
@@ -478,7 +482,7 @@ impl OpnsenseMcp {
     )]
     async fn search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
         if let Err(r) = check_search(&a) {
-            return r;
+            return *r;
         }
         let opts = SearchOptions {
             phrase: a.phrase,

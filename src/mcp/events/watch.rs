@@ -193,8 +193,10 @@ pub fn fingerprint(value: &Value) -> u64 {
         }
     }
     let mut h = DefaultHasher::new();
-    // Map de serde_json triée par clé : sérialisation stable.
-    strip(value).to_string().hash(&mut h);
+    // Clés triées : l'ordre des champs reçus n'est pas un changement.
+    let mut stable = strip(value);
+    stable.sort_all_objects();
+    stable.to_string().hash(&mut h);
     h.finish()
 }
 

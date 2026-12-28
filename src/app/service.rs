@@ -2622,7 +2622,7 @@ impl OpnsenseService {
         ServiceError::ApplyFailed {
             kind: spec.id.as_str(),
             message,
-            api,
+            api: api.map(Box::new),
             reference: reference.map(|r| r.file),
             state,
             report: Box::new(report),
@@ -3269,6 +3269,15 @@ mod unit {
         let mut other = Map::new();
         preserve_implicit_fields(KindId::of("kea.reservation").spec(), &current, &mut other);
         assert!(other.is_empty());
+    }
+
+    /// `serde_json` garde l'ordre reçu (`preserve_order`) : l'empreinte liée à l'accord n'en dépend pas.
+    #[test]
+    fn content_digest_ignores_key_order_at_any_depth() {
+        let a: Value = serde_json::from_str(r#"{"b": 1, "a": {"y": [{"d": 1, "c": 2}], "x": 2}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a": {"x": 2, "y": [{"c": 2, "d": 1}]}, "b": 1}"#).unwrap();
+        assert_ne!(a.to_string(), b.to_string(), "l'ordre reçu est gardé");
+        assert_eq!(content_digest(&[&a]), content_digest(&[&b]));
     }
 
     #[test]
