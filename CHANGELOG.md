@@ -3,6 +3,66 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
+## [Unreleased]
+
+Corrections issues d'un audit complet du code (sécurité, écritures, protocole MCP, client OPNsense, tests et CI).
+
+### Sécurité
+
+- **Clés de session IPsec en clair.** `ipsec/sad/search` renvoyait les clés ESP (`m_enc`, `m_auth`) : masquées, et la
+  phrase de recherche ne porte plus sur elles.
+- **PSK IPsec en clair.** `action ipsec/connections/swanctl` renvoie la configuration avec ses secrets masqués.
+- **Autres secrets masqués** : valeurs d'en-têtes HTTP secrets (Caddy, HAProxy, telegraf), `Bearer …` et `Basic …`,
+  arguments secrets des processus, lien de connexion Tailscale, clé statique OpenVPN legacy, mots de passe d'URL
+  contenant `, ; ( ) '`. Les messages d'erreur sont masqués avant d'être tronqués.
+- **Client HTTP** : proxys d'environnement ignorés en `http` (boucle locale) ; une `OPNSENSE_URL` invalide n'est plus citée.
+- **Sauvegardes sous Windows** : l'ACL du répertoire est réellement restreinte quelle que soit la langue du système ;
+  l'écriture est refusée si un autre compte y garde un droit.
+- **Confirmation d'apply complète** : toutes les écritures chargées sont montrées, valeurs entières ; refus au-delà de
+  60 000 caractères, avec la marche à suivre.
+- **Confirmations** : un `update` qui change `enabled`/`disabled` est confirmé comme un `toggle`, aussi dans un lot ;
+  l'accord donné à `toggle`, `update` et aux réglages est lié à l'état complet de l'objet ; options brutes HAProxy
+  (`advanced`, `custom`, `custom_acl`) confirmées en critique.
+- **Anti-lockout** : contrôle rejoué après l'accord ; alias dont le nom finit par « ip », groupes système, critères non
+  simulés, adresses multiples de l'API et historique de révisions trop court pris en compte.
+- **Données lues signalées comme non fiables** dans les instructions ; caractères invisibles retirés des réponses.
+
+### Corrections
+
+- **Apply en échec annoncé `applied`** : un échec rendu en HTTP 200 (`error (1)`, `error reloading…`) est reconnu et suivi
+  du rollback ; un statut vide (configd muet) donne `indeterminate`.
+- **Dérive** : tout champ d'un objet créé ou modifié par le MCP puis changé par un tiers est signalé à l'apply
+  (`own_write_overwritten`, `fields`) ; un rollback ne l'écrase ni ne le supprime plus.
+- **Fausses dérives** supprimées : état des passerelles et relais, colonnes d'affichage des règles et NAT, écritures du MCP
+  dans un type lié (WireGuard, Unbound, IPsec).
+- **Rollback** : références reportées vers les objets recréés, créations défaites en ordre inverse, plus de doublon après
+  une recréation à réponse perdue, ordre à suivre donné pour un alias cité par une règle en attente.
+- **Réponse perdue** sans effet visible : `indeterminate` après plusieurs relectures ; le code `not_applied` disparaît.
+- **Selects rendus en liste JSON** (version IPsec, verbosité OpenVPN, TLS Caddy…) : lecture, apply et rollback corrects.
+- **Ordre enregistré des listes** (règles HAProxy, serveurs DNS…) affiché, comparé et restauré.
+- **Unbound** : `aliases` d'un override est refusé à l'écriture (utiliser `unbound.host_alias`) et n'est plus rejoué par un
+  rollback.
+- **VIP et VLAN** : une mise à jour partielle conserve l'adresse et le nom du périphérique.
+- **`batch`** : supprimer ou modifier un objet rattaché puis son parent est accepté.
+- **Annulation** : une requête ou une tâche annulée pendant l'attente du verrou n'écrit plus rien ; à l'arrêt, une tâche qui
+  attend une confirmation est annulée.
+- **Avertissement de sauvegardes orphelines** conservé jusqu'à un apply réussi ; compte du MCP lu dans la révision de sa
+  propre écriture.
+- **Abonnement WireGuard** : plus de notification à chaque sonde (âge du handshake ignoré).
+- **Skill `port-forward`** : un lot avec alias s'applique par `apply(firewall.alias)`. **Prompt `block-host`** : vérifie qu'une
+  règle `block` active cite l'alias.
+
+### Ajouts
+
+- `list_kinds` : champ `confirmation`, besoin réel par opération.
+
+### CI, tests et documentation
+
+- Mises à jour de sécurité Dependabot exclues de l'auto-merge ; seuil de couverture par fichier étendu au client OPNsense,
+  à l'épinglage TLS et au transport HTTP.
+- Nouveaux tests : lecture seule de chaque opération, poignée de main TLS, arrêt du binaire, tâches entre sessions HTTP.
+- Vérification de provenance limitée au dépôt et à `release.yml`.
+
 ## [0.3.4](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.3...v0.3.4) (2026-12-20)
 
 ### Sécurité
