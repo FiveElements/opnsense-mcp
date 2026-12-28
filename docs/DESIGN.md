@@ -354,7 +354,11 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   en POST passées en `none` (`smart/service/{list,info,logs}`, `bind/general/zonetest`). Laissés confirmés : rechargement de
   templates (`haproxy/maintenance/cert_*`), commandes configd à effet (`core/hasync_status/remote_service`, `hwprobe/service/report`
   qui envoie un rapport, `acmeclient/actions/*_identity`), exports CSV ou binaires (`*/download_*`, `export*`, `core/dashboard/picture`
-  au-delà de 64 Ko), `quagga/diagnostics/generalrunningconfig` et `ipsec/connections/swanctl` (configuration avec secrets).
+  au-delà de 64 Ko), `quagga/diagnostics/generalrunningconfig` et `ipsec/connections/swanctl` (configuration avec secrets,
+  `CONFIG_DUMP_ACTIONS` : renvoyée masquée ligne par ligne, ce que la confirmation annonce).
+- **Lectures d'exécution** (statuts, diagnostics, hors modèle) : `ipsec/sad/search` (clés de session `m_enc`/`m_auth` de
+  `setkey -D`, phrase de recherche appliquée localement), `tailscale/status/status` (`AuthURL`) et
+  `diagnostics/activity/get_activity` (arguments secrets des lignes de commande, `redact_command_lines`) sont masqués.
 - **`core/firmware/info`** : jamais appelé (paquets locaux et distants d'un bloc, > 64 Ko, sans pagination ni filtre en
   26.7.11) ; `OpnsenseService::firmware_info` compose une vue réduite (`system_information`, `firmware/running`,
   `firmware/get`) et pagine les plugins configurés par `limit`/`offset`.
@@ -519,12 +523,14 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `opnsense_mcp` (rmcp journalise les arguments bruts en trace) ; second filtre combiné par « et » : aucune directive plus
   spécifique ne le lève. Un `requestState` MRTR refusé (falsifié, expiré, rejoué, autre question) est journalisé en `warn`
   avec l'outil ; une tâche demandée par une autre session aussi.
-- **Client OPNsense** : erreurs réduites à `errorMessage`/`message` et aux validations, tronquées à 240 caractères (masquées
-  ensuite par `scrub`) ; corps non JSON jamais renvoyé. `OpnsenseApi::probe` (sonde après rechargement pf) passe par un
-  client sans pool et `Connection: close`. `OPNSENSE_CERT_SHA256` : vérificateur rustls (`opnsense::pin`) qui compare
+- **Client OPNsense** : erreurs réduites à `errorMessage`/`message` et aux validations, masquées puis
+  tronquées à 240 caractères (une clé coupée ne serait plus reconnue ; `scrub` repasse ensuite) ; corps non JSON jamais
+  renvoyé. Proxy d'environnement ignoré en `http` (boucle locale).
+  `OpnsenseApi::probe` (sonde après rechargement pf) passe par un client sans pool et `Connection: close`. `OPNSENSE_CERT_SHA256` : vérificateur rustls (`opnsense::pin`) qui compare
   l'empreinte SHA-256 du certificat feuille et vérifie la signature de la poignée de main, sans chaîne ni nom.
-- **Sauvegardes** : sous Windows, ACL du répertoire réduite à l'utilisateur courant sans héritage (`whoami` + `icacls` : le
-  crate interdit `unsafe`) ; rotation au mieux (un fichier verrouillé ne fait plus échouer l'écriture) ; marqueurs `.keep`
+- **Sauvegardes** : sous Windows, ACL du répertoire réduite à l'utilisateur courant sans héritage (`whoami` + `icacls`, par SID
+  et SDDL, relue ensuite : échec si une autre entrée subsiste ; le crate interdit `unsafe`) ; rotation au mieux
+  (un fichier verrouillé ne fait plus échouer l'écriture) ; marqueurs `.keep`
   orphelins levés au démarrage.
 - **Identifiants** : `OPNSENSE_API_KEY_FILE` (fichier `apikey.txt` d'OPNsense, refusé sous Unix s'il est lisible par
   d'autres comptes) garde la clé hors de la configuration du client.

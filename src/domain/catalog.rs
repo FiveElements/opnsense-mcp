@@ -193,6 +193,12 @@ const CONFIG_TEXT_READS: &[(&str, &str, &str)] = &[("core", "backup", "diff")];
 /// certificat) : les blocs PEM sont retirés du texte (`Redactor::redact_text`) au lieu de masquer toute la valeur.
 const PEM_TEXT_READS: &[(&str, &str, &str)] =
     &[("trust", "ca", "raw_dump"), ("trust", "cert", "raw_dump"), ("trust", "crl", "raw_dump")];
+/// Liste des processus avec leur ligne de commande complète (`top -a`) : un secret passé en argument y est visible
+/// (`tailscale up --auth-key=…` pendant la connexion), masqué par `Redactor::redact_command_lines`.
+const PROCESS_LIST_READS: &[(&str, &str, &str)] = &[("diagnostics", "activity", "get_activity")];
+/// Contrôleurs sans modèle dont les lignes d'exécution portent des secrets : `ipsec/sad/search` (clés de session des SA).
+/// La phrase d'une recherche n'y est jamais transmise (oracle par sous-chaînes, voir `kinds::controller_has_secrets`).
+const RUNTIME_SECRET_CONTROLLERS: &[(&str, &str)] = &[("ipsec", "sad")];
 /// Lectures GET sans effet de bord gardées derrière la confirmation de l'outil `action` : elles renvoient des
 /// identifiants d'accès. `captiveportal/voucher/list_vouchers` : identifiant (`username`) de chaque voucher, qui suffit
 /// à se connecter au portail avec un voucher sans mot de passe (`Auth/Voucher.php::listVouchers`).
@@ -345,6 +351,16 @@ impl Catalog {
     /// Texte `openssl … -text` avec bloc PEM public (`trust/*/raw_dump`) : blocs PEM retirés du texte.
     pub fn is_pem_text(module: &str, controller: &str, command: &str) -> bool {
         PEM_TEXT_READS.contains(&(module, controller, command))
+    }
+
+    /// Liste de processus : arguments secrets des lignes de commande à masquer.
+    pub fn is_process_list(module: &str, controller: &str, command: &str) -> bool {
+        PROCESS_LIST_READS.contains(&(module, controller, command))
+    }
+
+    /// Contrôleur dont les lignes d'exécution (hors modèle) portent des secrets.
+    pub fn has_runtime_secrets(module: &str, controller: &str) -> bool {
+        RUNTIME_SECRET_CONTROLLERS.contains(&(module, controller))
     }
 
     /// La réponse contient des lignes de config.xml (diff de sauvegardes) : masquage ligne par ligne obligatoire.

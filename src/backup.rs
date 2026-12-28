@@ -167,48 +167,62 @@ fn current_user_sid() -> std::io::Result<String> {
 }
 
 /// Remplace l'ACL de `dir` par une seule entrée : contrôle total pour l'utilisateur courant, héritée par les fichiers.
+/// Tout passe par des SID et du SDDL : la sortie affichée d'`icacls` (page de codes OEM, noms de comptes traduits) n'est
+/// pas relisible sous un Windows localisé. Échoue si une autre entrée subsiste : les sauvegardes contiennent des secrets.
 #[cfg(windows)]
 fn restrict_to_current_user(dir: &Path) -> std::io::Result<()> {
-    let sid = current_user_sid()?;
-    let status = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F"), "/q"])
-        .stdout(std::process::Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!("icacls a échoué ({status}) : droits du répertoire non restreints")));
-    }
-    // Retire les entrées explicites d'autres comptes (répertoire préexistant).
-    let listing = std::process::Command::new("icacls").arg(dir).output()?;
-    let text = String::from_utf8_lossy(&listing.stdout);
-    for principal in acl_principals(&text, dir) {
-        if !principal.eq_ignore_ascii_case(&sid) && !is_current_user_name(&principal) {
-            let _ = std::process::Command::new("icacls")
-                .arg(dir)
-                .args(["/remove:g", &principal, "/q"])
-                .stdout(std::process::Stdio::null())
-                .status();
+    let grant = format!("*{}:(OI)(CI)F", current_user_sid()?);
+    let restrict = || icacls(dir, &["/inheritance:r", "/grant:r", &grant]);
+    restrict()?;
+    if !is_single_private_ace(&read_dacl(dir)?) {
+        // Entrées explicites d'autres comptes (répertoire préexistant) : `/reset` les retire toutes, refus compris.
+        icacls(dir, &["/reset"])?;
+        restrict()?;
+        let dacl = read_dacl(dir)?;
+        if !is_single_private_ace(&dacl) {
+            return Err(std::io::Error::other(format!(
+                "ACL du répertoire de sauvegarde non réduite à l'utilisateur courant ({dacl}) : la corriger ou choisir un autre OPNSENSE_BACKUP_DIR"
+            )));
         }
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn is_current_user_name(principal: &str) -> bool {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    !user.is_empty() && principal.rsplit('\\').next().is_some_and(|p| p.eq_ignore_ascii_case(&user))
+fn icacls(target: &Path, args: &[&str]) -> std::io::Result<()> {
+    let out = std::process::Command::new("icacls").arg(target).args(args).arg("/q").output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "icacls {} a échoué ({}) : droits du répertoire non restreints",
+        args.first().unwrap_or(&""),
+        out.status
+    )))
 }
 
-/// Comptes cités par la sortie d'`icacls <dir>` (« compte:(droits) », un par ligne, le chemin en tête de la première).
+/// DACL de `target` en SDDL (`icacls /save`, fichier UTF-16 écrit à côté des sauvegardes puis supprimé).
+#[cfg(windows)]
+fn read_dacl(target: &Path) -> std::io::Result<String> {
+    let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
+    let tmp = dir.join(format!(".acl-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let saved = icacls(target, &["/save", &tmp.to_string_lossy()]).and_then(|()| std::fs::read(&tmp));
+    let _ = std::fs::remove_file(&tmp);
+    let units: Vec<u16> = saved?.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    let text = String::from_utf16_lossy(&units);
+    text.lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with("D:"))
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::other("ACL illisible (icacls /save)"))
+}
+
+/// DACL protégée de l'héritage et réduite à une entrée : celle que `/grant:r` vient de poser. L'entrée est comptée, pas
+/// comparée au SID : SDDL abrège certains comptes (`LA`, `SY`).
 #[cfg(any(windows, test))]
-fn acl_principals(listing: &str, dir: &Path) -> Vec<String> {
-    let path = dir.display().to_string();
-    listing
-        .lines()
-        .map(|l| l.strip_prefix(path.as_str()).unwrap_or(l).trim())
-        .filter_map(|l| l.split_once(":(").map(|(p, _)| p.trim().to_owned()))
-        .filter(|p| !p.is_empty())
-        .collect()
+fn is_single_private_ace(sddl: &str) -> bool {
+    let Some((flags, aces)) = sddl.strip_prefix("D:").and_then(|d| d.split_once('(')) else { return false };
+    flags.contains('P') && aces.starts_with("A;") && !aces.contains('(')
 }
 
 /// Écrit un nouveau fichier en accès propriétaire seul (0600 sous Unix), sans jamais écraser.
@@ -535,10 +549,19 @@ mod tests {
     }
 
     #[test]
-    fn icacls_listing_is_parsed() {
-        let dir = Path::new("C:\\bk");
-        let listing = "C:\\bk DOM\\alice:(OI)(CI)(F)\n      BUILTIN\\Users:(I)(RX)\n\nSuccessfully processed 1 files";
-        assert_eq!(acl_principals(listing, dir), ["DOM\\alice", "BUILTIN\\Users"]);
+    fn only_a_protected_single_entry_dacl_is_private() {
+        assert!(is_single_private_ace("D:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"));
+        assert!(is_single_private_ace("D:PAI(A;OICI;FA;;;LA)"), "administrateur intégré abrégé");
+        for open in [
+            "D:PAI(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)",
+            "D:PAI(D;;FR;;;BG)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)",
+            "D:AI(A;OICIID;FA;;;S-1-5-21-1-2-3-1001)",
+            "D:PAI",
+            "D:NO_ACCESS_CONTROL",
+            "",
+        ] {
+            assert!(!is_single_private_ace(open), "{open}");
+        }
     }
 
     /// Sous Windows aussi, le répertoire de sauvegarde n'est accessible qu'à l'utilisateur courant (aucune entrée
@@ -550,16 +573,28 @@ mod tests {
         let sub = dir.path().join("bk");
         std::fs::create_dir(&sub).unwrap();
         let rec = FsBackupStore::new(&sub, 3).store(XML).await.unwrap();
-        for target in [sub.clone(), sub.join(&rec.file)] {
-            let out = std::process::Command::new("icacls").arg(&target).output().unwrap();
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            let principals = acl_principals(&text, &target);
-            assert_eq!(principals.len(), 1, "une seule entrée attendue : {text}");
-            assert!(is_current_user_name(&principals[0]) || principals[0].starts_with("S-1-"), "{text}");
-            if target == sub {
-                assert!(!text.contains("(I)"), "aucune entrée héritée sur le répertoire : {text}");
-            }
-        }
+        let dacl = read_dacl(&sub).unwrap();
+        assert!(is_single_private_ace(&dacl), "{dacl}");
+        let dacl = read_dacl(&sub.join(&rec.file)).unwrap();
+        assert_eq!(dacl.matches('(').count(), 1, "une seule entrée, héritée du répertoire : {dacl}");
+    }
+
+    /// Répertoire préexistant avec des entrées **explicites** d'autres comptes, désignés par SID : retirées quelle que soit
+    /// la langue de Windows (« Utilisateurs authentifiés » n'était pas reconnu dans la sortie OEM d'`icacls`).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_entries_of_other_accounts_are_removed_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("bk");
+        std::fs::create_dir(&sub).unwrap();
+        icacls(&sub, &["/grant", "*S-1-5-11:(OI)(CI)M", "*S-1-1-0:(OI)(CI)RX"]).unwrap();
+        icacls(&sub, &["/deny", "*S-1-5-32-546:(OI)(CI)W"]).unwrap();
+        assert!(read_dacl(&sub).unwrap().contains(";;;AU)"), "entrée explicite posée");
+        FsBackupStore::new(&sub, 3).store(XML).await.unwrap();
+        let dacl = read_dacl(&sub).unwrap();
+        assert!(is_single_private_ace(&dacl), "{dacl}");
+        let names: Vec<_> = std::fs::read_dir(&sub).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "fichier SDDL temporaire retiré : {names:?}");
     }
 
     #[tokio::test]

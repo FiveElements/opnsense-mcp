@@ -766,7 +766,11 @@ impl OpnsenseService {
             let clean = auth::sanitize(path, resp).map_err(ServiceError::Unexpected)?;
             return Ok(self.redactor.redact(&clean));
         }
-        Ok(self.redactor.redact_fields(resp, kinds::module_secret_fields(path.module())))
+        let extra = kinds::module_secret_fields(path.module());
+        if Catalog::is_process_list(path.module(), path.controller(), path.command()) {
+            return Ok(self.redactor.redact_fields(&self.redactor.redact_command_lines(resp), extra));
+        }
+        Ok(self.redactor.redact_fields(resp, extra))
     }
 
     /// Vue réduite de `core/firmware/info`, jamais appelé : OPNsense 26.7.11 y renvoie d'un bloc les paquets locaux

@@ -941,6 +941,7 @@ pub fn all_secret_fields() -> &'static [String] {
 /// Le contrôleur porte un kind à champs secrets : sa recherche OPNsense (`searchBase` sans liste de champs) cherche
 /// la phrase dans **tous** les champs du modèle, secrets compris, et un `total` non nul suffirait à reconstruire un
 /// secret par sous-chaînes. La phrase n'y est donc jamais transmise : elle est appliquée localement après masquage.
+/// Même règle pour un contrôleur sans modèle dont les lignes d'exécution portent des secrets (`ipsec/sad`).
 pub fn controller_has_secrets(module: &str, controller: &str) -> bool {
     static CONTROLLERS: OnceLock<BTreeSet<(String, String)>> = OnceLock::new();
     CONTROLLERS
@@ -952,6 +953,7 @@ pub fn controller_has_secrets(module: &str, controller: &str) -> bool {
                 .collect()
         })
         .contains(&(module.to_owned(), controller.to_owned()))
+        || super::catalog::Catalog::has_runtime_secrets(module, controller)
 }
 
 // ---------- identifiant ----------

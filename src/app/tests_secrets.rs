@@ -82,6 +82,42 @@ async fn api_search_phrase_on_secret_controller_is_filtered_locally() {
     assert_eq!((page.total, page.rows.len()), (2, 0));
 }
 
+/// `ipsec/sad/search` : clés de session masquées, et jamais devinables par la phrase (OPNsense la chercherait dans `m_enc`).
+#[tokio::test]
+async fn ipsec_sad_keys_are_masked_and_never_searched() {
+    let path = "ipsec/sad/search";
+    let rows =
+        json!({"rows": [{"src": "192.0.2.1", "spi": "c1", "m_enc": ["0a1b2c3d"], "m_auth": ["99887766"]}], "total": 1});
+    let (svc, api) = service(FakeApi::new().on(path, rows));
+    let v = svc.api_get(path, &Map::new()).await.unwrap();
+    assert_eq!((v["rows"][0]["m_enc"].clone(), v["rows"][0]["m_auth"].clone()), (json!("<set>"), json!("<set>")));
+    for (probe, hits) in [("0a1b", 0), ("9988", 0), ("192.0.2.1", 1)] {
+        let opts = SearchOptions { phrase: Some(probe.into()), ..Default::default() };
+        let page = svc.api_search(path, &opts, &Map::new()).await.unwrap();
+        assert_eq!(page.total, hits, "{probe}");
+        assert!(!json!(page.rows).to_string().contains("0a1b2c3d"));
+    }
+    assert!(sent_phrases(&api).iter().all(|p| p == ""));
+}
+
+/// Liste des processus : arguments secrets masqués (clé d'authentification de `tailscale up`).
+#[tokio::test]
+async fn process_list_hides_secret_arguments() {
+    let path = "diagnostics/activity/get_activity";
+    let rows = json!({"headers": [], "details": [{"PID": "1", "COMMAND": "tailscale up --auth-key=tskey-abc"}]});
+    let (svc, _) = service(FakeApi::new().on(path, rows));
+    let v = svc.api_get(path, &Map::new()).await.unwrap();
+    assert_eq!(v["details"][0]["COMMAND"], "tailscale up --auth-key=<set>");
+}
+
+/// En-têtes Caddy : la phrase d'une recherche ne part pas vers OPNsense (elle porterait sur `HeaderValue`).
+#[test]
+fn header_kinds_are_searched_locally() {
+    for (module, controller) in [("caddy", "reverse_proxy"), ("haproxy", "settings")] {
+        assert!(kinds::controller_has_secrets(module, controller), "{module}/{controller}");
+    }
+}
+
 #[tokio::test]
 async fn local_phrase_reports_truncation_beyond_the_load_limit() {
     let path = "wireguard/client/search_client";

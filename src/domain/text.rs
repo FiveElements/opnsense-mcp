@@ -5,6 +5,10 @@
 //! (catégorie Cf : contrôles bidirectionnels U+202A–U+202E et U+2066–U+2069, espaces de largeur nulle, BOM, tirets
 //! conditionnels, étiquettes U+E0000–U+E007F), sélecteurs de variante, et séparateurs de ligne ou de paragraphe
 //! (U+2028, U+2029, remplacés par une espace). Une valeur tronquée l'annonce avec sa longueur réelle.
+//!
+//! Les réponses à l'agent perdent aussi ces caractères invisibles ([`strip_invisible`]) : journaux, noms DHCP et requêtes
+//! DNS viennent de tiers, qui pourraient y cacher un texte que l'humain ne voit pas.
+use serde_json::Value;
 
 /// Caractère invisible ou qui réordonne l'affichage (retiré du texte montré à l'humain).
 pub fn is_invisible(c: char) -> bool {
@@ -50,9 +54,27 @@ pub fn for_human(s: &str, max: usize) -> String {
     out
 }
 
+/// Retire les caractères invisibles ([`is_invisible`]) de chaque texte d'une réponse, clés comprises ; les retours à la
+/// ligne et le reste du texte sont gardés.
+pub fn strip_invisible(v: Value) -> Value {
+    let clean = |s: String| if s.contains(is_invisible) { s.replace(is_invisible, "") } else { s };
+    match v {
+        Value::String(s) => Value::String(clean(s)),
+        Value::Array(a) => Value::Array(a.into_iter().map(strip_invisible).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, i)| (clean(k), strip_invisible(i))).collect()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_lose_invisible_characters_only() {
+        let v = serde_json::json!({"no\u{200B}m": ["a\u{E0041}\u{202E}b\nsuite", 1, null], "é": "日本 ✓"});
+        assert_eq!(strip_invisible(v), serde_json::json!({"nom": ["ab\nsuite", 1, null], "é": "日本 ✓"}));
+    }
 
     #[test]
     fn strips_bidi_and_zero_width_characters() {

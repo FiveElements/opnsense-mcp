@@ -339,11 +339,18 @@ pub fn diff_with_secrets(
     let mut changes = Vec::new();
     let mut fields = Vec::new();
     leaves(patch, "", &mut fields);
+    // Valeur d'un en-tête HTTP secret (`HeaderValue` d'un `Authorization`) : reconnue par le champ voisin, dans l'état
+    // courant ou après l'écriture (sinon changer aussi le nom ferait du dry_run un oracle).
+    let mut item = flat.as_object().cloned().unwrap_or_default();
+    let mut headers = redactor.secret_header_values(&item);
+    item.extend(fields.iter().map(|(f, v)| (f.rsplit('.').next().unwrap_or(f).to_owned(), (*v).clone())));
+    headers.extend(redactor.secret_header_values(&item));
     for (field, new_value) in fields {
         let sep = seps(&field);
         let leaf = field.rsplit('.').next().unwrap_or(&field);
-        let secret =
-            redactor.is_secret_field_in(&field, secret_fields) || redactor.is_secret_field_in(leaf, secret_fields);
+        let secret = redactor.is_secret_field_in(&field, secret_fields)
+            || redactor.is_secret_field_in(leaf, secret_fields)
+            || headers.iter().any(|h| h == leaf);
         let old = self::field(&flat, &field);
         // Valeur dont une partie est masquée (URL à jeton, webhook) : toujours signalée, comme un secret, pour que le
         // dry_run ne serve pas d'oracle d'égalité.
@@ -486,6 +493,20 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].before.as_deref(), Some("<set>"));
         assert!(!changes[0].after.contains("new-secret"));
+    }
+
+    /// Valeur d'un en-tête secret : masquée, et signalée même identique (pas d'oracle), y compris en renommant l'en-tête.
+    #[test]
+    fn diff_masks_secret_header_values() {
+        let current = json!({"HeaderType": "X-Api-Key", "HeaderValue": "k3y"});
+        for patch in [json!({"HeaderValue": "k3y"}), json!({"HeaderType": "X-Foo", "HeaderValue": "k3y"})] {
+            let changes = diff(&current, patch.as_object().unwrap(), &Redactor::default());
+            let value = changes.iter().find(|c| c.field == "HeaderValue").expect("toujours signalée");
+            assert_eq!((value.before.as_deref(), value.after.as_str()), (Some("<set>"), "<set> (modifié)"));
+        }
+        let current = json!({"HeaderType": "X-Foo", "HeaderValue": "a"});
+        let changes = diff(&current, json!({"HeaderValue": "b"}).as_object().unwrap(), &Redactor::default());
+        assert_eq!((changes[0].before.as_deref(), changes[0].after.as_str()), (Some("a"), "b"));
     }
 
     #[test]

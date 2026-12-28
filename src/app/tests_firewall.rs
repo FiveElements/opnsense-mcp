@@ -1238,6 +1238,28 @@ async fn generated_config_returned_by_an_action_is_redacted() {
     assert!(human.asked()[0].contains("mots de passe et clés y sont masqués"), "{:?}", human.asked());
 }
 
+/// `ipsec/connections/swanctl` renvoie swanctl.conf : PSK (`secret = 0s<base64>`) masquées, humain prévenu.
+#[tokio::test]
+async fn swanctl_conf_returned_by_an_action_is_redacted() {
+    let model = Arc::new(ModelApi::new().on(
+        "ipsec/connections/swanctl",
+        json!({"status": "success", "content": "secrets {\n    ike-1 {\n        id-0 = vpn.example\n        secret = 0sczNjcjN0\n    }\n}\n"}),
+    ));
+    let svc = OpnsenseService::new(
+        model,
+        Arc::new(MemoryBackupStore::default()),
+        ServicePolicy { allow_writes: true, redact_pubkeys: false },
+    );
+    let human = yes();
+    let out = svc.action("ipsec/connections/swanctl", None, false, &human).await.unwrap();
+    let text = out.response.to_string();
+    assert!(
+        !text.contains("0sczNjcjN0") && text.contains("secret <set>") && text.contains("id-0 = vpn.example"),
+        "{text}"
+    );
+    assert!(human.asked()[0].contains("mots de passe et clés y sont masqués"), "{:?}", human.asked());
+}
+
 /// `firewall/alias/reconfigure` = `filter reload skip_alias` + rechargement des tables (source OPNsense 26.7.11) : un
 /// apply des alias charge aussi les règles et NAT en attente ; le compte rendu le dit (loaded_targets), ferme leur
 /// changeset, et le détail précise que le filtre entier a été rechargé (pas d'apply(firewall.rule) à faire ensuite).

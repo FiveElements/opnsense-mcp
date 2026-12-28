@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::{ApiError, client::MAX_ERROR_CHARS};
+use super::{ApiError, client::agent_message};
 
 /// Champs portant un message d'échec global, par ordre de préférence.
 const MESSAGE_FIELDS: &[&str] = &["status_msg", "message", "errorMessage", "errorTitle"];
@@ -37,9 +37,8 @@ pub fn check(value: &Value) -> Result<(), ApiError> {
         {
             validations.entry("_message".into()).or_insert_with(|| msg.to_owned());
         }
-        // Chaque message est tronqué : OPNsense peut y recopier une valeur soumise (renvoyée à l'agent).
-        let validations =
-            validations.into_iter().map(|(k, v)| (k, super::client::truncate_chars(&v, MAX_ERROR_CHARS))).collect();
+        // Chaque message est masqué puis tronqué : OPNsense peut y recopier une valeur soumise (renvoyée à l'agent).
+        let validations = validations.into_iter().map(|(k, v)| (k, agent_message(&v))).collect();
         return Err(ApiError::Rejected { result: result.or(status).unwrap_or_else(|| "failed".into()), validations });
     }
     Ok(())
@@ -129,6 +128,15 @@ mod tests {
             panic!("échec attendu")
         };
         assert!(validations.values().all(|m| m.chars().count() < 300), "{validations:?}");
+    }
+
+    /// Une clé coupée par la troncature n'aurait plus la forme reconnue par le masquage : elle est masquée avant.
+    #[test]
+    fn secrets_are_masked_before_truncation() {
+        let key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let msg = format!("{} {key} invalide", "x".repeat(210));
+        let err = check(&json!({"result": "failed", "validations": {"a": msg}})).unwrap_err();
+        assert!(!err.to_string().contains(&key[..10]) && err.to_string().contains("<set>"), "{err}");
     }
 
     #[test]
