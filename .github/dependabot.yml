@@ -7,10 +7,12 @@ updates:
       day: monday
     # Délai de 7 jours après la publication d'une version avant de la proposer : laisse le temps à l'écosystème de
     # repérer et retirer (yank) une version compromise avant qu'elle n'entre dans un binaire qui détient la clé API.
+    # Ne s'applique pas aux mises à jour de sécurité, jamais fusionnées automatiquement (dependabot-automerge.yml).
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
     groups:
+      # Nom exigé par dependabot-automerge.yml ; sans applies-to : mises à jour de version seulement.
       rust-minor-patch:
         update-types: [minor, patch]
     commit-message:
