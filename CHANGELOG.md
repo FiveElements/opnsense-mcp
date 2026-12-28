@@ -5,34 +5,6 @@ Toutes les évolutions notables de ce projet sont consignées ici. Format inspir
 
 ## [0.3.5](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.4...v0.3.5) (2026-12-28)
 
-
-### Features
-
-* **mcp:** signaler les données lues comme non fiables et retirer leurs caractères invisibles ([80697a7](https://github.com/FiveElements/opnsense-mcp/commit/80697a77ddac7b0cf2a896fae45d2465f3e56462))
-
-
-### Bug Fixes
-
-* **apply:** reconnaître les échecs d'OPNsense rendus en HTTP 200 ([17ab530](https://github.com/FiveElements/opnsense-mcp/commit/17ab5309703d114e11ad3bfeaa7dceb2c58f801e))
-* **changeset:** voir et garder les changements d'un tiers, rollback entre objets liés, réponses perdues ([beda0bd](https://github.com/FiveElements/opnsense-mcp/commit/beda0bd04b4c8ea08d33aea2be67cd350f511e2e))
-* **client:** masquer avant de tronquer, ignorer les proxys en http, ne plus citer une URL invalide ([951d5b8](https://github.com/FiveElements/opnsense-mcp/commit/951d5b8f6f00bd12ee02ebad74152de54e33a645))
-* **confirmation:** calculer l'empreinte d'objet avec le type (après fusion des lots) ([e6b9327](https://github.com/FiveElements/opnsense-mcp/commit/e6b9327565872c90d935999342eb6bbf8b313e57))
-* corrections de l'audit complet (sécurité, écritures, MCP, client) ([74bcaeb](https://github.com/FiveElements/opnsense-mcp/commit/74bcaeba679dbfe57837cbc0815259989c8aca81))
-* **derive:** ignorer les décorations d'affichage des règles et du NAT ([faac678](https://github.com/FiveElements/opnsense-mcp/commit/faac67835252e5175b4a410cbec7b33d9196ac7e))
-* **domaine:** lire, comparer et rejouer les objets comme OPNsense les enregistre ([2a17903](https://github.com/FiveElements/opnsense-mcp/commit/2a17903fd0eed1333708d426aa1d765125c6cb5c))
-* **events:** ne plus notifier l'âge du handshake WireGuard à chaque sonde ([d079797](https://github.com/FiveElements/opnsense-mcp/commit/d079797757627342adbec590e3ef4f398de515aa))
-* **haproxy:** confirmer en critique les options brutes des serveurs, actions et ACL ([5d373f7](https://github.com/FiveElements/opnsense-mcp/commit/5d373f7226c0a50db65a06784d06ffbc91ef16a6))
-* **mcp:** annuler à l'arrêt les tâches sans réponse possible ; arrêt et isolation testés de bout en bout ([b75e223](https://github.com/FiveElements/opnsense-mcp/commit/b75e223858815d0b40e4538a20e4c213b5b1c5b6))
-* **mcp:** list_kinds annonce la confirmation réelle de chaque opération ([4b177f2](https://github.com/FiveElements/opnsense-mcp/commit/4b177f241452c86f613c2a755585af66e059d1f7))
-* **sauvegardes:** ACL Windows par SID et SDDL, relue, échec si un autre compte garde un droit ([ddbcf5e](https://github.com/FiveElements/opnsense-mcp/commit/ddbcf5eee5f7dff721bf37a7c115b63774d17a95))
-* **securite:** masquer clés de session IPsec, en-têtes HTTP secrets, liens Tailscale, arguments de processus et PEM décalés ([e90fc2b](https://github.com/FiveElements/opnsense-mcp/commit/e90fc2b71010ce9cffe6ddb1f318faad0e628331))
-* **securite:** masquer les PSK de swanctl.conf renvoyé par action ([20b9576](https://github.com/FiveElements/opnsense-mcp/commit/20b9576d5cc52024ff53c1d42ed68a538b4cd0c0))
-* **skills:** bonne cible d'apply avec un alias ; block-host vérifie la règle de blocage ([2f81e59](https://github.com/FiveElements/opnsense-mcp/commit/2f81e59ca99879c9453a0c72f750db1346a65b06))
-* **surete:** confirmations complètes, anti-lockout rejoué et annulation avant effet ([3b5d711](https://github.com/FiveElements/opnsense-mcp/commit/3b5d711436f2a681a33e197ac7a86c9f4790324f))
-* **tasks:** tasks/cancel atteint l'opération même sans question à poser ([ddbafcc](https://github.com/FiveElements/opnsense-mcp/commit/ddbafcc72c8f6bbe2b271d1dd7ba4a70a16c697d))
-
-## [Unreleased]
-
 Corrections issues d'un audit complet du code (sécurité, écritures, protocole MCP, client OPNsense, tests et CI).
 
 ### Sécurité
