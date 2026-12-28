@@ -5,8 +5,8 @@
 //! `tasks/get` (et reçoit au mieux des `notifications/tasks`), puis lit le résultat final.
 //!
 //! La confirmation humaine se fait **dans** la tâche : statut `input_required` avec une élicitation « confirm »,
-//! réponse par `tasks/update`. Un `tasks/cancel` reçu avant le premier effet (question, ou juste après l'accord)
-//! vaut refus et la tâche finit `cancelled` ; une fois le premier effet produit, l'opération va à son terme (on
+//! réponse par `tasks/update`. Un `tasks/cancel` reçu avant le premier effet (attente du verrou d'écriture, question,
+//! ou juste après l'accord), avec ou sans confirmation à demander, vaut refus et la tâche finit `cancelled` ; une fois le premier effet produit, l'opération va à son terme (on
 //! n'interrompt pas un rechargement ni un rollback à mi-chemin). L'opération tourne dans sa propre tâche tokio : ni
 //! l'expiration de la tâche MCP (TTL) ni son abandon par le gestionnaire ne l'interrompent en section critique.
 use std::{
@@ -29,7 +29,7 @@ use rmcp::{
 };
 
 use super::mrtr::{CONFIRMATION_TTL, confirmation_request, decision};
-use crate::app::{Confirmation, Confirmer, confirm::AlwaysApprove};
+use crate::app::{Confirmation, Confirmer};
 
 /// Durée de rétention d'une tâche (et délai maximal avant qu'une tâche non terminée soit déclarée en échec).
 const TASK_TTL_MS: u64 = 10 * 60 * 1000;
@@ -42,11 +42,35 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 pub type TaskOperation =
     Box<dyn FnOnce(Arc<dyn Confirmer>) -> Pin<Box<dyn Future<Output = CallToolResult> + Send>> + Send>;
 
-/// Confirmation demandée à l'humain dans la tâche (`input_required` → `tasks/update`).
+/// Réponse aux demandes de confirmation d'une tâche.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Question à l'humain (`input_required` → `tasks/update`).
+    Ask,
+    /// Confirmations désactivées par l'utilisateur (`OPNSENSE_SKIP_CONFIRMATION`).
+    Skip,
+    /// Client sans élicitation : aucune confirmation possible, l'opération qui en demande une est refusée.
+    NoElicitation,
+}
+
+/// Confirmeur d'une tâche, relié à son annulation dans tous les modes : une opération sans question (update ordinaire,
+/// confirmations désactivées) s'annule aussi tant qu'elle n'a rien fait.
 pub struct TaskConfirmer {
     ctx: TaskContext,
+    mode: Mode,
     seq: AtomicUsize,
     cancelled: Arc<AtomicBool>,
+}
+
+impl TaskConfirmer {
+    fn new(ctx: TaskContext, skip_confirmation: bool, can_elicit: bool, cancelled: Arc<AtomicBool>) -> Self {
+        let mode = match (skip_confirmation, can_elicit) {
+            (true, _) => Mode::Skip,
+            (false, true) => Mode::Ask,
+            (false, false) => Mode::NoElicitation,
+        };
+        Self { ctx, mode, seq: AtomicUsize::new(0), cancelled }
+    }
 }
 
 #[async_trait]
@@ -55,6 +79,13 @@ impl Confirmer for TaskConfirmer {
         if self.ctx.is_cancel_requested() {
             self.cancelled.store(true, Ordering::SeqCst);
             return Confirmation::Declined;
+        }
+        match self.mode {
+            Mode::Ask => {}
+            Mode::Skip => return Confirmation::Approved,
+            Mode::NoElicitation => {
+                return Confirmation::Unavailable("le client MCP ne déclare pas l'élicitation".into());
+            }
         }
         let request = match confirmation_request(message) {
             Ok(r) => r,
@@ -84,16 +115,6 @@ impl Confirmer for TaskConfirmer {
     }
 }
 
-/// Client sans élicitation : aucune confirmation possible, l'opération est refusée.
-struct NoElicitation;
-
-#[async_trait]
-impl Confirmer for NoElicitation {
-    async fn confirm(&self, _message: &str) -> Confirmation {
-        Confirmation::Unavailable("le client MCP ne déclare pas l'élicitation".into())
-    }
-}
-
 /// Lance `op` en tâche et renvoie la réponse `CreateTaskResult`.
 pub fn spawn(
     tasks: &TaskManager,
@@ -109,13 +130,7 @@ pub fn spawn(
         .with_status_message(format!("{label} : démarrage"));
     let task = tasks.spawn(options, move |ctx| {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let confirmer: Arc<dyn Confirmer> = if skip_confirmation {
-            Arc::new(AlwaysApprove)
-        } else if !can_elicit {
-            Arc::new(NoElicitation)
-        } else {
-            Arc::new(TaskConfirmer { ctx, seq: AtomicUsize::new(0), cancelled: cancelled.clone() })
-        };
+        let confirmer = Arc::new(TaskConfirmer::new(ctx, skip_confirmation, can_elicit, cancelled.clone()));
         let fut = detached(op(confirmer));
         Box::pin(async move {
             let result = fut.await;
@@ -195,6 +210,35 @@ mod tests {
         outer.abort();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(done.load(Ordering::SeqCst), "l'opération a été coupée par l'abandon de la tâche");
+    }
+
+    /// `tasks/cancel` atteint l'opération même quand aucune question ne sera posée (confirmations désactivées, client sans
+    /// élicitation) : l'attente du verrou s'arrête et la tâche finit `cancelled`.
+    #[tokio::test]
+    async fn cancelling_a_task_reaches_the_operation_without_any_question() {
+        for (skip, can_elicit) in [(true, false), (true, true), (false, false)] {
+            let tasks = TaskManager::new();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tasks.spawn(TaskOptions::new(), move |ctx| {
+                let flag = Arc::new(AtomicBool::new(false));
+                let confirmer = TaskConfirmer::new(ctx, skip, can_elicit, flag.clone());
+                Box::pin(async move {
+                    let before = confirmer.confirm("question").await;
+                    confirmer.cancelled().await;
+                    let _ = tx.send((before, confirmer.confirm("question").await));
+                    if flag.load(Ordering::SeqCst) {
+                        Err(TaskExit::Cancelled)
+                    } else {
+                        Ok(CallToolResult::success(vec![]))
+                    }
+                })
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tasks.cancel_task(&task.task_id).unwrap();
+            let (before, after) = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+            assert_eq!(before == Confirmation::Approved, skip);
+            assert_eq!(after, Confirmation::Declined);
+        }
     }
 
     /// Un panic dans l'opération est rendu en erreur d'outil, sans arrêter le serveur.
