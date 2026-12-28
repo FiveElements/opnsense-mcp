@@ -235,6 +235,52 @@ pub const VOLATILE_FIELDS: &[(&str, &[&str])] = &[
     ("dhcrelay.settings.relay", &["status"]),
     ("udpbroadcastrelay.settings.relay", &["status"]),
     ("dyndns.accounts.item", &["current_ip", "current_mtime"]),
+    // Règles et NAT : `alias_meta_*` (description et résumé des alias, libellés des interfaces) et `category_colors`
+    // (nom et couleur des catégories) sont ajoutés pour l'affichage ; `prio_group` (`volatile="true"`) est déduit de
+    // l'interface et de ses groupes. Modifier un alias, une catégorie ou un groupe ne modifie pas les règles qui les
+    // citent.
+    (
+        "firewall.filter.rule",
+        &[
+            "alias_meta_source_net",
+            "alias_meta_source_port",
+            "alias_meta_destination_net",
+            "alias_meta_destination_port",
+            "category_colors",
+            "prio_group",
+        ],
+    ),
+    (
+        "firewall.d_nat.rule",
+        &[
+            "alias_meta_source.network",
+            "alias_meta_source.port",
+            "alias_meta_destination.network",
+            "alias_meta_destination.port",
+            "alias_meta_target",
+            "alias_meta_local-port",
+            "category_colors",
+            "prio_group",
+        ],
+    ),
+    (
+        "firewall.source_nat.rule",
+        &[
+            "alias_meta_source_net",
+            "alias_meta_source_port",
+            "alias_meta_destination_net",
+            "alias_meta_destination_port",
+            "alias_meta_target",
+            "alias_meta_target_port",
+            "category_colors",
+            "prio_group",
+        ],
+    ),
+    (
+        "firewall.one_to_one.rule",
+        &["alias_meta_source_net", "alias_meta_destination_net", "category_colors", "prio_group"],
+    ),
+    ("firewall.npt.rule", &["category_colors", "prio_group"]),
     // libellé et origine de la règle installée, relus à chaque recherche (mise à jour quotidienne des règles)
     ("ids.settings.policy_rule", &["msg", "source"]),
 ];
