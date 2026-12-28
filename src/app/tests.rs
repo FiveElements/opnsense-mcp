@@ -158,6 +158,8 @@ async fn update_backs_up_then_posts_wrapped_body() {
             "GET core/backup/backups/this".to_string(),
             "POST_READ kea/dhcpv4/search_reservation".to_string(),
             format!("POST kea/dhcpv4/set_reservation/{UUID}"),
+            // Image de l'objet tel qu'enregistré.
+            format!("GET kea/dhcpv4/get_reservation/{UUID}"),
         ]
     );
     assert_eq!(api.calls()[3].body.as_ref().unwrap()["rowCount"], 50);
@@ -199,7 +201,7 @@ async fn create_returns_uuid() {
     let item = json!({"hostname": "nas", "domain": "lan", "server": "10.0.0.5"}).as_object().unwrap().clone();
     let out = svc.create(KindId::of("unbound.host_override"), item, false, &yes()).await.unwrap();
     assert_eq!(out.uuid.as_deref(), Some("new"));
-    assert_eq!(api.calls().last().unwrap().body.as_ref().unwrap()["host"]["hostname"], "nas");
+    assert_eq!(api.last_write().body.as_ref().unwrap()["host"]["hostname"], "nas");
 }
 
 #[tokio::test]
@@ -599,12 +601,12 @@ async fn wireguard_client_update_keeps_servers() {
     let patch = json!({"psk": "NEW"}).as_object().unwrap().clone();
     let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(out.changes.len(), 1, "servers inchangé : absent du diff");
-    let body = api.calls().last().unwrap().body.clone().unwrap();
+    let body = api.last_write().body.clone().unwrap();
     assert_eq!(body, json!({"client": {"psk": "NEW", "servers": "s1,s2"}}));
     // servers explicite (tableau) : normalisé en chaîne, non écrasé
     let patch = json!({"servers": ["s3"]}).as_object().unwrap().clone();
     svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
-    assert_eq!(api.calls().last().unwrap().body.clone().unwrap(), json!({"client": {"servers": "s3"}}));
+    assert_eq!(api.last_write().body.clone().unwrap(), json!({"client": {"servers": "s3"}}));
 }
 
 #[tokio::test]
@@ -618,7 +620,7 @@ async fn update_normalizes_values_before_sending() {
         .unwrap()
         .clone();
     let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
-    let body = api.calls().last().unwrap().body.clone().unwrap();
+    let body = api.last_write().body.clone().unwrap();
     assert_eq!(body["client"]["enabled"], "0");
     assert_eq!(body["client"]["keepalive"], "25");
     assert_eq!(body["client"]["tunneladdress"], "10.0.0.2/32,fd00::2/128");
@@ -638,7 +640,7 @@ async fn create_normalizes_values() {
     let item = json!({"name": "p", "enabled": true, "servers": ["s1", "s2"]}).as_object().unwrap().clone();
     svc.create(KindId::of("wireguard.client"), item, false, &yes()).await.unwrap();
     assert_eq!(
-        api.calls().last().unwrap().body.clone().unwrap(),
+        api.last_write().body.clone().unwrap(),
         json!({"client": {"name": "p", "enabled": "1", "servers": "s1,s2"}})
     );
 }
@@ -665,7 +667,7 @@ async fn firewall_alias_content_uses_newlines() {
     // Liste : jointe par retour ligne.
     let patch = json!({"content": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]}).as_object().unwrap().clone();
     svc.update(KindId::of("firewall.alias"), UUID, patch, false, &yes()).await.unwrap();
-    assert_eq!(api.calls().last().unwrap().body.clone().unwrap()["alias"]["content"], "10.0.0.1\n10.0.0.2\n10.0.0.3");
+    assert_eq!(api.last_write().body.clone().unwrap()["alias"]["content"], "10.0.0.1\n10.0.0.2\n10.0.0.3");
 }
 
 #[tokio::test]
@@ -677,7 +679,7 @@ async fn masked_placeholders_are_not_written_back() {
     let patch = json!({"psk": "<set>", "name": "phone2"}).as_object().unwrap().clone();
     let out = svc.update(KindId::of("wireguard.client"), UUID, patch, false, &yes()).await.unwrap();
     assert_eq!(out.ignored_fields, vec!["psk"]);
-    let body = api.calls().last().unwrap().body.clone().unwrap();
+    let body = api.last_write().body.clone().unwrap();
     assert!(body["client"].get("psk").is_none());
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,10 +14,12 @@ use tokio::sync::Mutex;
 use super::{
     Confirmation, Confirmer, ServiceError,
     changeset::{
-        self, ApplyReport, CascadeChild, Changeset, ChangesetState, DriftItem, FingerprintReport, Mutation,
-        MutationReport, MutationStatus, PendingTarget, Preimage, Snapshot, Verified, WriteAction, fetch_raw,
+        self, ApplyReport, CascadeChild, Changeset, ChangesetState, Check, DriftItem, FingerprintReport, Image,
+        Mutation, MutationReport, MutationStatus, PendingTarget, Preimage, Snapshot, UndoContext, Verified,
+        WriteAction, check_object, fetch_raw,
         fingerprint::{self, Expectations, read_total},
-        plan, revisions, undo_group, verify_create, verify_delete, verify_toggle, verify_update,
+        image, not_as_sent, plan, revisions, settle, undo_group, verify_create, verify_delete, verify_toggle,
+        verify_update,
     },
     progress::{EventLevel, NoProgress, ProgressSink, Steps},
 };
@@ -164,13 +166,24 @@ enum Executed {
         response: Value,
         note: Option<String>,
     },
-    /// Écriture certainement non faite (refus, connexion impossible, ou réponse perdue puis vérifiée absente).
+    /// Écriture certainement non faite (refus, connexion impossible).
     Failed(ServiceError),
-    /// Issue inconnue : enregistrée comme incertaine (le rollback la traite).
+    /// Issue inconnue : enregistrée comme incertaine (le rollback la traite). `known` : création, uuid présents juste
+    /// avant l'envoi.
     Unknown {
         uuid: Option<String>,
         error: ServiceError,
+        known: Option<BTreeSet<String>>,
     },
+}
+
+/// Ce que l'exécution d'une écriture ajoute à la mutation enregistrée.
+#[derive(Default)]
+struct Trace {
+    certain: bool,
+    image: Option<Image>,
+    unverified: Option<String>,
+    known: Option<BTreeSet<String>>,
 }
 
 struct Committed {
@@ -531,6 +544,8 @@ pub struct OpnsenseService {
     /// Écritures non appliquées par cible d'apply (clé : endpoint d'application) : sauvegarde de référence,
     /// empreintes des collections, pre-images. Fermé après un apply réussi ou un rollback complet.
     changesets: std::sync::Mutex<HashMap<String, Changeset>>,
+    /// Rang de la prochaine écriture enregistrée ([`Mutation::seq`]).
+    seq: std::sync::atomic::AtomicU64,
     /// Compte OPNsense des écritures de ce processus, appris de la révision créée par sa première écriture.
     mcp_user: std::sync::Mutex<Option<String>>,
     /// Plus récente révision de `config.xml` (époque OPNsense) connue chargée par pf : lue par le contrôle
@@ -554,6 +569,7 @@ impl OpnsenseService {
             policy,
             write_lock: Mutex::new(()),
             changesets: std::sync::Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
             mcp_user: std::sync::Mutex::new(None),
             filter_loaded: std::sync::Mutex::new(None),
             reload_seen: std::sync::Mutex::new(None),
@@ -1377,12 +1393,16 @@ impl OpnsenseService {
                 let message = self.redactor.redact_error(e).to_string();
                 let uuid = op.uuid.as_deref().unwrap_or_default();
                 let pre = op.preimage.as_ref().unwrap_or(&Value::Null);
-                let verified = match op.action {
-                    WriteAction::Create => verify_create(&*self.api, spec, &known, &op.sent).await,
-                    WriteAction::Update => verify_update(&*self.api, spec, uuid, &op.sent, pre).await,
-                    WriteAction::Toggle => verify_toggle(&*self.api, spec, uuid, op.enabled, pre).await,
-                    WriteAction::Delete => verify_delete(&*self.api, spec, uuid).await,
-                };
+                let known = &known;
+                let verified = settle(|| async move {
+                    match op.action {
+                        WriteAction::Create => verify_create(&*self.api, spec, known, &op.sent).await,
+                        WriteAction::Update => verify_update(&*self.api, spec, uuid, &op.sent, pre).await,
+                        WriteAction::Toggle => verify_toggle(&*self.api, spec, uuid, op.enabled, pre).await,
+                        WriteAction::Delete => verify_delete(&*self.api, spec, uuid).await,
+                    }
+                })
+                .await;
                 match verified {
                     Verified::Applied(u) => Executed::Done {
                         uuid: u.or_else(|| op.uuid.clone()),
@@ -1391,12 +1411,18 @@ impl OpnsenseService {
                             "réponse d'OPNsense perdue ({message}) ; écriture confirmée par relecture, non renvoyée"
                         )),
                     },
-                    Verified::NotApplied => {
-                        Executed::Failed(ServiceError::NotApplied { kind: spec.id.as_str(), action, message })
-                    }
-                    Verified::Unknown(detail) => Executed::Unknown {
+                    other => Executed::Unknown {
                         uuid: op.uuid.clone(),
-                        error: ServiceError::Indeterminate { kind: spec.id.as_str(), action, message, detail },
+                        error: ServiceError::Indeterminate {
+                            kind: spec.id.as_str(),
+                            action,
+                            message,
+                            detail: match other {
+                                Verified::Unknown(detail) => detail,
+                                _ => "aucun effet visible".into(),
+                            },
+                        },
+                        known: (op.action == WriteAction::Create).then(|| known.clone()),
                     },
                 }
             }
@@ -1404,17 +1430,77 @@ impl OpnsenseService {
         }
     }
 
-    fn record(&self, target: &str, op: WriteOp, uuid: Option<String>, certain: bool) {
-        let mut mutation = Mutation::new(op.spec, op.action, uuid, certain);
+    /// Relit l'objet juste après une écriture certaine : image de ses valeurs enregistrées, comparée à l'apply et avant
+    /// d'être défait. Entre l'envoi et cette relecture, un tiers a pu écrire aussi : une valeur inattendue est signalée
+    /// sans conclure (OPNsense normalise ou recalcule certains champs). Une relecture impossible ne fait pas échouer une
+    /// écriture réussie : seuls les champs envoyés seront alors contrôlés.
+    async fn read_back(&self, op: &WriteOp, uuid: Option<&str>) -> Trace {
+        let certain = Trace { certain: true, ..Default::default() };
+        let spec = op.spec;
+        let (Some(uuid), false) = (uuid, spec.apply == Apply::None || op.action == WriteAction::Delete) else {
+            return certain;
+        };
+        let raw = match fetch_raw(&*self.api, spec, uuid).await {
+            Ok(Some(raw)) => raw,
+            other => {
+                let why = other
+                    .err()
+                    .map_or_else(|| "objet introuvable".to_owned(), |e| self.redactor.redact_error(e).to_string());
+                return Trace {
+                    unverified: Some(format!(
+                        "{} {} non relu après l'écriture ({why}) : une modification faite ensuite par un tiers peut passer inaperçue (seuls les champs envoyés par une modification restent contrôlés)",
+                        spec.id,
+                        sanitize(uuid)
+                    )),
+                    ..certain
+                };
+            }
+        };
+        let image = Image::of(spec, &raw);
+        let mut odd = not_as_sent(spec, &raw, &op.sent);
+        if let (Some(pre), false) = (&op.preimage, spec.singleton) {
+            let mut sent = Vec::new();
+            item::leaves(&op.sent, "", &mut sent);
+            let mut ours: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
+            if op.action == WriteAction::Toggle {
+                ours.extend(["enabled", "disabled"]);
+            }
+            odd.extend(Image::of(spec, pre).differing(&image, &ours));
+        }
+        let unverified = (!odd.is_empty()).then(|| {
+            format!(
+                "{} {} relu après l'écriture : valeur inattendue de {} (normalisée ou recalculée par OPNsense, ou écrite au même moment par un tiers) : vérifier avec get avant d'appliquer",
+                spec.id,
+                sanitize(uuid),
+                odd.iter().map(|f| sanitize(f)).collect::<Vec<_>>().join(", ")
+            )
+        });
+        let image = if spec.singleton { image.restrict(&op.sent) } else { image };
+        Trace { image: Some(image), unverified, ..certain }
+    }
+
+    fn record(&self, target: &str, op: WriteOp, uuid: Option<String>, trace: Trace) {
+        let mut mutation = Mutation::new(op.spec, op.action, uuid, trace.certain);
         mutation.preimage = op.preimage.map(Preimage::new);
         mutation.sent = (!op.sent.is_empty()).then(|| Preimage::new(Value::Object(op.sent)));
         mutation.enabled = op.enabled;
         mutation.cascade = op.cascade;
         mutation.shown = op.shown;
+        mutation.image = trace.image;
+        mutation.unverified = trace.unverified;
+        mutation.known = trace.known;
+        mutation.seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.changesets(|m| {
-            if let Some(c) = m.get_mut(target) {
-                c.mutations.push(mutation);
+            let Some(c) = m.get_mut(target) else { return };
+            if let (Some(uuid), Some(pre)) = (&mutation.uuid, &mutation.preimage) {
+                let same = |mu: &&Mutation| mu.spec.id == mutation.spec.id && mu.uuid.as_ref() == Some(uuid);
+                let before: Vec<&Mutation> = c.mutations.iter().filter(same).collect();
+                let skip = image::linked_by_us(mutation.spec, &c.wrote);
+                mutation.foreign = image::changed_between(&before, pre.value(), &skip);
             }
+            c.wrote.insert(mutation.spec.id.as_str());
+            c.wrote.extend(mutation.cascade.iter().map(|x| x.spec.id.as_str()));
+            c.mutations.push(mutation);
         });
     }
 
@@ -1461,8 +1547,9 @@ impl OpnsenseService {
         let path = op.path.to_string();
         match self.execute(&target, &op).await {
             Executed::Done { uuid, response, note } => {
-                self.record(&target, op, uuid.clone(), true);
-                let mut warnings: Vec<String> = note.into_iter().collect();
+                let trace = self.read_back(&op, uuid.as_deref()).await;
+                let mut warnings: Vec<String> = note.into_iter().chain(trace.unverified.clone()).collect();
+                self.record(&target, op, uuid.clone(), trace);
                 warnings.extend(self.after_first_write(&target, &path).await);
                 warnings.extend(self.orphan_pins().await);
                 Ok(Committed { uuid, response: self.redactor.redact(&response), warnings })
@@ -1471,8 +1558,8 @@ impl OpnsenseService {
                 self.close_if_empty(&target).await;
                 Err(e)
             }
-            Executed::Unknown { uuid, error } => {
-                self.record(&target, op, uuid, false);
+            Executed::Unknown { uuid, error, known } => {
+                self.record(&target, op, uuid, Trace { known, ..Default::default() });
                 Err(error)
             }
         }
@@ -1526,13 +1613,15 @@ impl OpnsenseService {
     ///
     /// Seule revérification des écritures unitaires et du lot (create exclu) : valeurs **enregistrées**
     /// ([`batch::stored`]), jamais l'objet brut, dont les options de select changent quand un tiers ajoute un objet
-    /// ailleurs (faux `concurrent_modification`).
+    /// ailleurs (faux `concurrent_modification`). `skip` : champs liés qu'une écriture précédente du même lot a pu
+    /// changer (`LINKED_FIELDS`).
     async fn recheck_confirmed(
         &self,
         spec: &'static KindSpec,
         uuid: &str,
         current: &Value,
         cascade: Option<&Value>,
+        skip: &[&str],
     ) -> Result<Value, ServiceError> {
         let changed = |detail: &str| ServiceError::ConcurrentModification {
             kind: spec.id.as_str(),
@@ -1540,7 +1629,14 @@ impl OpnsenseService {
             detail: detail.into(),
         };
         let again = self.fetch(spec, uuid).await?;
-        if batch::stored(spec, &again) != batch::stored(spec, current) {
+        let values = |v: &Value| {
+            let mut v = batch::stored(spec, v);
+            if let Some(o) = v.as_object_mut() {
+                o.retain(|k, _| !skip.contains(&k.as_str()));
+            }
+            v
+        };
+        if values(&again) != values(current) {
             return Err(changed("objet modifié pendant la confirmation"));
         }
         if let Some(before) = cascade {
@@ -1756,6 +1852,7 @@ impl OpnsenseService {
                         uuid: child.to_owned(),
                         preimage: Preimage::new(pre),
                         parent_field: cascade.field,
+                        attempted: None,
                     });
                 }
             }
@@ -1914,7 +2011,7 @@ impl OpnsenseService {
                     + &object_digest(spec, &current)),
             )
             .await?;
-            self.recheck_confirmed(spec, uuid, &current, None).await?;
+            self.recheck_confirmed(spec, uuid, &current, None, &[]).await?;
         }
         let mut patch = patch;
         let mut base = base;
@@ -2001,7 +2098,7 @@ impl OpnsenseService {
         self.require_confirmation(confirmer, &message).await?;
         steps.step("suppression confirmée par l'utilisateur").await;
         // L'objet et ses rattachés ont pu changer pendant que l'humain lisait la confirmation (GUI, autre session).
-        let again = self.recheck_confirmed(spec, uuid, &current, Some(&cascade_value(&cascade))).await?;
+        let again = self.recheck_confirmed(spec, uuid, &current, Some(&cascade_value(&cascade)), &[]).await?;
         steps.step("objet inchangé depuis la confirmation").await;
         Self::ensure_not_cancelled(confirmer)?;
         let (backup, reference) = self.pre_write_unit(spec).await?;
@@ -2101,7 +2198,7 @@ impl OpnsenseService {
                 ),
             )
             .await?;
-            self.recheck_confirmed(spec, uuid, &current, None).await?;
+            self.recheck_confirmed(spec, uuid, &current, None, &[]).await?;
         }
         Self::ensure_not_cancelled(confirmer)?;
         let (backup, reference) = self.pre_write_unit(spec).await?;
@@ -2260,39 +2357,48 @@ impl OpnsenseService {
             });
             drift.extend(fingerprint::drift(kind, &baseline, &now, &exp));
         }
-        // Dernière écriture certaine de chaque objet modifié : a-t-il encore nos valeurs ?
-        let last: Vec<Mutation> = self.changesets(|m| {
-            let mut seen = BTreeSet::new();
+        // Chaque objet que nous avons créé ou modifié est-il encore tel que nous l'avons laissé ? La collection de départ
+        // n'en dit rien. Objet disparu : signalé plus haut ; illisible : dit à l'humain, pas une preuve de dérive.
+        for (group, skip) in self.own_objects(&targets) {
+            let Some((spec, uuid)) = group.first().and_then(|m| Some((m.spec, m.uuid.clone()?))) else { continue };
+            let members: Vec<&Mutation> = group.iter().collect();
+            match check_object(&*self.api, &uuid, &members, &skip, true, None).await {
+                Check::Same | Check::Missing => {}
+                Check::Changed(fields) => {
+                    drift.push(DriftItem { kind: spec.id.as_str(), uuid, change: "own_write_overwritten", fields });
+                }
+                Check::Unreadable(why) => {
+                    let warning = format!(
+                        "{} {} : {}, une modification faite par un tiers depuis notre écriture n'est pas exclue",
+                        spec.id,
+                        sanitize(&uuid),
+                        self.redactor.redact_text(&why)
+                    );
+                    if !report.warnings.contains(&warning) {
+                        report.warnings.push(warning);
+                    }
+                }
+            }
+        }
+        Ok(drift)
+    }
+
+    /// Écritures en attente des cibles, groupées par objet encore en place, et champs liés à ne pas comparer.
+    fn own_objects(&self, targets: &[String]) -> Vec<(Vec<Mutation>, Vec<&'static str>)> {
+        self.changesets(|m| {
             let mut out = Vec::new();
             for c in targets.iter().filter_map(|t| m.get(t)) {
-                for mu in c.mutations.iter().rev() {
-                    let Some(uuid) = &mu.uuid else { continue };
-                    if mu.spec.singleton || !seen.insert((mu.spec.id.as_str(), uuid.clone())) {
-                        continue;
-                    }
-                    if mu.certain && mu.action == WriteAction::Update {
-                        out.push(mu.clone());
+                for group in plan(&c.mutations) {
+                    let members: Vec<Mutation> = group.iter().map(|&i| c.mutations[i].clone()).collect();
+                    let Some(last) = members.last() else { continue };
+                    if last.uuid.is_some() && last.action != WriteAction::Delete {
+                        let skip = image::linked_by_us(last.spec, &c.wrote);
+                        out.push((members, skip));
                     }
                 }
             }
             out
-        });
-        for mu in last {
-            let uuid = mu.uuid.clone().unwrap_or_default();
-            let pre = mu.preimage.as_ref().map_or(&Value::Null, |p| p.value());
-            let sent = mu.sent.as_ref().and_then(|s| s.value().as_object().cloned()).unwrap_or_default();
-            let overwritten = match verify_update(&*self.api, mu.spec, &uuid, &sent, pre).await {
-                // Ni nos valeurs ni celles d'avant : un tiers a écrit par-dessus (une relecture impossible n'en
-                // est pas la preuve).
-                Verified::Unknown(detail) => detail.contains("ne correspond"),
-                _ => false,
-            };
-            let item = DriftItem { kind: mu.spec.id.as_str(), uuid, change: "own_write_overwritten" };
-            if overwritten && !drift.contains(&item) {
-                drift.push(item);
-            }
-        }
-        Ok(drift)
+        })
     }
 
     /// Après l'accord de l'humain : la dérive ne doit pas avoir changé depuis la question.
@@ -2303,8 +2409,11 @@ impl OpnsenseService {
         report: &mut ApplyReport,
     ) -> Result<(), ServiceError> {
         let accepted = report.drift.clone();
+        let seen = report.fingerprints.clone();
         let again = self.check_drift(spec, loaded, report).await?;
-        if again.iter().any(|d| !accepted.contains(d)) {
+        // Dérive acceptée : elle ne vaut que pour les collections montrées (même objet modifié une seconde fois).
+        let moved = !again.is_empty() && report.fingerprints != seen;
+        if moved || again.iter().any(|d| !accepted.contains(d)) {
             report.drift = again;
             report.mutations = self.report_mutations(&Self::target(spec), loaded);
             return Err(ServiceError::Stale { kind: spec.id.as_str(), report: Box::new(report.clone()) });
@@ -2402,7 +2511,11 @@ impl OpnsenseService {
                 .drift
                 .iter()
                 .take(5)
-                .map(|d| format!("{} {} ({})", d.kind, sanitize(&d.uuid), d.change))
+                .map(|d| {
+                    let fields: Vec<String> = d.fields.iter().map(|f| sanitize(f)).collect();
+                    let fields = if fields.is_empty() { String::new() } else { format!(" : {}", fields.join(", ")) };
+                    format!("{} {} ({}{fields})", d.kind, sanitize(&d.uuid), d.change)
+                })
                 .collect();
             msg.push_str(&format!(
                 " ATTENTION : {} changement(s) faits hors de ce MCP seront aussi chargés : {}{}.",
@@ -2417,7 +2530,13 @@ impl OpnsenseService {
             msg.push_str(&format!(" Restent en attente, non chargées par cet apply : {}.", others.join(", ")));
         }
         let warnings = self.changesets(|m| {
-            targets.iter().filter_map(|t| m.get(t)).flat_map(|c| c.warnings.clone()).collect::<Vec<_>>()
+            targets
+                .iter()
+                .filter_map(|t| m.get(t))
+                .flat_map(|c| {
+                    c.warnings.iter().cloned().chain(c.mutations.iter().filter_map(|mu| mu.unverified.clone()))
+                })
+                .collect::<Vec<_>>()
         });
         for w in warnings.iter().chain(report.warnings.iter()) {
             msg.push_str(&format!(" ATTENTION : {w}."));
@@ -2441,79 +2560,165 @@ impl OpnsenseService {
         Ok(msg)
     }
 
-    /// Défait les écritures non appliquées de la cible, objet par objet (dernier objet touché d'abord ; pour un
-    /// objet, son état d'avant notre première écriture). Le changeset est mis à jour après chaque objet : il ne garde
-    /// que ce qui reste à défaire (une interruption ne laisse jamais une écriture défaite marquée en attente). Fermé
-    /// si tout est défait.
-    /// Défait les écritures non appliquées de `target` à partir de la `from`-ième (0 : toutes ; un lot en échec ne
-    /// défait que les siennes, les écritures antérieures restent en attente).
-    async fn rollback_target(
+    /// Défait les écritures non appliquées des cibles (nom, rang de la première à défaire : 0 pour toutes ; un lot en
+    /// échec ne défait que les siennes, les écritures antérieures restent en attente), objet par objet, dans l'ordre
+    /// inverse de leur écriture toutes cibles confondues ; un objet revient à son état d'avant notre première écriture.
+    /// Un refus d'OPNsense (objet encore référencé…) est retenté tant que défaire d'autres objets avance. Le changeset
+    /// est mis à jour après chaque objet : il ne garde que ce qui reste à défaire (une interruption ne laisse jamais une
+    /// écriture défaite marquée en attente). Fermé si tout est défait.
+    async fn rollback_targets(
         &self,
-        target: &str,
+        targets: &[(String, usize)],
         report: &mut ApplyReport,
         ok: ChangesetState,
-        from: usize,
     ) -> ChangesetState {
-        let all = self.changesets(|m| m.get(target).map(|c| c.mutations.clone())).unwrap_or_default();
-        let kept: Vec<Mutation> = all.iter().take(from).cloned().collect();
-        let mutations: Vec<Mutation> = all.into_iter().skip(from).collect();
-        let mut steps: Vec<Option<changeset::RollbackStep>> = vec![None; mutations.len()];
-        let mut all = Vec::new();
-        let mut done = BTreeSet::new();
-        let mut residuals: Vec<Mutation> = Vec::new();
-        // Objets restaurés (uuid inchangé) ou recréés (ancien → nouvel uuid) : l'empreinte de départ les suivra.
-        let mut refresh: Vec<(&'static KindSpec, Option<String>, String)> = Vec::new();
-        for group in plan(&mutations) {
-            let members: Vec<&Mutation> = group.iter().map(|&i| &mutations[i]).collect();
-            let undo = undo_group(&*self.api, &self.redactor, &members).await;
-            for &i in &group {
-                steps[i] = Some(undo.step.clone());
-                done.insert(i);
+        let mut kept: Vec<(&str, Mutation)> = Vec::new();
+        let mut todo: Vec<(&str, Mutation)> = Vec::new();
+        let mut wrote = BTreeSet::new();
+        self.changesets(|m| {
+            for (t, from) in targets {
+                let Some(c) = m.get(t) else { continue };
+                kept.extend(c.mutations.iter().take(*from).map(|mu| (t.as_str(), mu.clone())));
+                todo.extend(c.mutations.iter().skip(*from).map(|mu| (t.as_str(), mu.clone())));
+                wrote.extend(c.wrote.iter().copied());
             }
-            if let (Some(first), Some(last)) = (members.first(), members.last())
-                && undo.step.status == changeset::RollbackStatus::RolledBack
-                && matches!(first.action, WriteAction::Update | WriteAction::Toggle)
-                && last.action != WriteAction::Delete
-                && !first.spec.singleton
-                && let Some(u) = &first.uuid
-            {
-                refresh.push((first.spec, None, u.clone()));
-            }
-            refresh.extend(undo.renamed.iter().map(|r| (r.spec, Some(r.old.clone()), r.new.clone())));
-            all.push(undo.step);
-            residuals.extend(undo.residual);
-            let remaining: Vec<Mutation> = kept
-                .iter()
-                .cloned()
-                .chain(mutations.iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, m)| m.clone()))
-                .chain(residuals.iter().cloned())
-                .collect();
-            self.changesets(|m| {
-                if let Some(c) = m.get_mut(target) {
-                    c.mutations = remaining;
-                }
-            });
-        }
+        });
+        todo.sort_by_key(|(_, mu)| mu.seq);
+        let (owners, mut mutations): (Vec<&str>, Vec<Mutation>) = todo.into_iter().unzip();
         report.mutations = mutations
             .iter()
-            .zip(steps)
-            .map(|(m, step)| MutationReport {
+            .map(|m| MutationReport {
                 index: None,
                 kind: m.spec.id.as_str(),
                 action: m.action,
                 uuid: m.uuid.clone(),
                 status: if m.certain { MutationStatus::Succeeded } else { MutationStatus::Indeterminate },
                 error: None,
-                rollback: step,
+                rollback: None,
             })
             .collect();
-        let state = changeset::state_after_rollback(&all, ok);
-        if self.changesets(|m| m.get(target).is_some_and(|c| c.mutations.is_empty())) {
-            self.close_changeset(target).await;
-        } else if !refresh.is_empty() {
-            self.refresh_baselines(target, &refresh, report).await;
+        let mut done = BTreeSet::new();
+        // Ce qui reste à défaire d'un groupe tenté, par rang de sa première écriture.
+        let mut residuals: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
+        // Objets restaurés (uuid inchangé) ou recréés (ancien → nouvel uuid) : l'empreinte de départ les suivra.
+        let mut refresh: Vec<(&'static KindSpec, Option<String>, String)> = Vec::new();
+        let mut queue = plan(&mutations);
+        loop {
+            let mut refused: Vec<Vec<usize>> = Vec::new();
+            let mut progress = false;
+            for group in std::mem::take(&mut queue) {
+                let members: Vec<&Mutation> = group.iter().map(|&i| &mutations[i]).collect();
+                let ours: BTreeSet<String> = kept
+                    .iter()
+                    .map(|(_, mu)| mu)
+                    .chain(&mutations)
+                    .filter_map(|mu| mu.uuid.clone())
+                    .chain(refresh.iter().map(|(_, _, new)| new.clone()))
+                    .collect();
+                let ctx = UndoContext { api: &*self.api, redactor: &self.redactor, wrote: &wrote, ours: &ours };
+                let undo = undo_group(&ctx, &members).await;
+                let undone = undo.step.status == changeset::RollbackStatus::RolledBack;
+                if let (Some(first), Some(last)) = (members.first(), members.last())
+                    && undone
+                    && matches!(first.action, WriteAction::Update | WriteAction::Toggle)
+                    && last.action != WriteAction::Delete
+                    && !first.spec.singleton
+                    && let Some(u) = &first.uuid
+                {
+                    refresh.push((first.spec, None, u.clone()));
+                }
+                refresh.extend(undo.renamed.iter().map(|r| (r.spec, Some(r.old.clone()), r.new.clone())));
+                for &i in &group {
+                    report.mutations[i].rollback = Some(undo.step.clone());
+                    done.insert(i);
+                }
+                residuals.insert(group[0], undo.residual);
+                // Objets recréés sous un nouvel uuid : tout ce qui reste à défaire suit, dans toutes les cibles.
+                let follow = |mu: &mut Mutation| mu.follow(&undo.renamed);
+                if !undo.renamed.is_empty() {
+                    kept.iter_mut().for_each(|(_, mu)| follow(mu));
+                    mutations.iter_mut().for_each(follow);
+                    residuals.values_mut().flatten().for_each(follow);
+                }
+                self.changesets(|m| {
+                    for (t, c) in m.iter_mut() {
+                        if !targets.iter().any(|(x, _)| x == t) {
+                            if !undo.renamed.is_empty() {
+                                c.mutations.iter_mut().for_each(follow);
+                            }
+                            continue;
+                        }
+                        let waiting =
+                            mutations.iter().enumerate().filter(|(i, _)| !done.contains(i) && owners[*i] == t);
+                        let left = residuals.iter().filter(|(i, _)| owners[**i] == t).flat_map(|(_, r)| r);
+                        c.mutations = kept.iter().filter(|(x, _)| x == t).map(|(_, mu)| mu.clone()).collect();
+                        c.mutations.extend(waiting.map(|(_, mu)| mu).chain(left).cloned());
+                        c.mutations.sort_by_key(|mu| mu.seq);
+                    }
+                });
+                if undo.retry && !undone {
+                    refused.push(group);
+                } else if undone && !refused.is_empty() {
+                    progress = true;
+                }
+            }
+            if refused.is_empty() || !progress {
+                break;
+            }
+            queue = refused;
+        }
+        // Objet créé dont OPNsense refuse la suppression : des écritures en attente d'une autre cible le citent peut-être.
+        let stuck: Vec<&Mutation> = residuals.values().flatten().collect();
+        report.warnings.extend(self.citing_note(targets, &stuck));
+        let steps: Vec<changeset::RollbackStep> = report.mutations.iter().filter_map(|m| m.rollback.clone()).collect();
+        let state = changeset::state_after_rollback(&steps, ok);
+        for (target, _) in targets {
+            if self.changesets(|m| m.get(target).is_some_and(|c| c.mutations.is_empty())) {
+                self.close_changeset(target).await;
+            } else if !refresh.is_empty() {
+                self.refresh_baselines(target, &refresh, report).await;
+            }
         }
         state
+    }
+
+    /// Objets créés par nous (parmi `created`) que citent des écritures en attente d'une **autre** cible (règle qui
+    /// utilise un alias) : OPNsense refuse de les supprimer tant qu'elles sont là. Ordre à suivre pour défaire.
+    fn citing_note(&self, targets: &[(String, usize)], created: &[&Mutation]) -> Option<String> {
+        let mut names: Vec<String> = Vec::new();
+        for m in created.iter().filter(|m| m.action == WriteAction::Create) {
+            names.extend(m.uuid.clone());
+            let name = |f: &str| m.sent.as_ref().and_then(|s| item::field(s.value(), f)).map(item::as_text);
+            names.extend(["name", "ifname"].iter().filter_map(|f| name(f)).filter(|n| !n.is_empty()));
+        }
+        let cites = |mu: &Mutation| {
+            let Some(Value::Object(sent)) = mu.sent.as_ref().map(Preimage::value) else { return false };
+            let mut leaves = Vec::new();
+            item::leaves(sent, "", &mut leaves);
+            mu.action != WriteAction::Delete
+                && leaves
+                    .iter()
+                    .any(|(_, v)| item::as_text(v).split([',', '\n']).any(|p| names.iter().any(|n| n == p.trim())))
+        };
+        let mut first: Vec<(String, String)> = self.changesets(|m| {
+            m.iter()
+                .filter(|(t, _)| !targets.iter().any(|(x, _)| x == *t))
+                .filter_map(|(t, c)| c.mutations.iter().find(|mu| cites(mu)).map(|mu| (t.clone(), mu.spec.id.clone())))
+                .collect()
+        });
+        first.sort();
+        let kind = created.first().map(|m| m.spec.id.as_str())?;
+        (!first.is_empty()).then(|| {
+            format!(
+                "des écritures en attente de {} citent un objet créé ici : OPNsense refuse de le supprimer tant qu'elles existent. Ordre à suivre : {}, puis apply(kind=\"{kind}\", rollback_pending=true)",
+                first.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(", "),
+                first
+                    .iter()
+                    .map(|(_, k)| format!("apply(kind=\"{k}\", rollback_pending=true)"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
     }
 
     /// Changeset resté ouvert après un rollback (lot en échec avec des écritures antérieures en attente, rollback
@@ -2526,21 +2731,6 @@ impl OpnsenseService {
         refresh: &[(&'static KindSpec, Option<String>, String)],
         report: &mut ApplyReport,
     ) {
-        // Les écritures restantes qui visent un objet recréé (création antérieure du MCP, modification d'avant le lot)
-        // suivent son nouvel uuid : sinon l'apply verrait la création du MCP disparue et un objet ajouté
-        // (`refused_stale` à tort) et un rollback ultérieur viserait un uuid disparu. Résidu d'un rollback partiel
-        // (`recreated`) : garde l'ancien uuid, qu'il décrit.
-        self.changesets(|m| {
-            let Some(c) = m.get_mut(target) else { return };
-            for (s, old, new) in refresh {
-                let Some(old) = old else { continue };
-                for mu in c.mutations.iter_mut().filter(|mu| {
-                    mu.spec.id == s.id && mu.recreated.is_none() && mu.uuid.as_deref() == Some(old.as_str())
-                }) {
-                    mu.uuid = Some(new.clone());
-                }
-            }
-        });
         let mut specs: Vec<&'static KindSpec> = Vec::new();
         for (s, _, _) in refresh {
             if !specs.iter().any(|x| x.id == s.id) {
@@ -2661,7 +2851,7 @@ impl OpnsenseService {
             );
             ChangesetState::Indeterminate
         } else if self.changesets(|m| m.get(&target).is_some_and(|c| !c.mutations.is_empty())) {
-            let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded, 0).await;
+            let state = self.rollback_targets(&[(target.clone(), 0)], &mut report, ChangesetState::NotLoaded).await;
             if !reconfigure {
                 state
             } else if state != ChangesetState::NotLoaded {
@@ -2930,17 +3120,25 @@ impl OpnsenseService {
         };
         let listing = self.pending_listing(std::slice::from_ref(&target));
         let (n, lines, digest) = (listing.lines.len(), listing.for_rollback(), &listing.digest);
+        let targets = [(target.clone(), 0)];
+        let pending = self.changesets(|m| m.get(&target).map(|c| c.mutations.clone())).unwrap_or_default();
+        let warnings: String = pending
+            .iter()
+            .filter_map(|mu| mu.unverified.clone())
+            .chain(self.citing_note(&targets, &pending.iter().collect::<Vec<_>>()))
+            .map(|w| format!(" ATTENTION : {w}."))
+            .collect();
         self.require_confirmation(
             confirmer,
             &format!(
-                "Défaire les {n} écriture(s) non appliquée(s) de {target} (retour de chaque objet à son état d'avant) ?{lines}\nUn objet supprimé est recréé avec un nouvel uuid. Sauvegarde de référence : {}. Empreinte : {digest}.",
+                "Défaire les {n} écriture(s) non appliquée(s) de {target} (retour de chaque objet à son état d'avant) ?{lines}\nUn objet supprimé est recréé avec un nouvel uuid. Un objet qu'un tiers a modifié depuis est laissé tel quel.{warnings} Sauvegarde de référence : {}. Empreinte : {digest}.",
                 reference.file
             ),
         )
         .await?;
         Self::ensure_not_cancelled(confirmer)?;
         let mut report = ApplyReport::default();
-        let state = self.rollback_target(&target, &mut report, ChangesetState::NotLoaded, 0).await;
+        let state = self.rollback_targets(&targets, &mut report, ChangesetState::NotLoaded).await;
         self.finish_report(Some(&reference), &mut report).await;
         Ok(ApplyOutcome {
             kind: spec.id.as_str(),

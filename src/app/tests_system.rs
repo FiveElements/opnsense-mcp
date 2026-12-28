@@ -228,10 +228,7 @@ async fn cron_update_keeps_command_and_parameters() {
     svc.update(KindId::of("cron.job"), UUID, obj(json!({"hours": "3"})), false, &Human::says(Confirmation::Approved))
         .await
         .unwrap();
-    assert_eq!(
-        api.calls().last().unwrap().body,
-        Some(json!({"job": {"hours": "3", "command": "ids.update", "parameters": ""}}))
-    );
+    assert_eq!(api.last_write().body, Some(json!({"job": {"hours": "3", "command": "ids.update", "parameters": ""}})));
 }
 
 #[tokio::test]
@@ -336,7 +333,7 @@ async fn every_settings_kind_reads_diffs_confirms_and_applies() {
         assert!(!msg.contains("n3wpass") && !msg.contains("hunter2"), "{k} : {msg}");
         assert!(out.backup.is_some() && out.next_step.contains("apply"), "{k}");
         assert_eq!(
-            api.calls().last().unwrap().body,
+            api.last_write().body,
             Some(json!({ crud.body_key.as_str(): {"general": {"enabled": "0", "password": "n3wpass"}} })),
             "{k}"
         );

@@ -282,17 +282,25 @@ async fn indeterminate_create_that_happened_is_found_by_rereading() {
     assert_eq!(svc.apply(KindId::of("kea.reservation"), &yes()).await.unwrap().report.mutations[0].uuid, Some(uuid));
 }
 
+/// Réponse perdue sans effet visible : la requête est partie, OPNsense a pu la traiter après nos relectures. Issue
+/// inconnue, suivie comme telle, jamais « nouvel essai possible » ; le rollback constate qu'il n'y a rien à défaire.
 #[tokio::test]
-async fn indeterminate_create_that_did_not_happen_is_reported_not_applied() {
+async fn lost_create_without_visible_effect_stays_unknown() {
     let (svc, api, backups) = svc(model());
     api.fail("kea/dhcpv4/add_reservation", Fault::Http(504));
     let err =
         svc.create(KindId::of("kea.reservation"), obj(json!({"hostname": "new"})), false, &yes()).await.unwrap_err();
-    assert!(matches!(err, ServiceError::NotApplied { .. }), "{err}");
-    assert!(err.to_string().contains("vérifié par relecture"), "{err}");
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+    assert!(err.to_string().contains("aucun effet visible après 4 relectures"), "{err}");
+    assert!(!err.to_string().contains("nouvel essai est possible"), "{err}");
+    assert_eq!(err.to_json()["indeterminate"], true);
     assert_eq!(hostnames(&api), vec!["nas", "tv"]);
     assert_eq!(api.posts().iter().filter(|p| p.ends_with("add_reservation")).count(), 1);
-    assert!(backups.pinned.lock().unwrap().is_empty(), "aucune écriture en attente");
+    assert_eq!(*backups.pinned.lock().unwrap(), vec!["mem-1".to_owned()], "suivie comme écriture incertaine");
+    let out = svc.rollback_pending(KindId::of("kea.reservation"), &yes()).await.unwrap();
+    assert_eq!(out.status, "not_loaded", "{:?}", out.report.mutations);
+    assert_eq!(hostnames(&api), vec!["nas", "tv"]);
+    assert!(backups.pinned.lock().unwrap().is_empty(), "rien à défaire : changeset fermé");
 }
 
 #[tokio::test]
@@ -743,16 +751,19 @@ async fn indeterminate_toggle_that_happened_is_confirmed_by_rereading_in_every_m
 }
 
 #[tokio::test]
-async fn indeterminate_toggle_that_did_not_happen_is_reported_not_applied_in_every_mode() {
+async fn lost_toggle_without_visible_effect_stays_unknown_in_every_mode() {
     for (kind, uuid, enabled, path, field, _) in toggle_cases() {
         let (svc, api, backups) = svc(toggles());
         let k = KindId::of(kind);
         let before = api.rows(k.spec())[uuid].clone();
         api.fail(&path, Fault::Interrupted);
         let err = svc.toggle(k, uuid, enabled, &yes()).await.unwrap_err();
-        assert!(matches!(err, ServiceError::NotApplied { .. }), "{kind} : {err}");
+        assert!(matches!(err, ServiceError::Indeterminate { .. }), "{kind} : {err}");
         assert_eq!(api.rows(k.spec())[uuid], before, "{kind} : {field} inchangé");
-        assert!(backups.pinned.lock().unwrap().is_empty(), "{kind} : aucune écriture en attente");
+        assert_eq!(backups.pinned.lock().unwrap().len(), 1, "{kind} : suivie comme écriture incertaine");
+        let out = svc.rollback_pending(k, &yes()).await.unwrap();
+        assert_eq!(out.status, "not_loaded", "{kind} : {:?}", out.report.mutations);
+        assert_eq!(api.rows(k.spec())[uuid][field], before[field], "{kind}");
     }
 }
 

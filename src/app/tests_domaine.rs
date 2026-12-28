@@ -102,7 +102,8 @@ async fn stored_list_order_is_shown_compared_and_restored() {
     assert_eq!(api.rows(frontend)["f1"]["linkedActions"], "a,b");
 }
 
-/// Réponse perdue d'un changement d'ordre : la relecture distingue l'ancien ordre du nouveau.
+/// Réponse perdue d'un changement d'ordre : la relecture distingue l'ancien ordre du nouveau (sinon l'écriture serait
+/// dite confirmée).
 #[tokio::test]
 async fn lost_reordering_is_verified_by_order() {
     let frontend = spec("haproxy.frontend");
@@ -112,7 +113,8 @@ async fn lost_reordering_is_verified_by_order() {
     let (svc, _) = svc(api);
     let patch = obj(json!({"linkedActions": "a,b"}));
     let err = svc.update(KindId::of("haproxy.frontend"), "f1", patch, false, &AlwaysApprove).await.unwrap_err();
-    assert!(matches!(err, ServiceError::NotApplied { .. }), "{err}");
+    assert!(matches!(err, ServiceError::Indeterminate { .. }), "{err}");
+    assert!(err.to_string().contains("aucun effet visible"), "{err}");
 }
 
 // ---------- champs reflétés d'une autre collection ----------

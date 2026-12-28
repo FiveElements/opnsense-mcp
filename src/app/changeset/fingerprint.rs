@@ -344,12 +344,16 @@ pub struct DriftItem {
     pub kind: &'static str,
     pub uuid: String,
     pub change: &'static str,
+    /// Champs changés depuis notre écriture (`own_write_overwritten`) : noms seulement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
 }
 
 /// Écarts entre la collection de départ, nos mutations, et la collection relue.
 pub fn drift(kind: &'static str, baseline: &Snapshot, current: &Snapshot, exp: &Expectations) -> Vec<DriftItem> {
     let mut out = Vec::new();
-    let mut push = |uuid: &str, change: &'static str| out.push(DriftItem { kind, uuid: uuid.to_owned(), change });
+    let mut push =
+        |uuid: &str, change: &'static str| out.push(DriftItem { kind, uuid: uuid.to_owned(), change, fields: vec![] });
     for u in &exp.created {
         if !current.rows.contains_key(u) {
             push(u, "own_create_missing");
