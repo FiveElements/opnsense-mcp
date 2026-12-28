@@ -225,7 +225,8 @@ mod tests {
                 Box::pin(async move {
                     let before = confirmer.confirm("question").await;
                     confirmer.cancelled().await;
-                    let _ = tx.send((before, confirmer.confirm("question").await));
+                    let after = confirmer.confirm("question").await;
+                    let _ = tx.send((before, after, flag.load(Ordering::SeqCst)));
                     if flag.load(Ordering::SeqCst) {
                         Err(TaskExit::Cancelled)
                     } else {
@@ -235,9 +236,10 @@ mod tests {
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             tasks.cancel_task(&task.task_id).unwrap();
-            let (before, after) = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+            let (before, after, cancelled) = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
             assert_eq!(before == Confirmation::Approved, skip);
             assert_eq!(after, Confirmation::Declined);
+            assert!(cancelled, "la tâche doit finir `cancelled`");
         }
     }
 
