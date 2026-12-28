@@ -154,6 +154,10 @@ impl FakeApi {
     pub fn paths(&self) -> Vec<String> {
         self.calls().into_iter().map(|c| format!("{} {}", c.method, c.path)).collect()
     }
+    /// Dernière écriture envoyée (une relecture de l'objet la suit).
+    pub fn last_write(&self) -> Call {
+        self.calls().into_iter().rfind(|c| c.method == "POST").expect("aucune écriture envoyée")
+    }
     fn respond(&self, method: &'static str, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
         let key = path.to_string();
         self.calls.lock().unwrap().push(Call { method, path: key.clone(), body: body.cloned() });
@@ -243,7 +247,18 @@ struct Scheduled {
     fault: Fault,
     /// La panne survient après l'effet (écriture faite, réponse perdue).
     after_effect: bool,
+    /// L'effet a lieu après ce nombre d'autres appels (requête en file chez OPNsense).
+    late: Option<usize>,
     remaining: usize,
+}
+
+struct Meanwhile {
+    path: String,
+    collection: CollectionKey,
+    /// `None` : l'objet créé par l'appel.
+    uuid: Option<String>,
+    field: String,
+    value: String,
 }
 
 #[derive(Default)]
@@ -260,6 +275,14 @@ struct Model {
     shapes: Vec<(CollectionKey, String, Shape)>,
     /// Colonnes de `search_*` recalculées à chaque lecture (latence d'une passerelle…) : (collection, colonne).
     live: Vec<(CollectionKey, String)>,
+    /// Références d'une collection à une autre : (enfant, champ, parent, par nom).
+    references: Vec<(CollectionKey, String, CollectionKey, bool)>,
+    /// Champs complétés à l'enregistrement : (collection, champ, suffixe).
+    suffixes: Vec<(CollectionKey, String, &'static str)>,
+    /// Écritures d'un tiers faites juste après l'effet du prochain appel d'un chemin.
+    meanwhile: Vec<Meanwhile>,
+    /// Requêtes à réponse perdue traitées plus tard : (appels restants avant l'effet, chemin, corps).
+    late: Vec<(usize, ApiPath, Option<Value>)>,
     /// Fichiers `/tmp/delete_*.todo` écrits : retraits faits au prochain apply.
     todos: Vec<String>,
     /// Nombre de lectures `search_*` (valeur des colonnes `live`).
@@ -370,6 +393,45 @@ impl ModelApi {
         self
     }
 
+    /// `field` de `child` porte des uuid de `parent` (`ModelRelationField`) : `add`/`set` refusés s'ils n'existent pas,
+    /// `del` du parent refusé tant qu'il est référencé (SafeDelete).
+    pub fn reference(self, child: &KindSpec, field: &str, parent: &KindSpec) -> Self {
+        let r = (child.id.clone(), field.to_owned(), parent.id.clone(), false);
+        self.model.lock().unwrap().references.push(r);
+        self
+    }
+
+    /// `field` de `child` cite `parent` par son nom (alias dans une règle) : `del` du parent refusé (« Alias in use »).
+    pub fn cited_by_name(self, child: &KindSpec, field: &str, parent: &KindSpec) -> Self {
+        let r = (child.id.clone(), field.to_owned(), parent.id.clone(), true);
+        self.model.lock().unwrap().references.push(r);
+        self
+    }
+
+    /// OPNsense complète `field` en l'enregistrant (adresse sans préfixe…).
+    pub fn normalized(self, spec: &KindSpec, field: &str, suffix: &'static str) -> Self {
+        self.model.lock().unwrap().suffixes.push((spec.id.clone(), field.to_owned(), suffix));
+        self
+    }
+
+    /// Un tiers écrit `field` juste après l'effet du prochain appel de `path`, avant toute relecture (`uuid` : `None`
+    /// pour l'objet que l'appel crée).
+    pub fn external_after(&self, path: &str, spec: &KindSpec, uuid: Option<&str>, field: &str, value: &str) {
+        self.model.lock().unwrap().meanwhile.push(Meanwhile {
+            path: path.into(),
+            collection: spec.id.clone(),
+            uuid: uuid.map(str::to_owned),
+            field: field.into(),
+            value: value.into(),
+        });
+    }
+
+    /// Réponse perdue au prochain appel du chemin ; OPNsense ne traite la requête qu'après `calls` autres appels.
+    pub fn fail_late(&self, path: &str, fault: Fault, calls: usize) {
+        let scheduled = Scheduled { path: path.into(), fault, after_effect: false, late: Some(calls), remaining: 1 };
+        self.model.lock().unwrap().faults.push(scheduled);
+    }
+
     /// Retraits planifiés pour le prochain apply (`/tmp/delete_vip_*.todo`).
     pub fn todos(&self) -> Vec<String> {
         self.model.lock().unwrap().todos.clone()
@@ -405,7 +467,13 @@ impl ModelApi {
     }
 
     fn schedule(&self, path: &str, fault: Fault, after_effect: bool, remaining: usize) {
-        self.model.lock().unwrap().faults.push(Scheduled { path: path.into(), fault, after_effect, remaining });
+        self.model.lock().unwrap().faults.push(Scheduled {
+            path: path.into(),
+            fault,
+            after_effect,
+            late: None,
+            remaining,
+        });
     }
 
     /// Modification faite par un tiers (GUI) : enregistrée avec une révision à son nom.
@@ -437,15 +505,34 @@ impl ModelApi {
         let key = path.to_string();
         self.calls.lock().unwrap().push(Call { method, path: key.clone(), body: body.cloned() });
         let mut m = self.model.lock().unwrap();
+        for (left, ..) in &mut m.late {
+            *left = left.saturating_sub(1);
+        }
+        while let Some(i) = m.late.iter().position(|(left, ..)| *left == 0) {
+            let (_, path, body) = m.late.remove(i);
+            let _ = route(&mut m, &path, body.as_ref());
+        }
         let mut after = None;
         if let Some(s) = m.faults.iter_mut().find(|s| s.path == key && s.remaining > 0) {
             s.remaining = s.remaining.saturating_sub(1);
+            if let Some(calls) = s.late {
+                let error = s.fault.error();
+                m.late.push((calls + 1, path.clone(), body.cloned()));
+                return Err(error);
+            }
             if !s.after_effect {
                 return Err(s.fault.error());
             }
             after = Some(s.fault.clone());
         }
         let value = route(&mut m, path, body)?;
+        if let Some(i) = m.meanwhile.iter().position(|w| w.path == key) {
+            let w = m.meanwhile.remove(i);
+            let uuid = w.uuid.or_else(|| value.get("uuid").and_then(Value::as_str).map(str::to_owned));
+            let c = m.collections.iter_mut().find(|c| c.id == w.collection).expect("collection déclarée");
+            let row = c.rows.get_mut(&uuid.unwrap_or_default()).expect("objet existant");
+            row.insert(w.field, json!(w.value));
+        }
         drop(m);
         if let Some(f) = after {
             return Err(f.error());
@@ -568,6 +655,8 @@ const HOST_OVERRIDE: &str = "unbound.settings.host_override";
 const HOST_ALIAS: &str = "unbound.settings.host_alias";
 const WG_CLIENT: &str = "wireguard.client.client";
 const WG_SERVER: &str = "wireguard.server.server";
+const RULE: &str = "firewall.filter.rule";
+const ALIAS: &str = "firewall.alias.item";
 const VIP: &str = "interfaces.vip_settings.item";
 const VLAN: &str = "interfaces.vlan_settings.item";
 
@@ -615,6 +704,16 @@ fn reflect(m: &Model, id: &str, uuid: &str, row: &mut Map<String, Value>, search
             // explode(',', '') = [''] : une option vide choisie
             let names = if names.is_empty() { vec![String::new()] } else { names };
             row.insert("aliases".into(), select(names.into_iter().map(|n| (n, true))));
+        }
+    }
+    // FilterController::searchRuleAction : décoration pour l'affichage, reprise de la description des alias cités.
+    if let (RULE, true, Some(aliases)) = (id, search, rows_of(m, ALIAS)) {
+        for field in ["source_net", "destination_net"] {
+            let cited = text(row, field);
+            let meta = |a: &Map<String, Value>| json!([{"value": cited, "description": a.get("description")}]);
+            if let Some(a) = aliases.values().find(|a| text(a, "name") == cited) {
+                row.insert(format!("alias_meta_{field}"), meta(a));
+            }
         }
     }
     if let (WG_CLIENT, Some(servers)) = (id, rows_of(m, WG_SERVER)) {
@@ -678,6 +777,24 @@ fn write_reflected(m: &mut Model, id: &str, uuid: &str, values: &[String]) {
         );
     }
     m.next = next;
+}
+
+/// Refus d'intégrité référentielle : objet encore cité (`del`), référence à un objet absent (`add`, `set`).
+fn broken_reference(m: &Model, id: &str, verb: &str, uuid: &str, sent: &Map<String, Value>) -> Option<Value> {
+    if verb == "del" {
+        let name = rows_of(m, id).and_then(|r| r.get(uuid)).map(|r| text(r, "name")).unwrap_or_default();
+        let cited = m.references.iter().filter(|(_, _, parent, _)| parent == id).any(|(child, field, _, by_name)| {
+            let wanted = if *by_name { name.as_str() } else { uuid };
+            rows_of(m, child).into_iter().flatten().any(|(_, r)| list(r, field).iter().any(|v| v == wanted))
+        });
+        return cited.then(|| json!({"result": "failed", "status_msg": "Item in use by other object"}));
+    }
+    let (_, field, ..) = m.references.iter().filter(|(child, _, _, by_name)| child == id && !by_name).find(
+        |(_, field, parent, _)| {
+            list(sent, field).iter().any(|v| !rows_of(m, parent).is_some_and(|rows| rows.contains_key(v)))
+        },
+    )?;
+    Some(json!({"result": "failed", "validations": { field.clone(): "Related item not found" }}))
 }
 
 /// Traitements propres à un contrôleur avant `addBase`/`setBase` : refus éventuel, champs recalculés depuis le corps.
@@ -750,8 +867,21 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
     if writes && sent.values().any(Value::is_array) {
         return Err(ApiError::Http { status: 500, message: "Internal Server Error".into() });
     }
+    if let Some(v @ ("add" | "set" | "del")) = verb.as_deref().filter(|_| !is_search)
+        && let Some(refusal) = broken_reference(m, &id, v, &uuid, &sent)
+    {
+        return Ok(refusal);
+    }
     let mut reflected = None;
     if writes {
+        for (_, field, suffix) in m.suffixes.iter().filter(|(k, ..)| *k == id) {
+            if let Some(Value::String(v)) = sent.get_mut(field)
+                && !v.is_empty()
+                && !v.ends_with(suffix)
+            {
+                v.push_str(suffix);
+            }
+        }
         if let Some(refusal) = controller_quirks(m, &id, &uuid, &mut sent) {
             return Ok(refusal);
         }
@@ -895,6 +1025,10 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
         }
     }
     if revision {
+        // delClientAction détache le pair de ses instances.
+        if id == WG_CLIENT && verb.as_deref() == Some("del") {
+            write_reflected(m, &id, &uuid, &[]);
+        }
         if let Some(values) = reflected {
             write_reflected(m, &id, &uuid, &values);
         }

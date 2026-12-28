@@ -56,31 +56,47 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   triées, champs volatils retirés au premier niveau : `current_items`, `last_updated`, `eval_match`/`eval_nomatch`,
   `in_|out_` `block|pass` `_*`, `%*`, `sort_*`, et les colonnes d'état du kind, `overrides::VOLATILE_FIELDS` : `status` ou
   `source` sont de la configuration ailleurs) et hachée en SHA-256 ; seuls les hachages sont gardés. À l'apply, la
-  collection relue doit être celle de départ modifiée par nos seules mutations (créés présents, supprimés absents, modifiés libres,
-  issues inconnues tolérées ; une ligne qui ne diffère que par un champ de `overrides::LINKED_FIELDS` est la nôtre si nous
+  collection relue doit être celle de départ modifiée par nos seules mutations (créés présents, supprimés absents, objets
+  touchés contrôlés à part, voir « Image d'un objet écrit » ; issues inconnues tolérées ; une ligne qui ne diffère que par un champ de `overrides::LINKED_FIELDS` est la nôtre si nous
   avons écrit dans le kind lié : `peers` d'une instance WireGuard après un pair) ; sinon `refused_stale` sans rien écrire ni charger, avec la liste `drift` et les empreintes.
   `apply(accept_drift=true)` charge quand même, après avoir montré la dérive à l'humain dans la confirmation. Contrôle refait
-  après l'accord (l'humain peut mettre des minutes à répondre).
+  après l'accord (l'humain peut mettre des minutes à répondre) ; une dérive acceptée ne vaut que pour les empreintes montrées.
   **Limite** : un changement GUI enregistré mais non appliqué **avant** notre première écriture fait partie de l'état de départ et
   sera chargé. Il est signalé (`warnings`, et dans la question posée à l'humain) quand la révision de départ date de moins de 24 h
   et vient d'un autre compte que celui du MCP (auteur de la révision dont la description cite le chemin de sa première écriture : une
   révision GUI intercalée n'est pas prise pour la sienne). Les révisions d'autres
   comptes postérieures à la référence sont listées à l'apply (`foreign_revisions`, dans la limite de l'historique gardé par OPNsense). Faux positif
   connu : une écriture qui change le libellé affiché dans une autre collection de la même cible (ex. CIDR d'un subnet vu
-  depuis les réservations) est vue comme une dérive.
+  depuis les réservations) est vue comme une dérive ; de même le renommage d'un alias, qu'OPNsense reporte dans les règles et
+  les alias qui le citent. Les décorations des règles et du NAT (`alias_meta_*`, `category_colors`, `prio_group`) sont exclues.
+- **Image d'un objet écrit** (`changeset::image`) : après chaque create, update ou toggle certain, l'objet est relu et
+  l'empreinte de chaque valeur enregistrée est gardée (hachages seulement ; hors champs volatils, d'état et déduits). À l'apply et
+  avant d'être défait, l'objet doit encore y correspondre : sinon dérive `own_write_overwritten` avec les champs (`fields`),
+  et rollback qui ne le restaure ni ne le supprime. Les champs de `LINKED_FIELDS` ne comptent pas si nous avons écrit dans le
+  kind lié. L'objet lu avant une nouvelle écriture est comparé à l'image précédente : une valeur d'un tiers posée entre deux de
+  nos écritures est signalée à l'apply et gardée par la restauration. Kind « settings » : champs envoyés seulement.
+  Entre le POST et la relecture, un tiers a pu écrire : une valeur ni envoyée ni d'avant est signalée (`warnings`, question
+  d'apply et de rollback) sans conclure, car OPNsense normalise et recalcule des champs. Relecture impossible : l'écriture reste
+  réussie, c'est dit, et seuls les champs envoyés sont contrôlés. **Limite** : un objet modifié par un tiers après l'ouverture
+  du changeset mais **avant** notre première écriture de cet objet n'est pas signalé (sa pre-image contient cette modification,
+  qu'un rollback garde).
 - **Pre-images et rollback** : avant chaque update/toggle/delete, l'objet brut (`get_*`, secrets compris, en mémoire
   seulement, `Debug` masqué, jamais sérialisé ni journalisé) et les valeurs envoyées ; après un create, l'uuid ; pour la
   suppression d'un objet dont le kind porte des `cascades` (ex. surcharge d'hôte Unbound → alias ; connexion IPsec → locals,
   remotes, children), les objets rattachés de chaque cascade, lus
   **avant** la question (liste illisible → suppression refusée) et relus après l'accord (changés → `concurrent_modification`).
   Si l'apply est refusé, ou sur `apply(rollback_pending=true)`, le rollback est planifié **par objet** (`changeset::plan` :
-  mutations groupées par kind et uuid, dernier objet touché d'abord) et chaque objet revient à son état d'avant notre
+  mutations groupées par kind et uuid, dernier objet touché d'abord, un objet créé comptant à sa création ; ordre commun aux
+  cibles d'un lot ; un refus, par exemple d'un objet encore référencé, est retenté tant que défaire d'autres objets avance) et chaque objet revient à son état d'avant notre
   **première** écriture (`undo_group`) : création puis suppression du même objet → rien à faire (pas de fantôme) ; update puis
   delete → recréé avec les valeurs d'avant l'update ; `del` d'un créé ; `set` de l'ancienne valeur (selects aplatis) seulement si
-  l'objet a encore nos valeurs (sinon un tiers l'a modifié : `rollback_failed` « non restauré », rien n'est écrasé) ; `add` des
-  supprimés (**nouvel uuid** : les références par uuid ailleurs ne sont pas réparées, sauf les objets rattachés au nouveau
-  parent, via `cascade.field`). Une recréation partielle (parent recréé, enfants non) laisse une mutation résiduelle avec le
-  nouvel uuid et les enfants restants : un nouveau rollback est idempotent. Le changeset est mis à jour **après chaque objet**
+  l'objet est encore tel que nous l'avons laissé (sinon un tiers l'a modifié : `rollback_failed` « non restauré » ou « non
+  supprimé », rien n'est écrasé) ; `add` des supprimés (**nouvel uuid**, reporté dans les pre-images qui restent à rejouer,
+  `Mutation::follow` ; les références d'objets que nous n'avons pas touchés ne sont pas réparées, sauf les objets rattachés au
+  nouveau parent, via `cascade.field`). Une recréation partielle (parent recréé, enfants non) laisse une mutation résiduelle avec le
+  nouvel uuid et les enfants restants ; une recréation à réponse perdue est cherchée parmi les nouveaux objets, tout de suite puis
+  au rollback suivant (`attempted`), avant d'en créer une autre : un nouveau rollback est idempotent. Objet créé que citent des
+  écritures en attente d'une autre cible (alias et règle) : rien n'est défait dans l'autre cible, l'ordre à suivre est donné. Le changeset est mis à jour **après chaque objet**
   (une interruption ne laisse jamais une écriture défaite marquée en attente). Les champs déduits d'autres objets
   (`overrides::DERIVED_FIELDS`, ex. `aliases` d'une surcharge d'hôte : l'écrire crée ou supprime les alias) ne sont jamais
   rejoués, et refusés dans un patch (`check_write`). Après un rollback complet d'un `reconfigure`
@@ -96,8 +112,6 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   `error reloading routes (…)`, `error installing…`). Seuls `ok` (toute casse) et une réponse sans `status` ni `result`
   valent succès ; un `status` vide (`Backend::configdRun` après 120 s ou configd injoignable) est une issue inconnue
   (`indeterminate`) ; le reste est un échec, rollback compris. Même lecture pour la relance après rollback.
-- **Objets écrasés** : à l'apply, un objet modifié par nous qui n'a plus ni nos valeurs ni celles d'avant est une dérive
-  `own_write_overwritten` (l'apply chargerait la valeur d'un tiers).
 - **Processus arrêté** : marqueurs `.keep` sans changeset signalés puis levés au-delà de 7 jours (voir « Durée de vie »).
 - **Tâches MCP** : l'opération d'une tâche tourne dans sa propre tâche tokio (`tasks::detached`) : l'expiration de la tâche
   MCP (TTL 10 min, `sweep_expired` de rmcp) n'interrompt jamais un apply ou un rollback entre deux écritures.
@@ -106,9 +120,9 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
   champs envoyés vs pre-image ; toggle : `enabled`, ou `disabled` pour un toggle `Inverted` ou un modèle qui ne porte que
   `disabled` ; delete : existence ; create : collection relue comparée aux uuid présents **juste avant le POST** (relecture
   fraîche), un nouvel objet n'étant adopté que si au moins un champ envoyé comparable a notre valeur — un ajout simultané d'un
-  tiers n'est jamais pris pour le nôtre, donc jamais supprimé par un rollback) avant toute autre action. Résultat : écriture confirmée (avertissement), `NotApplied`
-  (vérifié absent, nouvel essai possible) ou `Indeterminate` (enregistrée comme incertaine, prise en compte par la dérive et le
-  rollback). Aucun POST n'est retenté. `Connect` (rien n'est parti) et tout refus explicite (validations, 4xx, 500) sont des
+  tiers n'est jamais pris pour le nôtre, donc jamais supprimé par un rollback) avant toute autre action, quatre fois en 6 s au plus (`verify::settle`). Résultat : écriture confirmée (avertissement) ou
+  `Indeterminate` (enregistrée comme incertaine, prise en compte par la dérive et le rollback, qui recherche une création
+  perdue) : un effet absent n'est jamais une preuve, OPNsense pouvant traiter la requête après la dernière relecture. Aucun POST n'est retenté. `Connect` (rien n'est parti) et tout refus explicite (validations, 4xx, 500) sont des
   échecs certains.
 - **Cibles chargées** : un apply charge sa cible, et aussi la cible `firewall/filter/apply` (règles, NAT) quand il recharge pf
   (`KindSpec::reloads_filter`, voir Pare-feu) : `loaded_targets`, contrôle de dérive, liste dans la question, fermeture après
@@ -477,7 +491,7 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
 - **Lot d'écritures** (`batch`, `app/service/batch.rs`) : 1 à 50 opérations `create`/`update`/`delete`/`toggle`.
   - *Cibles* : une seule cible d'apply, ou `firewall/filter/apply` plus une cible dont l'apply recharge pf (alias, groupes…),
     puisqu'un seul apply de cette dernière charge les deux (`loaded_targets`). Tout autre mélange est refusé : un lot = un
-    apply, et le rollback reste par cible. Refusés aussi : kinds « settings » (pre-images partielles, `update` unitaire),
+    apply. Refusés aussi : kinds « settings » (pre-images partielles, `update` unitaire),
     `"<generate>"` (une clé par appel), un même objet deux fois.
   - *Préparation* (verrou d'écriture tenu) : chaque opération passe par les mêmes fonctions que l'outil unitaire
     (`prepare_create`/`prepare_patch` donc `check_write` et champs d'exécution, `fetch_writable` donc règles automatiques
@@ -489,11 +503,12 @@ du service reste générique : tout passe par `&'static KindSpec` (`crud_path`, 
     par l'empreinte salée (`content_digest`) des opérations exactes (chemin, corps envoyé, état demandé), des objets lus et
     de leurs rattachés. En MRTR, le jeton est lié à l'outil, aux arguments et à ce message : un objet modifié entre les
     deux tours change l'empreinte, l'accord ne s'ouvre plus et la question est reposée sur le nouvel état.
-  - *Exécution* dans l'ordre : chaque objet est relu et comparé à l'état montré (`concurrent_modification` sinon) ; une
+  - *Exécution* dans l'ordre : chaque objet est relu et comparé à l'état montré (`concurrent_modification` sinon ; rattachés
+    et champs liés que le lot a lui-même écrits mis à part : « alias puis son override » est accepté) ; une
     sauvegarde avant la première écriture (référence du changeset si le lot l'ouvre) ; `commit` comme les outils
     unitaires (réponse perdue vérifiée par relecture, jamais de nouvel essai).
-  - *Échec* : `rollback_target(cible, …, from)` ne défait que les mutations du lot (indices ≥ nombre de mutations en
-    attente avant le lot), cibles dans l'ordre inverse de leur dernière écriture ; les écritures antérieures restent en
+  - *Échec* : `rollback_targets([(cible, from)], …)` ne défait que les mutations du lot (indices ≥ nombre de mutations en
+    attente avant le lot), dans l'ordre inverse des écritures (`Mutation::seq`), toutes cibles confondues ; les écritures antérieures restent en
     attente (et défaisables par `rollback_pending`). Erreur `batch_failed` : rang de l'opération, code de la cause,
     validations OPNsense, `status` `partial` (lot entièrement défait) ou `partial_rollback_failed`, mutations et pas de
     rollback, sauvegarde de référence. Rien n'est appliqué : l'apply, son anti-lockout et sa confirmation restent à part.

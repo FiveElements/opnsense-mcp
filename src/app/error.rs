@@ -44,11 +44,6 @@ pub enum ServiceError {
         "{kind} {action} : réponse d'OPNsense perdue ({message}) et relecture non concluante ({detail}) : l'écriture a peut-être eu lieu. Aucun nouvel essai automatique : vérifier avec get/search"
     )]
     Indeterminate { kind: &'static str, action: &'static str, message: String, detail: String },
-    /// Réponse perdue après un POST d'écriture, mais la relecture montre que rien n'a été enregistré.
-    #[error(
-        "{kind} {action} non enregistré (vérifié par relecture après « {message} ») : aucune modification, un nouvel essai est possible"
-    )]
-    NotApplied { kind: &'static str, action: &'static str, message: String },
     /// L'application des modifications en attente (ou un lot) a échoué : état final, mutations, rollback et
     /// sauvegarde de référence (prise avant la première modification non appliquée) sont rapportés.
     #[error("échec de l'application de {kind} ({}) : {message}{}", state.as_str(), reference_hint(reference.as_deref()))]
@@ -201,7 +196,6 @@ impl ServiceError {
             ServiceError::IncompleteListing { .. } => "incomplete_listing",
             ServiceError::Stale { .. } => "refused_stale",
             ServiceError::Indeterminate { .. } => "indeterminate",
-            ServiceError::NotApplied { .. } => "not_applied",
             ServiceError::ApplyFailed { .. } => "apply_failed",
             ServiceError::BatchFailed { .. } => "batch_failed",
             ServiceError::ModuleMissing { .. } => "module_missing",
