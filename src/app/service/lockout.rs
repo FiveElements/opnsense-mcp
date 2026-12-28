@@ -3,7 +3,7 @@
 //! Lit, sans rien modifier et en parallèle : les interfaces (adresse et réseau de chacune), les groupes
 //! d'interfaces, les états pf des connexions d'administration en cours (interface d'arrivée et adresse des clients),
 //! les règles de filtrage (automatiques comprises, dans l'ordre d'évaluation de pf), les port-forwards et le NAT 1:1.
-//! Un nom d'hôte dans `OPNSENSE_URL` est résolu. Toute lecture impossible rend le contrôle incomplet (signalé).
+//! Un nom d'hôte dans `OPNSENSE_URL` est résolu (toutes ses adresses sont évaluées). Toute lecture impossible rend le contrôle incomplet (signalé).
 //!
 //! L'adresse source locale du MCP vers l'API ([`OpnsenseApi::source_address`]) restreint l'évaluation au chemin du MCP.
 //! L'état de départ (avant les écritures en attente) est reconstitué en défaisant nos mutations en attente sur les
@@ -11,7 +11,10 @@
 //! certitude ou si la configuration a changé hors du MCP (dérive, révision d'un autre compte depuis le dernier
 //! rechargement de pf connu du MCP, lue au moment du contrôle : une règle enregistrée dans la GUI sans être appliquée
 //! y est, et le rechargement la chargerait). Le refus prudent dit pourquoi et comment le lever.
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{Map, Value};
 
@@ -162,6 +165,9 @@ fn state_filter(ip: std::net::IpAddr, port: u16) -> String {
     }
 }
 
+/// Lecture manquante : états pf.
+const NO_STATES: &str = "connexions d'administration (états pf)";
+
 /// Délai de résolution du nom d'hôte de l'API.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -177,9 +183,73 @@ fn sanitize_line(s: &str) -> String {
     s.chars().map(|c| if lockout::is_invisible(c) { ' ' } else { c }).take(MAX_LINE).collect()
 }
 
+/// Adresses évaluées au plus pour un nom d'hôte.
+const MAX_ADDRESSES: usize = 4;
+
+/// Résultat d'un contrôle anti-lockout qui ne refuse pas : texte à montrer à l'humain et risques qu'il annonce, pour
+/// comparer avec le contrôle rejoué après l'accord ([`Self::ensure_not_worse`]).
+#[derive(Debug, Default)]
+pub(super) struct LockoutVerdict {
+    pub warning: String,
+    /// (type, identifiant) → (gravité : 1 possible ou contrôle incomplet, 2 certain, texte).
+    risks: BTreeMap<(String, String), (u8, String)>,
+}
+
+impl LockoutVerdict {
+    fn note(&mut self, findings: &[Finding], level: u8) {
+        for f in findings {
+            let key = (f.kind.to_owned(), f.uuid.clone());
+            let known = self.risks.get(&key).is_some_and(|(l, _)| *l >= level);
+            if !known {
+                self.risks.insert(key, (level, sanitize_line(&f.line())));
+            }
+        }
+    }
+
+    fn note_other(&mut self, what: &str, id: &str) {
+        self.risks.insert((what.to_owned(), id.to_owned()), (1, format!("{what} : {}", sanitize_line(id))));
+    }
+
+    /// Refus si `now` (contrôle rejoué après l'accord) annonce un risque absent de la question, ou plus grave :
+    /// l'accord ne le couvre pas.
+    pub fn ensure_not_worse(&self, what: &str, now: &Self) -> Result<(), ServiceError> {
+        let new: Vec<&str> = now
+            .risks
+            .iter()
+            .filter(|(k, (level, _))| self.risks.get(*k).is_none_or(|(before, _)| before < level))
+            .map(|(_, (_, line))| line.as_str())
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let more = if new.len() > MAX_LISTED {
+            format!(" ; … et {} autre(s)", new.len() - MAX_LISTED)
+        } else {
+            String::new()
+        };
+        Err(ServiceError::LockoutRefused(format!(
+            "{what} refusé : le contrôle anti-lockout rejoué après l'accord annonce un risque absent de la question (configuration modifiée entre-temps ?) : {}{more}. Rien n'a été appliqué : relancer l'opération, la nouvelle question le montrera.",
+            new.into_iter().take(MAX_LISTED).collect::<Vec<_>>().join(" ; ")
+        )))
+    }
+}
+
+/// Révisions qu'un rechargement de pf chargerait sans que le MCP les connaisse.
+struct Unloaded {
+    foreign: Vec<ConfigRevision>,
+    /// Un rechargement de pf réussi du MCP est connu.
+    reloaded: bool,
+    /// L'historique remonte jusqu'au point de comparaison. OPNsense n'en garde qu'un nombre limité (`system >
+    /// backupcount`) : les écritures du MCP lui-même peuvent en avoir chassé la révision d'un tiers.
+    complete: bool,
+}
+
 /// Ce que le contrôle a lu : cible résolue, règles, lectures manquantes.
 pub(super) struct LockoutView {
+    /// Adresse de l'API par laquelle passe le MCP, à défaut la première résolue.
     pub target: ApiTarget,
+    /// Autres adresses du nom d'hôte (double pile).
+    pub others: Vec<ApiTarget>,
     pub filter: Vec<Value>,
     pub d_nat: Vec<Value>,
     pub one_to_one: Vec<Value>,
@@ -207,33 +277,39 @@ impl OpnsenseService {
     /// Lit tout ce que l'analyse anti-lockout utilise. `None` : l'URL de l'API est inconnue (pas de contrôle).
     pub(super) async fn lockout_view(&self) -> Option<LockoutView> {
         let (host, port) = self.api.endpoint()?;
-        let mut target = ApiTarget::new(&host, port);
+        let base = ApiTarget::new(&host, port);
         let mut gaps: Vec<&'static str> = Vec::new();
         let mut notes: Vec<&'static str> = Vec::new();
-        if target.address.is_none() {
-            let name = target.host.clone();
+        let mut ips: Vec<std::net::IpAddr> = base.address.into_iter().collect();
+        if ips.is_empty() {
+            let name = base.host.clone();
             let lookup = tokio::task::spawn_blocking(move || {
                 use std::net::ToSocketAddrs;
-                (name.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.ip())
+                (name.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|a| a.map(|a| a.ip()).collect::<Vec<_>>())
+                    .unwrap_or_default()
             });
-            let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await.ok().and_then(Result::ok).flatten();
-            match resolved {
-                Some(ip) => target.address = Some(ip),
-                None => gaps.push("résolution du nom de l'API"),
+            for ip in tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await.ok().and_then(Result::ok).unwrap_or_default()
+            {
+                if !ips.contains(&ip) && ips.len() < MAX_ADDRESSES {
+                    ips.push(ip);
+                }
+            }
+            if ips.is_empty() {
+                gaps.push("résolution du nom de l'API");
             }
         }
-        let ip = target.address;
-        // Adresse source locale du MCP vers l'API (sans trafic) : restreint l'évaluation à son chemin.
-        let source = ip.and_then(|ip| self.api.source_address(ip, port));
         let info_path = ApiPath::new("interfaces", "overview", "interfaces_info");
         let (info, groups, states, filter, d_nat, one_to_one) = tokio::join!(
             self.api.get(&info_path),
             self.lockout_rows("firewall.group.item"),
             async {
-                match ip {
-                    Some(ip) => self.admin_states(ip, port).await,
-                    None => None,
+                let mut states = Vec::with_capacity(ips.len());
+                for ip in &ips {
+                    states.push(self.admin_states(*ip, port).await);
                 }
+                states
             },
             self.lockout_rows("firewall.filter.rule"),
             self.lockout_rows("firewall.d_nat.rule"),
@@ -250,43 +326,57 @@ impl OpnsenseService {
             gaps.push("groupes d'interfaces");
             vec![]
         });
-        if let Some(ip) = ip {
+        let base = ApiTarget {
+            all_groups: groups
+                .iter()
+                .filter_map(|g| g.get("ifname").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect(),
+            networks: lockout::networks_of(&interfaces),
+            devices: lockout::devices_of(&interfaces),
+            ..base
+        };
+        let arrivals = |names: Vec<String>| -> Vec<Arrival> {
+            names
+                .into_iter()
+                .map(|i| Arrival { groups: lockout::groups_of(&groups, std::slice::from_ref(&i)), interface: i })
+                .collect()
+        };
+        let mut targets: Vec<ApiTarget> = Vec::with_capacity(ips.len());
+        let mut undetermined = false;
+        for (ip, states) in ips.iter().copied().zip(states) {
+            let mut target = ApiTarget { address: Some(ip), ..base.clone() };
             target.interfaces = lockout::interfaces_with_address(&interfaces, ip);
             target.groups = lockout::groups_of(&groups, &target.interfaces);
+            // Adresse source locale du MCP vers l'API (sans trafic) : restreint l'évaluation à son chemin.
+            let source = self.api.source_address(ip, port);
             let own =
                 source.map(|s| lockout::mcp_arrival(states.as_deref(), &interfaces, ip, port, s)).unwrap_or_default();
             if let (Some(s), false) = (source, own.is_empty()) {
-                target.arrival = own
-                    .into_iter()
-                    .map(|i| Arrival { groups: lockout::groups_of(&groups, std::slice::from_ref(&i)), interface: i })
-                    .collect();
+                target.arrival = arrivals(own);
                 target.clients = vec![s];
                 target.observed = true;
             } else {
-                if source.is_some() && states.is_some() {
-                    notes.push(
-                        "chemin du MCP indéterminé : son adresse source n'a pas d'état TCP établi vers l'API sur une seule interface (adresse traduite par un NAT ?) ; toutes les interfaces d'arrivée observées sont évaluées",
-                    );
-                }
+                undetermined |= source.is_some() && states.is_some();
                 match states {
                     Some(states) => {
                         let (arrival, clients) = lockout::admin_flows(&states, &interfaces, ip, port);
-                        target.arrival = arrival
-                            .into_iter()
-                            .map(|i| Arrival {
-                                groups: lockout::groups_of(&groups, std::slice::from_ref(&i)),
-                                interface: i,
-                            })
-                            .collect();
+                        target.arrival = arrivals(arrival);
                         target.clients = clients;
                     }
-                    None => gaps.push("connexions d'administration (états pf)"),
+                    None if !gaps.contains(&NO_STATES) => gaps.push(NO_STATES),
+                    None => {}
                 }
             }
+            targets.push(target);
         }
-        target.all_groups =
-            groups.iter().filter_map(|g| g.get("ifname").and_then(Value::as_str)).map(str::to_owned).collect();
-        target.networks = lockout::networks_of(&interfaces);
+        let primary = targets.iter().position(|t| t.observed);
+        if undetermined && primary.is_none() {
+            notes.push(
+                "chemin du MCP indéterminé : son adresse source n'a pas d'état TCP établi vers l'API sur une seule interface (adresse traduite par un NAT ?) ; toutes les interfaces d'arrivée observées sont évaluées",
+            );
+        }
+        let target = if targets.is_empty() { base } else { targets.remove(primary.unwrap_or(0)) };
         let mut read = |rows: Option<Vec<Value>>, what: &'static str| {
             rows.unwrap_or_else(|| {
                 gaps.push(what);
@@ -296,14 +386,14 @@ impl OpnsenseService {
         let filter = read(filter, "règles de filtrage");
         let d_nat = read(d_nat, "port-forwards");
         let one_to_one = read(one_to_one, "NAT 1:1");
-        Some(LockoutView { target, filter, d_nat, one_to_one, gaps, notes })
+        Some(LockoutView { target, others: targets, filter, d_nat, one_to_one, gaps, notes })
     }
 
     /// Révisions de `config.xml` qu'un rechargement de pf chargerait sans que le MCP les connaisse : enregistrées par
     /// un autre compte que le sien (tout compte tant que le sien est inconnu) depuis le dernier rechargement de pf
     /// réussi du MCP, à défaut depuis [`RECENT_REVISION_SECS`]. Retient la plus récente révision lue, marquée chargée
     /// si le rechargement réussit ([`Self::mark_filter_loaded`]). `Err` : historique illisible.
-    async fn unloaded_foreign_revisions(&self) -> Result<(Vec<ConfigRevision>, bool), String> {
+    async fn unloaded_foreign_revisions(&self) -> Result<Unloaded, String> {
         let lock = |m: &std::sync::Mutex<Option<f64>>| *m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let revs =
@@ -314,11 +404,12 @@ impl OpnsenseService {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let since = loaded.unwrap_or(now - RECENT_REVISION_SECS);
         let user = self.mcp_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let complete = revs.is_empty() || revs.iter().any(|r| r.epoch().is_some_and(|t| t <= since));
         let foreign = revs
             .into_iter()
             .filter(|r| r.epoch().is_some_and(|t| t > since) && user.as_deref() != Some(r.username.as_str()))
             .collect();
-        Ok((foreign, loaded.is_some()))
+        Ok(Unloaded { foreign, reloaded: loaded.is_some(), complete })
     }
 
     /// Après un rechargement de pf réussi (apply, action ou service contrôlés) : les révisions lues par le contrôle
@@ -331,11 +422,11 @@ impl OpnsenseService {
         }
     }
 
-    /// Avertissement à ajouter à la confirmation d'un apply (ou d'une action) qui recharge pf (vide si rien n'est
-    /// suspect) ; `what` : opération nommée dans un refus (« apply de firewall.filter.rule »).
+    /// Verdict d'un apply (ou d'une action) qui recharge pf : avertissement à ajouter à la confirmation (vide si rien
+    /// n'est suspect) ; `what` : opération nommée dans un refus (« apply de firewall.filter.rule »).
     /// `Err(LockoutRefused)` si les écritures en attente couperaient **certainement** l'accès à l'API, ou si un blocage
     /// certain est trouvé alors que l'état de départ est inconnu (dérive, mutation incertaine, groupe en attente,
-    /// révision d'un autre compte non chargée par le MCP, historique illisible) : rien n'est demandé ni appliqué, le
+    /// révision d'un autre compte non chargée par le MCP, historique illisible ou incomplet) : rien n'est demandé ni appliqué, le
     /// refus dit comment le lever. Un blocage déjà présent avant elles, hors du chemin du MCP, sans révision étrangère,
     /// n'est qu'un avertissement (il est supposé chargé ; le message dit qu'il serait chargé sinon).
     pub(super) async fn lockout_guard(
@@ -343,10 +434,10 @@ impl OpnsenseService {
         what: &str,
         report: &ApplyReport,
         reload: Reload,
-    ) -> Result<String, ServiceError> {
+    ) -> Result<LockoutVerdict, ServiceError> {
         // Aucune révision lue (pas de contrôle) : rien ne sera marqué chargé par ce rechargement.
         *self.reload_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let Some(view) = self.lockout_view().await else { return Ok(String::new()) };
+        let Some(view) = self.lockout_view().await else { return Ok(LockoutVerdict::default()) };
         let revisions = self.unloaded_foreign_revisions().await;
         let target = &view.target;
         let mutations: Vec<Mutation> = self.changesets(|m| {
@@ -383,25 +474,27 @@ impl OpnsenseService {
         fn ruleset(b: &[Vec<Value>; 3]) -> Ruleset<'_> {
             Ruleset { filter: &b[0], d_nat: &b[1], one_to_one: &b[2] }
         }
-        let mut assessment = lockout::assess(target, before.as_ref().map(ruleset).as_ref(), &after);
+        let mut assessment = lockout::assess_all(target, &view.others, before.as_ref().map(ruleset).as_ref(), &after);
         // Blocage déjà présent hors du chemin du MCP : supposé chargé seulement si aucune révision d'un autre compte
         // n'a pu l'enregistrer sans l'appliquer depuis le dernier rechargement connu.
-        let mut accepted: Vec<ConfigRevision> = Vec::new();
-        let mut known_reload = false;
+        let mut history = Unloaded { foreign: Vec::new(), reloaded: false, complete: true };
         if !assessment.preexisting.is_empty() {
             let accept = matches!(reload, Reload::Apply { accept_foreign: true });
             let why = match revisions {
                 Err(e) => Some(format!(
                     "historique des révisions illisible ({e}) : modification non appliquée faite hors du MCP impossible à exclure"
                 )),
-                Ok((foreign, _)) if !foreign.is_empty() && !accept => Some(format!(
+                Ok(u) if !u.foreign.is_empty() && !accept => Some(format!(
                     "{} révision(s) d'un autre compte non chargée(s) par le MCP : {} ; une règle enregistrée sans être appliquée y serait, et ce rechargement la chargerait",
-                    foreign.len(),
-                    revisions_text(&foreign)
+                    u.foreign.len(),
+                    revisions_text(&u.foreign)
                 )),
-                Ok((foreign, loaded)) => {
-                    accepted = foreign;
-                    known_reload = loaded;
+                Ok(u) if !u.complete && !accept => Some(format!(
+                    "historique des révisions trop court pour remonter {} (OPNsense n'en garde qu'un nombre limité, les écritures du MCP comprises) : modification non appliquée faite hors du MCP impossible à exclure",
+                    if u.reloaded { "au dernier rechargement de pf fait par le MCP" } else { "à 24 h" }
+                )),
+                Ok(u) => {
+                    history = u;
                     None
                 }
             };
@@ -416,7 +509,7 @@ impl OpnsenseService {
                 };
                 unknown = Some(Unknown { why, unblock: unblock.into() });
                 before = None;
-                assessment = lockout::assess(target, None, &after);
+                assessment = lockout::assess_all(target, &view.others, None, &after);
             }
         }
         let api = sanitize(&format!("{}:{}", target.host, target.port));
@@ -438,18 +531,32 @@ impl OpnsenseService {
             )));
         }
         let possible: Vec<&Finding> = assessment.possible.iter().collect();
+        let mut verdict = LockoutVerdict::default();
+        verdict.note(&assessment.possible, 1);
+        verdict.note(&assessment.preexisting, 2);
+        for gap in &view.gaps {
+            verdict.note_other("contrôle incomplet, lecture impossible", gap);
+        }
         let mut warning = String::new();
         if !assessment.preexisting.is_empty() {
             let pre: Vec<&Finding> = assessment.preexisting.iter().collect();
-            let state = if accepted.is_empty() {
+            for r in &history.foreign {
+                verdict.note_other("révision d'un autre compte", &format!("{} ({})", r.id, r.username));
+            }
+            if !history.complete {
+                verdict.note_other("historique des révisions", "incomplet");
+            }
+            let state = if history.foreign.is_empty() && !history.complete {
+                "Historique des révisions incomplet, accepté (accept_drift) : une modification faite hors du MCP peut manquer. S'il n'est pas encore appliqué, CE RECHARGEMENT LE CHARGERA ET COUPERA CET ACCÈS.".to_owned()
+            } else if history.foreign.is_empty() {
                 format!(
                     "Aucune révision d'un autre compte depuis {} : il est supposé déjà chargé par pf ; s'il ne l'est pas (modification plus ancienne non appliquée), ce rechargement le chargera.",
-                    if known_reload { "le dernier rechargement de pf fait par le MCP" } else { "24 h" }
+                    if history.reloaded { "le dernier rechargement de pf fait par le MCP" } else { "24 h" }
                 )
             } else {
                 format!(
                     "Révision(s) d'un autre compte acceptée(s) (accept_drift) : {}. S'il n'est pas encore appliqué, CE RECHARGEMENT LE CHARGERA ET COUPERA CET ACCÈS.",
-                    revisions_text(&accepted)
+                    revisions_text(&history.foreign)
                 )
             };
             warning.push_str(&format!(
@@ -479,14 +586,35 @@ impl OpnsenseService {
         for note in &view.notes {
             warning.push_str(&format!(" Contrôle anti-lockout : {note}."));
         }
-        Ok(warning)
+        verdict.warning = warning;
+        Ok(verdict)
+    }
+
+    /// Après l'accord : la question a pu rester ouverte deux minutes, pendant lesquelles un tiers a pu enregistrer une
+    /// règle. Contrôle rejoué, refusé s'il refuse maintenant ou s'il est plus grave que celui montré (`shown`).
+    pub(super) async fn lockout_recheck(
+        &self,
+        what: &str,
+        report: &ApplyReport,
+        reload: Reload,
+        shown: &LockoutVerdict,
+    ) -> Result<(), ServiceError> {
+        let now = self.lockout_guard(what, report, reload).await?;
+        shown.ensure_not_worse(what, &now)
     }
 
     /// `alias_util` (effet immédiat sur la table pf) : règles qui citent l'alias et portent sur le trafic
-    /// d'administration. Renvoie le texte à montrer (vide si aucune) et si l'accès à l'API en dépend.
-    pub(super) async fn alias_lockout(&self, alias: &str) -> (String, bool) {
-        let Some(view) = self.lockout_view().await else { return (String::new(), false) };
-        let found = lockout::alias_findings(&view.target, &view.filter, alias);
+    /// d'administration. Renvoie le verdict à montrer (vide si aucune) et si l'accès à l'API en dépend.
+    pub(super) async fn alias_lockout(&self, alias: &str) -> (LockoutVerdict, bool) {
+        let Some(view) = self.lockout_view().await else { return (LockoutVerdict::default(), false) };
+        let mut found = lockout::alias_findings(&view.target, &view.filter, alias);
+        for f in view.others.iter().flat_map(|t| lockout::alias_findings(t, &view.filter, alias)) {
+            if !found.iter().any(|o| o.uuid == f.uuid) {
+                found.push(f);
+            }
+        }
+        let mut verdict = LockoutVerdict::default();
+        verdict.note(&found, 1);
         let mut text = String::new();
         if !found.is_empty() {
             let refs: Vec<&Finding> = found.iter().collect();
@@ -497,9 +625,11 @@ impl OpnsenseService {
             ));
         }
         if view.gaps.contains(&"règles de filtrage") {
+            verdict.note_other("contrôle incomplet, lecture impossible", "règles de filtrage");
             text.push_str(" Contrôle anti-lockout incomplet (règles de filtrage illisibles).");
         }
-        (text, !found.is_empty())
+        verdict.warning = text;
+        (verdict, !found.is_empty())
     }
 }
 
@@ -582,6 +712,7 @@ mod tests {
         assert!(why.contains("firewall.filter.rule gone") && why.contains("incertaine"), "{why}");
         let view = LockoutView {
             target: ApiTarget::default(),
+            others: vec![],
             filter: rows,
             d_nat: vec![],
             one_to_one: vec![],

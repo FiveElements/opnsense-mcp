@@ -1036,6 +1036,120 @@ async fn pending_group_write_makes_the_start_state_unknown() {
     assert!(human.asked().is_empty() && !api.posts().iter().any(|p| p == "firewall/group/reconfigure"));
 }
 
+/// Un tiers enregistre `rows` comme règles de filtrage pendant que l'humain lit la question.
+struct SavesRule {
+    api: Arc<FakeApi>,
+    rows: Value,
+}
+
+#[async_trait]
+impl Confirmer for SavesRule {
+    async fn confirm(&self, _message: &str) -> Confirmation {
+        self.api.set("firewall/filter/search_rule", self.rows.clone());
+        Confirmation::Approved
+    }
+}
+
+/// Contrôle anti-lockout rejoué après l'accord (apply, action, service_control) : règle bloquante enregistrée dans la GUI
+/// pendant la question → refus, rien n'est rechargé ; risque seulement possible mais absent de la question → refus aussi.
+#[tokio::test]
+async fn lockout_check_is_replayed_after_the_approval() {
+    let with = |rule: Value| {
+        let rows = json!([rule,
+            {"uuid": "allow-lan", "enabled": "1", "action": "pass", "quick": "1", "interface": "lan", "direction": "in",
+                "ipprotocol": "inet", "source_net": "any", "destination_net": "any", "sequence": "1000"},
+            {"uuid": "auto-deny", "is_automatic": true, "action": "block", "quick": "0", "interface": "",
+                "direction": "in"}]);
+        json!({"rows": rows, "total": 3})
+    };
+    for (destination, expected) in [("(self)", "couperait l'accès"), ("ADMIN_HOSTS", "absent de la question")] {
+        let api = lockout_api(vec![], vec![])
+            .on("tor/service/restart", json!({"response": "OK"}))
+            .on("core/service/restart/wireguard", json!({"response": "OK"}));
+        let (svc, api, backups) = service(api);
+        let human = SavesRule { api: api.clone(), rows: with(block_admin("lan", destination)) };
+        let harmless = with(block_admin("wan", "(self)"));
+        for step in ["apply", "action", "service_control"] {
+            api.set("firewall/filter/search_rule", harmless.clone());
+            let err = match step {
+                "apply" => svc.apply(KindId::of("firewall.alias"), &human).await.unwrap_err(),
+                "action" => svc.action("tor/service/restart", None, false, &human).await.unwrap_err(),
+                _ => svc.service_control("wireguard", None, ServiceAction::Restart, &human).await.unwrap_err(),
+            };
+            assert!(matches!(err, ServiceError::LockoutRefused(_)), "{step} : {err}");
+            assert!(err.to_string().contains(expected) && err.to_string().contains(UUID), "{step} : {err}");
+        }
+        let reloads = ["alias/reconfigure", "tor/service", "core/service/restart"];
+        assert!(!api.paths().iter().any(|p| reloads.iter().any(|r| p.contains(r))), "{:?}", api.paths());
+        assert!(backups.stored.lock().unwrap().is_empty());
+        // règle sans effet sur l'accès enregistrée pendant la question : l'accord tient
+        api.set("firewall/filter/search_rule", harmless.clone());
+        let human = SavesRule { api: api.clone(), rows: harmless };
+        assert_eq!(svc.apply(KindId::of("firewall.alias"), &human).await.unwrap().status, "applied");
+    }
+}
+
+/// Historique des révisions qui ne remonte pas jusqu'au point de comparaison : les écritures du MCP ont pu en chasser une
+/// révision GUI non appliquée. Blocage pré-existant : refus prudent, que accept_drift lève en le disant.
+#[tokio::test]
+async fn a_truncated_revision_history_is_not_proof_of_no_foreign_change() {
+    let (svc, api) = wireguard_model();
+    let k = KindId::of("firewall.rule");
+    api.external_revision("root@192.0.2.10", "/api/firewall/filter/set_rule made changes");
+    for _ in 0..6 {
+        svc.create(k, lan_pass(), false, &yes()).await.unwrap();
+    }
+    let human = yes();
+    let err = svc.apply(k, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::LockoutRefused(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("trop court") && text.contains("accept_drift=true"), "{text}");
+    assert!(human.asked().is_empty());
+    let opts = ApplyOptions { accept_drift: true, ..Default::default() };
+    svc.apply_with(k, opts, &human, &NoProgress).await.unwrap();
+    let asked = &human.asked()[0];
+    assert!(asked.contains("incomplet, accepté") && !asked.contains("Aucune révision d'un autre compte"), "{asked}");
+}
+
+/// Un update qui change `enabled`/`disabled` suit les règles de toggle, seul ou dans un lot ; un update ordinaire d'une
+/// règle de filtrage reste sans question.
+#[tokio::test]
+async fn an_update_of_the_enabled_state_is_confirmed_like_a_toggle() {
+    let (rule, host) = (KindId::of("firewall.rule"), KindId::of("unbound.host_override"));
+    let model = || {
+        let api = ModelApi::new()
+            .collection(rule.spec())
+            .collection(host.spec())
+            .row(rule.spec(), "on", json!({"enabled": "1", "action": "pass", "description": "a"}))
+            .row(rule.spec(), "off", json!({"enabled": "0", "action": "pass", "description": "b"}))
+            .row(host.spec(), "on", json!({"enabled": "1", "hostname": "a"}))
+            .row(host.spec(), "off", json!({"enabled": "0", "hostname": "b"}));
+        let p = ServicePolicy { allow_writes: true, redact_pubkeys: false };
+        OpnsenseService::new(Arc::new(api), Arc::new(MemoryBackupStore::default()), p)
+    };
+    // (type, objet, patch, question attendue)
+    let cases = [
+        (rule, "on", json!({"enabled": "0"}), true),
+        (rule, "off", json!({"enabled": true}), true),
+        (rule, "on", json!({"description": "x", "enabled": "1"}), false),
+        (rule, "on", json!({"source_net": "any"}), false),
+        (host, "on", json!({"enabled": "0", "hostname": "x"}), true),
+        (host, "off", json!({"enabled": "1"}), false),
+    ];
+    for (kind, uuid, patch, expected) in cases {
+        let human = yes();
+        model().update(kind, uuid, obj(patch.clone()), false, &human).await.unwrap();
+        assert_eq!(human.asked().len(), usize::from(expected), "{kind} {uuid} {patch}");
+        if expected {
+            assert!(human.asked()[0].contains("activé"), "{}", human.asked()[0]);
+        }
+        let human = yes();
+        let op = json!({"op": "update", "kind": kind.id(), "uuid": uuid, "item": patch.clone()});
+        model().batch(vec![serde_json::from_value(op).unwrap()], false, &human).await.unwrap();
+        assert_eq!(human.asked().len(), usize::from(expected), "lot : {kind} {uuid} {patch}");
+    }
+}
+
 /// M4 (architecture) : suppression de règle à l'issue incertaine : le refus prudent cite la suppression et dit
 /// comment débloquer (vérifier, puis rollback_pending).
 #[tokio::test]

@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    FILTER_TARGET, OpnsenseService, WriteAction, WriteOp, cascade_value, changes_line, content_digest, critical_module,
-    crud_path, enabled_state, keygen_request, module_missing, sanitize, toggle_verb,
+    FILTER_TARGET, OpnsenseService, WriteAction, WriteOp, cascade_value, content_digest, create_confirmed,
+    critical_module, crud_path, enabled_state, keygen_request, loaded_changes, module_missing, sanitize, state_label,
+    toggle_confirmed, toggle_verb, update_confirmed,
 };
 use crate::{
     app::{ApplyReport, ChangesetState, Confirmer, NoProgress, ProgressSink, ServiceError, progress::Steps},
@@ -182,7 +183,7 @@ pub(super) fn stored(v: &Value) -> Value {
 
 /// Changements montrés en entier (aucune limite de champs ni de longueur : la taille de la question est bornée à
 /// part) ; valeurs déjà masquées par le diff.
-fn full_changes(changes: &[FieldChange]) -> String {
+pub(super) fn full_changes(changes: &[FieldChange]) -> String {
     let q = |s: &str| format!("«{}»", text::for_human(s, usize::MAX));
     changes
         .iter()
@@ -279,7 +280,7 @@ impl OpnsenseService {
             }
         }
         // Verrou avant les lectures : l'état lu (diff, pre-images, cascades) est celui qui sera écrit.
-        let _guard = if dry_run { None } else { Some(self.lock_writes().await?) };
+        let _guard = if dry_run { None } else { Some(self.lock_writes(confirmer).await?) };
         let mut prepared = Vec::with_capacity(ops.len());
         for (i, op) in ops.iter().enumerate() {
             prepared.push(self.prepare_batch_op(i + 1, op).await?);
@@ -317,6 +318,7 @@ impl OpnsenseService {
             self.require_confirmation(confirmer, &message).await?;
             fingerprint = Some(digest);
         }
+        Self::ensure_not_cancelled(confirmer)?;
         // Écritures déjà en attente par cible : un échec ne défait que celles du lot.
         let from: HashMap<String, usize> = targets
             .iter()
@@ -459,7 +461,7 @@ impl OpnsenseService {
                 let (w, changes, ignored) = Self::prepare_create(spec, need_item()?, &self.redactor)?;
                 no_generate(&w.sent)?;
                 let line = format!("créer {} : {}.{}", spec.id, full_changes(&changes), spec.exec_notice(&w.sent));
-                let confirm = spec.critical_writes || critical_module(spec);
+                let confirm = create_confirmed(spec);
                 Ok(Prepared { changes, ignored, line, confirm, ..base(Some(w), None) })
             }
             BatchVerb::Update => {
@@ -474,6 +476,7 @@ impl OpnsenseService {
                 let changes = self.diff(spec, &current, &patch);
                 let summary = self.summary(spec, &current);
                 let head = format!("modifier {} {} ({summary})", spec.id, sanitize(&uuid));
+                let confirm = update_confirmed(spec, &changes);
                 let mut w = None;
                 let mut note = None;
                 let line = if changes.is_empty() {
@@ -482,7 +485,7 @@ impl OpnsenseService {
                 } else {
                     let notice = spec.exec_notice(&patch);
                     let mut prepared = Self::prepare_update(op.kind, &uuid, patch, &current)?;
-                    prepared.shown = format!("modifier {} {} : {}", spec.id, sanitize(&uuid), changes_line(&changes));
+                    prepared.shown = format!("modifier {} {} : {}", spec.id, sanitize(&uuid), loaded_changes(&changes));
                     w = Some(prepared);
                     format!("{head} : {}.{notice}", full_changes(&changes))
                 };
@@ -492,7 +495,7 @@ impl OpnsenseService {
                     changes,
                     ignored,
                     line,
-                    confirm: spec.critical_writes,
+                    confirm,
                     note,
                     ..base(w, Some(uuid))
                 })
@@ -574,11 +577,6 @@ impl OpnsenseService {
                 let current = self.fetch_writable(spec, &uuid).await.map_err(|e| module_missing(spec, e))?;
                 let before = enabled_state(spec, &current);
                 let needed = Self::flip_needed(spec, &current, op.enabled)?;
-                let state = |s: Option<bool>| match s {
-                    Some(true) => "activé",
-                    Some(false) => "désactivé",
-                    None => "inconnu",
-                };
                 let summary = self.summary(spec, &current);
                 let verb = toggle_verb(op.enabled).to_lowercase();
                 let unchanged = !needed || matches!((op.enabled, before), (Some(want), Some(now)) if want == now);
@@ -587,13 +585,13 @@ impl OpnsenseService {
                         verb: BatchVerb::Toggle,
                         current: Some(current),
                         line: format!("{verb} {} {} ({summary})", spec.id, sanitize(&uuid)),
-                        note: Some(format!("aucun changement : déjà {}", state(before.or(op.enabled)))),
+                        note: Some(format!("aucun changement : déjà {}", state_label(before.or(op.enabled)))),
                         ..base(None, Some(uuid))
                     });
                 }
                 let path = Self::toggle_path(spec, &uuid, op.enabled)?;
                 let after = op.enabled.or(before.map(|b| !b));
-                let change = format!("{} → {}", state(before), state(after));
+                let change = format!("{} → {}", state_label(before), state_label(after));
                 let line = format!("{verb} {} {} ({summary}) : {change}", spec.id, sanitize(&uuid));
                 let w = WriteOp {
                     spec,
@@ -611,7 +609,7 @@ impl OpnsenseService {
                     verb: BatchVerb::Toggle,
                     current: Some(current),
                     line,
-                    confirm: spec.critical_writes || critical_module(spec) || after != Some(true),
+                    confirm: toggle_confirmed(spec, after),
                     ..base(Some(w), Some(uuid))
                 })
             }

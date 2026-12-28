@@ -14,7 +14,8 @@ pub const MAX_DIFF_LINES: usize = 400;
 /// Longueur maximale d'une ligne de diff renvoyée.
 const MAX_LINE_CHARS: usize = 300;
 
-/// Révisions connues d'OPNsense, plus récentes en premier (OPNsense 26.7 en renvoie 5).
+/// Révisions connues d'OPNsense, plus récentes en premier. Historique borné : OPNsense renvoie les fichiers de
+/// `/conf/backup`, dont il ne garde que `system > backupcount`.
 pub async fn fetch_revisions(api: &dyn OpnsenseApi) -> Result<Vec<ConfigRevision>, ApiError> {
     let resp = api.get(&ApiPath::new("core", "backup", "backups").arg("this")?).await?;
     let items = resp.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -38,6 +39,22 @@ pub async fn fetch_revisions(api: &dyn OpnsenseApi) -> Result<Vec<ConfigRevision
         .collect();
     revs.sort_by(|a, b| b.epoch().unwrap_or_default().total_cmp(&a.epoch().unwrap_or_default()));
     Ok(revs)
+}
+
+/// Compte auteur de la révision créée par l'écriture `path` envoyée après la révision `start` : OPNsense décrit chaque
+/// révision par l'URI de la requête (`Core/Config.php`, « /api/<chemin> made changes », suite traduite). `None` si
+/// aucune ne correspond, ou si plusieurs comptes ont appelé le même endpoint (la GUI utilise la même API) : mieux vaut
+/// un compte inconnu qu'un tiers pris pour le MCP.
+pub fn author_of<'a>(revs: &'a [ConfigRevision], start: &ConfigRevision, path: &str) -> Option<&'a str> {
+    let since = start.epoch()?;
+    let uri = format!("/api/{path}");
+    let mut authors = revs
+        .iter()
+        .filter(|r| r.id != start.id && r.epoch().is_some_and(|t| t > since))
+        .filter(|r| r.description.split_whitespace().any(|w| w.trim_end_matches('/').ends_with(&uri)))
+        .map(|r| r.username.as_str());
+    let first = authors.next().filter(|u| !u.is_empty())?;
+    authors.all(|u| u == first).then_some(first)
 }
 
 fn clean(s: &str, max: usize) -> String {
@@ -104,6 +121,29 @@ pub fn redact_diff_lines<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compte du MCP : auteur de la révision qui cite notre écriture, jamais celui d'une révision intercalée ; endpoint
+    /// appelé par deux comptes : inconnu.
+    #[test]
+    fn author_is_read_from_the_revision_of_our_write() {
+        let rev = |n: u32, user: &str, description: &str| ConfigRevision {
+            id: format!("config-{n}.xml"),
+            time: n.to_string(),
+            time_iso: String::new(),
+            username: user.into(),
+            description: description.into(),
+        };
+        let start = rev(1, "root@gui", "/api/kea/dhcpv4/add_reservation made changes");
+        let ours = rev(2, "mcp@host", "/api/kea/dhcpv4/add_reservation made changes");
+        let gui = rev(3, "root@gui", "/firewall_rules.php made changes");
+        let path = "kea/dhcpv4/add_reservation";
+        let revs = [gui.clone(), ours.clone(), start.clone()];
+        assert_eq!(author_of(&revs, &start, path), Some("mcp@host"));
+        assert_eq!(author_of(&[gui, start.clone()], &start, path), None);
+        let same = rev(4, "root@gui", "/api/kea/dhcpv4/add_reservation made changes");
+        assert_eq!(author_of(&[same, ours, start.clone()], &start, path), None);
+        assert_eq!(author_of(&revs, &start, "kea/dhcpv4/add_res"), None);
+    }
 
     #[test]
     fn secret_tags_are_masked_line_by_line() {

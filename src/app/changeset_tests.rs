@@ -9,7 +9,10 @@ use super::*;
 use crate::{
     backup::memory::MemoryBackupStore,
     domain::kinds::{CrudVerb, KindId, KindSpec},
-    opnsense::fake::{Fault, MCP_USER, ModelApi},
+    opnsense::{
+        ApiError, ApiPath,
+        fake::{Fault, MCP_USER, ModelApi},
+    },
 };
 
 const GUI_USER: &str = "root@10.0.0.9";
@@ -918,6 +921,243 @@ async fn toggle_rechecks_the_object_after_the_question() {
     assert_eq!(api.rows(rule.spec())["f1"]["enabled"], "1", "rien n'est basculé");
     assert!(!api.posts().iter().any(|p| p.contains("toggle")));
     assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+// ---------- question d'apply complète, annulation, avertissement d'orphelins, compte du MCP ----------
+
+fn declines() -> Recorder {
+    Recorder { answer: Confirmation::Declined, asked: Mutex::new(vec![]) }
+}
+
+/// Un update ordinaire de règle n'est montré qu'à l'apply : aucune écriture n'y est omise, quel que soit le nombre de
+/// celles qui la précèdent, et ses valeurs y figurent en entier.
+#[tokio::test]
+async fn apply_question_never_omits_a_pending_write() {
+    let rule = KindId::of("firewall.rule");
+    let api = model()
+        .collection(rule.spec())
+        .row(rule.spec(), "f1", json!({"enabled": "1", "action": "pass", "description": "ssh", "source_net": "lan"}))
+        .on("firewall/filter/apply", json!({"status": "OK"}));
+    let (svc, _, _) = svc(api);
+    let no = declines();
+    for i in 0..20 {
+        svc.update(rule, "f1", obj(json!({"description": format!("note {i}")})), false, &no).await.unwrap();
+    }
+    let wide = format!("{}any", "192.0.2.1,".repeat(30));
+    svc.update(rule, "f1", obj(json!({"source_net": wide})), false, &no).await.unwrap();
+    assert!(no.asked.lock().unwrap().is_empty(), "update ordinaire : pas de question (choix assumé)");
+    let _ = svc.apply(rule, &no).await;
+    let q = no.asked.lock().unwrap()[0].clone();
+    assert!(q.contains("21 écriture(s) chargée(s)") && q.contains("«note 0»") && q.contains("«note 19»"), "{q}");
+    assert!(q.contains("\n21. ") && q.contains(&format!("source_net : «lan» → «{wide}»")), "{q}");
+    assert!(!q.contains("autre(s)"), "{q}");
+}
+
+/// Au-delà de la taille maximale : refus sans question, qui dit comment s'en sortir ; le rollback, lui, passe toujours.
+#[tokio::test]
+async fn an_apply_too_long_to_be_shown_is_refused_with_a_way_out() {
+    let k = KindId::of("kea.reservation");
+    let (svc, api, _) = svc(model());
+    for c in ["a", "b"] {
+        svc.update(k, "r2", obj(json!({"description": c.repeat(30_000)})), false, &yes()).await.unwrap();
+    }
+    let human = yes();
+    let err = svc.apply(k, &human).await.unwrap_err();
+    assert!(matches!(err, ServiceError::InvalidInput(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("apply(kind=\"kea.dhcpv4.reservation\", rollback_pending=true)"), "{text}");
+    assert!(text.contains("lots plus petits"), "{text}");
+    assert!(human.asked.lock().unwrap().is_empty() && !api.posts().iter().any(|p| p.contains("reconfigure")));
+    svc.rollback_pending(k, &human).await.unwrap();
+    let q = human.asked.lock().unwrap()[0].clone();
+    assert!(q.contains("Valeurs non montrées") && q.contains("2. update kea.dhcpv4.reservation r2"), "{}", q.len());
+    assert_eq!(api.rows(res())["r2"]["description"], "old");
+    assert_eq!(svc.apply(k, &human).await.unwrap().status, "applied");
+}
+
+/// Longue liste (alias) : ajouts et retraits montrés sans recopier toutes les entrées, donc sans refus.
+#[tokio::test]
+async fn a_long_list_is_shown_by_its_additions_and_removals() {
+    let alias = KindId::of("firewall.alias");
+    let entries: Vec<String> = (0..6000).map(|i| format!("10.0.{}.{}", i / 250, i % 250)).collect();
+    let row = json!({"enabled": "1", "name": "BLOCKED", "type": "host", "content": entries.join("\n")});
+    let (svc, _, _) = svc(model().collection(alias.spec()).row(alias.spec(), "a1", row));
+    let mut next = entries[1..].to_vec();
+    next.push("203.0.113.9".into());
+    svc.update(alias, "a1", obj(json!({"content": next.join("\n")})), false, &yes()).await.unwrap();
+    let no = declines();
+    let err = svc.apply(alias, &no).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Declined), "{err}");
+    let q = no.asked.lock().unwrap()[0].clone();
+    assert!(
+        q.contains("content : liste de 6000 → 6000 entrées, ajoutées : «203.0.113.9», retirées : «10.0.0.0»"),
+        "{}",
+        q.chars().take(2000).collect::<String>()
+    );
+}
+
+/// Requête annulée pendant l'attente du verrou : l'attente s'arrête aussitôt et rien n'est écrit, même pour une écriture
+/// qui ne demande aucune confirmation.
+#[tokio::test(start_paused = true)]
+async fn cancelling_while_waiting_for_the_lock_writes_nothing() {
+    struct Slow;
+    #[async_trait]
+    impl Confirmer for Slow {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Confirmation::Declined
+        }
+    }
+    /// Annulée 300 ms après sa création.
+    struct CancelledSoon(tokio::time::Instant);
+    #[async_trait]
+    impl Confirmer for CancelledSoon {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            Confirmation::Approved
+        }
+        fn is_cancelled(&self) -> bool {
+            self.0.elapsed() >= std::time::Duration::from_millis(300)
+        }
+    }
+    let (svc, api, backups) = svc(model());
+    let svc = Arc::new(svc);
+    let holder = {
+        let svc = svc.clone();
+        tokio::spawn(async move { svc.delete(KindId::of("kea.reservation"), "r1", &Slow).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let start = tokio::time::Instant::now();
+    let patch = obj(json!({"description": "annulée"}));
+    let err = svc
+        .update(KindId::of("kea.reservation"), "r2", patch, false, &CancelledSoon(start))
+        .await
+        .expect_err("écriture annulée");
+    assert!(matches!(err, ServiceError::Cancelled), "{err}");
+    assert!(start.elapsed() < std::time::Duration::from_millis(900), "attente interrompue");
+    assert!(!holder.is_finished(), "le verrou est encore tenu");
+    let _ = holder.await.unwrap();
+    assert_eq!(api.rows(res())["r2"]["description"], "old");
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+/// Annulation reçue pendant les lectures qui précèdent l'écriture (verrou déjà obtenu) : revérifiée avant la
+/// sauvegarde.
+#[tokio::test]
+async fn cancellation_is_checked_again_before_the_first_effect() {
+    /// Annulée dès qu'OPNsense a été appelé.
+    struct AfterFirstRead(Arc<ModelApi>);
+    #[async_trait]
+    impl Confirmer for AfterFirstRead {
+        async fn confirm(&self, _message: &str) -> Confirmation {
+            Confirmation::Approved
+        }
+        fn is_cancelled(&self) -> bool {
+            !self.0.calls().is_empty()
+        }
+    }
+    let k = KindId::of("kea.reservation");
+    let patch = || obj(json!({"description": "annulée"}));
+    let (svc1, api, backups) = svc(model());
+    let err = svc1.update(k, "r2", patch(), false, &AfterFirstRead(api.clone())).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Cancelled), "{err}");
+    assert!(backups.stored.lock().unwrap().is_empty());
+    let (svc2, api, backups) = svc(model());
+    let op = serde_json::from_value(json!({"op": "update", "kind": "kea.reservation", "uuid": "r2", "item": patch()}));
+    let err = svc2.batch(vec![op.unwrap()], false, &AfterFirstRead(api.clone())).await.unwrap_err();
+    assert!(matches!(err, ServiceError::Cancelled), "{err}");
+    assert_eq!(api.rows(res())["r2"]["description"], "old");
+    assert!(backups.stored.lock().unwrap().is_empty());
+}
+
+/// L'avertissement d'écritures d'un processus précédent fait partie de la question : il y reste d'un apply à l'autre
+/// (les deux tours MRTR posent la même), jusqu'au premier apply réussi.
+#[tokio::test]
+async fn orphan_warning_stays_until_an_apply_succeeds() {
+    let api = Arc::new(model());
+    let backups = Arc::new(MemoryBackupStore::default());
+    let p = ServicePolicy { allow_writes: true, redact_pubkeys: false };
+    let k = KindId::of("kea.reservation");
+    OpnsenseService::new(api.clone(), backups.clone(), p)
+        .create(k, obj(json!({"hostname": "agent"})), false, &yes())
+        .await
+        .unwrap();
+    let svc = OpnsenseService::new(api.clone(), backups.clone(), p);
+    let first = Recorder { answer: Confirmation::Deferred, asked: Mutex::new(vec![]) };
+    let _ = svc.apply(k, &first).await;
+    let second = yes();
+    svc.apply(k, &second).await.unwrap();
+    let (first, second) = (first.asked.lock().unwrap()[0].clone(), second.asked.lock().unwrap()[0].clone());
+    assert!(first.contains("processus précédent"), "{first}");
+    assert_eq!(first, second, "même question aux deux tours");
+    let third = yes();
+    svc.apply(k, &third).await.unwrap();
+    assert!(!third.asked.lock().unwrap()[0].contains("processus précédent"));
+}
+
+/// Toggle et update confirmés : la question est liée à l'objet exact, y compris les champs que son résumé ne montre pas
+/// (un accord MRTR ne vaut plus si l'objet change entre les deux tours).
+#[tokio::test]
+async fn toggle_and_update_questions_bind_the_whole_object() {
+    let rule = KindId::of("firewall.rule");
+    let subnet = KindId::of("kea.subnet");
+    let api = model()
+        .collection(rule.spec())
+        .row(rule.spec(), "f1", json!({"enabled": "0", "action": "pass", "description": "admin", "source_net": "lan"}))
+        .row(
+            subnet.spec(),
+            "s1",
+            json!({"subnet": "10.0.3.0/24", "description": "lan", "pools": "10.0.3.10-10.0.3.20"}),
+        );
+    let (svc, api, _) = svc(api);
+    let no = declines();
+    let ask = async || {
+        let _ = svc.toggle(rule, "f1", Some(true), &no).await;
+        let _ = svc.update(subnet, "s1", obj(json!({"description": "salon"})), false, &no).await;
+    };
+    ask().await;
+    ask().await;
+    api.external_set(rule.spec(), "f1", "source_net", "any", GUI_USER);
+    api.external_set(subnet.spec(), "s1", "pools", "10.0.3.1-10.0.3.254", GUI_USER);
+    ask().await;
+    let asked = no.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 6);
+    assert_eq!(asked[..2], asked[2..4], "objet inchangé : même question");
+    assert_ne!(asked[0], asked[4], "toggle");
+    assert_ne!(asked[1], asked[5], "update");
+}
+
+/// Compte du MCP appris de la révision de sa propre écriture, pas d'une révision GUI enregistrée juste après.
+#[tokio::test]
+async fn an_interleaved_gui_revision_is_not_taken_for_the_mcp_account() {
+    /// Un administrateur enregistre dans la GUI juste après chaque écriture du MCP.
+    struct Interleaved(ModelApi);
+    #[async_trait]
+    impl crate::opnsense::OpnsenseApi for Interleaved {
+        async fn get(&self, path: &ApiPath) -> Result<Value, ApiError> {
+            self.0.get(path).await
+        }
+        async fn post(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+            let out = self.0.post(path, body).await;
+            self.0.external_revision(GUI_USER, "/firewall_rules.php made changes");
+            out
+        }
+        async fn post_read(&self, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
+            self.0.post_read(path, body).await
+        }
+        async fn download(&self, path: &ApiPath) -> Result<Vec<u8>, ApiError> {
+            self.0.download(path).await
+        }
+    }
+    let api = model();
+    api.external_revision(GUI_USER, "/firewall_rules.php made changes");
+    let p = ServicePolicy { allow_writes: true, redact_pubkeys: false };
+    let svc = OpnsenseService::new(Arc::new(Interleaved(api)), Arc::new(MemoryBackupStore::default()), p);
+    let k = KindId::of("kea.reservation");
+    let out = svc.update(k, "r1", obj(json!({"description": "salon"})), false, &yes()).await.unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains(GUI_USER)), "révision de départ étrangère : {:?}", out.warnings);
+    let applied = svc.apply(k, &yes()).await.unwrap();
+    assert!(applied.report.foreign_revisions.iter().all(|r| r.username == GUI_USER));
+    assert!(!applied.report.foreign_revisions.is_empty(), "révisions GUI signalées comme étrangères");
 }
 
 // ---------- secrets en écriture seule, types sans apply ----------
