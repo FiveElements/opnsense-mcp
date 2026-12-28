@@ -181,6 +181,130 @@ pub const WRITE_ONLY_FIELDS: &[WriteOnlyField] = &[
     WriteOnlyField { kind: "dyndns.accounts.item", field: "password", required: false },
 ];
 
+/// Champ déduit par OPNsense d'autres objets, présent dans la lecture d'un kind mais jamais écrit par lui : refusé à
+/// l'écriture (`KindSpec::check_write`) et retiré des corps rejoués par un rollback.
+#[derive(Debug, Clone, Copy)]
+pub struct DerivedField {
+    pub kind: &'static str,
+    pub field: &'static str,
+    /// Ce qu'il faut écrire à la place.
+    pub instead: &'static str,
+}
+
+/// Champs déduits, relevés dans le source d'OPNsense 26.7.11.
+pub const DERIVED_FIELDS: &[DerivedField] = &[
+    // AliasReflector::setValue crée et supprime réellement les objets alias, sans confirmation ni pre-image.
+    DerivedField {
+        kind: "unbound.settings.host_override",
+        field: "aliases",
+        instead: "créer, modifier ou supprimer les alias avec unbound.host_alias (host = uuid de l'override)",
+    },
+    // ConnnectionField : sélecteurs de trafic des enfants, relus seulement.
+    DerivedField {
+        kind: "ipsec.connections.connection",
+        field: "local_ts",
+        instead: "écrire local_ts de l'objet ipsec.child rattaché",
+    },
+    DerivedField {
+        kind: "ipsec.connections.connection",
+        field: "remote_ts",
+        instead: "écrire remote_ts de l'objet ipsec.child rattaché",
+    },
+    // VipSettingsController : l'adresse est lue et écrite par `network`, qui l'emporte sur ces deux champs.
+    DerivedField {
+        kind: "interfaces.vip_settings.item",
+        field: "subnet",
+        instead: "écrire network (adresse/préfixe, ex. 10.0.0.5/24)",
+    },
+    DerivedField {
+        kind: "interfaces.vip_settings.item",
+        field: "subnet_bits",
+        instead: "écrire network (adresse/préfixe, ex. 10.0.0.5/24)",
+    },
+];
+
+/// Colonnes d'état ajoutées par la recherche d'un kind, recalculées en direct (latence d'une passerelle, état d'un
+/// service, statistiques…) : exclues de l'empreinte, en plus des champs volatils de tous les kinds
+/// (`fingerprint::is_volatile`). Déclarées par kind : ailleurs, `status` ou `source` sont de la configuration. Relevé
+/// dans les `search*Action` et les champs `volatile="true"` d'OPNsense 26.7.11.
+pub const VOLATILE_FIELDS: &[(&str, &[&str])] = &[
+    // `defaultgw` : passerelle par défaut active ; la valeur configurée est rendue dans `upstream`.
+    ("routing.settings.gateway", &["delay", "stddev", "loss", "status", "label_class", "defaultgw"]),
+    // `gateways` : états des membres ; les membres configurés sont dans item, item2…
+    ("routing.group_settings.gateway_group", &["gateways"]),
+    ("dhcrelay.settings.relay", &["status"]),
+    ("udpbroadcastrelay.settings.relay", &["status"]),
+    ("dyndns.accounts.item", &["current_ip", "current_mtime"]),
+    // libellé et origine de la règle installée, relus à chaque recherche (mise à jour quotidienne des règles)
+    ("ids.settings.policy_rule", &["msg", "source"]),
+];
+
+/// Champ de la ligne de recherche d'un kind qui change quand un **autre** kind de la même cible d'apply est écrit :
+/// une différence limitée à ces champs n'est pas une dérive quand nous avons écrit dans cet autre kind.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkedField {
+    pub kind: &'static str,
+    pub field: &'static str,
+    /// Kind dont une écriture change ce champ.
+    pub written_by: &'static str,
+}
+
+const fn linked(kind: &'static str, field: &'static str, written_by: &'static str) -> LinkedField {
+    LinkedField { kind, field, written_by }
+}
+
+/// Champs liés, relevés dans le source d'OPNsense 26.7.11.
+pub const LINKED_FIELDS: &[LinkedField] = &[
+    linked("unbound.settings.host_override", "aliases", "unbound.settings.host_alias"),
+    linked("unbound.settings.host_override", "_children", "unbound.settings.host_alias"),
+    // setClientAction et delClientAction réécrivent `peers` des instances ; `servers` d'un pair en est le reflet.
+    linked("wireguard.server.server", "peers", "wireguard.client.client"),
+    linked("wireguard.client.client", "servers", "wireguard.server.server"),
+    linked("ipsec.connections.connection", "local_ts", "ipsec.connections.child"),
+    linked("ipsec.connections.connection", "remote_ts", "ipsec.connections.child"),
+];
+
+/// Listes dont l'ordre a un sens et que le générateur ne peut pas reconnaître (`AsList` ne le dit pas), ajoutées aux
+/// relations `<Sorted>` de `ordered_fields` : serveurs essayés dans l'ordre, suffixes de recherche, première adresse
+/// d'une interface. Ailleurs, deux listes de mêmes éléments sont égales pour les contrôles après écriture.
+pub const ORDERED_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "kea.dhcpv4.subnet",
+        &[
+            "option_data.domain_name_servers",
+            "option_data.domain_search",
+            "option_data.routers",
+            "option_data.ntp_servers",
+            "option_data.time_servers",
+        ],
+    ),
+    (
+        "kea.dhcpv4.reservation",
+        &[
+            "option_data.domain_name_servers",
+            "option_data.domain_search",
+            "option_data.routers",
+            "option_data.ntp_servers",
+            "option_data.time_servers",
+        ],
+    ),
+    ("kea.dhcpv6.subnet", &["option_data.dns_servers", "option_data.domain_search"]),
+    ("kea.dhcpv6.reservation", &["domain_search"]),
+    ("radvd.settings.entry", &["RDNSS", "DNSSL"]),
+    ("openvpn.instances.instance", &["remote", "dns_servers", "dns_domain", "dns_domain_search", "ntp_servers"]),
+    (
+        "openvpn.client_overwrites.cso",
+        &["dns_servers", "dns_domain", "dns_domain_search", "ntp_servers", "wins_servers"],
+    ),
+    ("wireguard.server.server", &["dns", "tunneladdress"]),
+    ("ipsec.connections.connection", &["remote_addrs"]),
+    ("ipsec.pools.pool", &["dns"]),
+    ("haproxy.settings.resolver", &["nameservers"]),
+    ("nginx.settings.location", &["index"]),
+    ("freeradius.dhcp.dhcp", &["dns"]),
+    ("freeradius.proxy.homeserverpool", &["homeservers"]),
+];
+
 /// Kinds générés retirés du registre.
 pub const DENIED_KINDS: &[&str] = &[
     // jetons d'API Telegraf : le type ne porte qu'un secret

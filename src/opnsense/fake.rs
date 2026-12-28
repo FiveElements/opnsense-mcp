@@ -225,6 +225,16 @@ struct Collection {
     rows: BTreeMap<String, Map<String, Value>>,
 }
 
+/// Forme d'un champ dans la réponse de `get_*`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    /// Select dont les clés sont 0..n : `json_encode` en fait une liste `[{value, selected}, …]`. Une valeur hors
+    /// liste est refusée à l'écriture.
+    IndexedSelect(usize),
+    /// `AsList` / `<Sorted>` : `{valeur: {value, selected: 1}, …}` dans l'ordre enregistré.
+    StoredOrder,
+}
+
 /// id du kind d'une collection.
 type CollectionKey = String;
 
@@ -246,6 +256,14 @@ struct Model {
     cascades: Vec<(CollectionKey, CollectionKey, String)>,
     /// Champs select renvoyés par `get` avec toutes leurs options possibles : (collection, champ).
     options: Vec<(CollectionKey, String)>,
+    /// Champs renvoyés par `get` autrement que comme une chaîne : (collection, champ, forme).
+    shapes: Vec<(CollectionKey, String, Shape)>,
+    /// Colonnes de `search_*` recalculées à chaque lecture (latence d'une passerelle…) : (collection, colonne).
+    live: Vec<(CollectionKey, String)>,
+    /// Fichiers `/tmp/delete_*.todo` écrits : retraits faits au prochain apply.
+    todos: Vec<String>,
+    /// Nombre de lectures `search_*` (valeur des colonnes `live`).
+    ticks: u64,
     diff: Option<Value>,
     next: u64,
     base_time: u64,
@@ -331,6 +349,30 @@ impl ModelApi {
     pub fn select_of_names(self, spec: &KindSpec, field: &str) -> Self {
         self.model.lock().unwrap().options.push((spec.id.clone(), field.to_owned()));
         self
+    }
+
+    /// `get` renvoie `field` comme un `OptionField` obligatoire dont les clés sont 0..`n` : une **liste** JSON de
+    /// `{value, selected}` (version IPsec, verbosité OpenVPN) ; toute autre valeur est refusée (« Option not in list »).
+    pub fn indexed_select(self, spec: &KindSpec, field: &str, n: usize) -> Self {
+        self.model.lock().unwrap().shapes.push((spec.id.clone(), field.to_owned(), Shape::IndexedSelect(n)));
+        self
+    }
+
+    /// `get` renvoie `field` comme un champ `AsList` ou `<Sorted>` : les valeurs choisies, dans l'ordre enregistré.
+    pub fn stored_order(self, spec: &KindSpec, field: &str) -> Self {
+        self.model.lock().unwrap().shapes.push((spec.id.clone(), field.to_owned(), Shape::StoredOrder));
+        self
+    }
+
+    /// Colonne d'état ajoutée par `search_*`, différente à chaque lecture (latence, dernière mise à jour).
+    pub fn live_column(self, spec: &KindSpec, column: &str) -> Self {
+        self.model.lock().unwrap().live.push((spec.id.clone(), column.to_owned()));
+        self
+    }
+
+    /// Retraits planifiés pour le prochain apply (`/tmp/delete_vip_*.todo`).
+    pub fn todos(&self) -> Vec<String> {
+        self.model.lock().unwrap().todos.clone()
     }
 
     /// Fin tardive d'une suppression envoyée (traitée par OPNsense après notre relecture) : objet retiré, révision
@@ -522,6 +564,157 @@ fn push_revision(m: &mut Model, user: &str, description: &str) {
     }));
 }
 
+const HOST_OVERRIDE: &str = "unbound.settings.host_override";
+const HOST_ALIAS: &str = "unbound.settings.host_alias";
+const WG_CLIENT: &str = "wireguard.client.client";
+const WG_SERVER: &str = "wireguard.server.server";
+const VIP: &str = "interfaces.vip_settings.item";
+const VLAN: &str = "interfaces.vlan_settings.item";
+
+fn text(row: &Map<String, Value>, field: &str) -> String {
+    row.get(field).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+fn list(row: &Map<String, Value>, field: &str) -> Vec<String> {
+    text(row, field).split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+fn rows_of<'a>(m: &'a Model, id: &str) -> Option<&'a BTreeMap<String, Map<String, Value>>> {
+    m.collections.iter().find(|c| c.id == id).map(|c| &c.rows)
+}
+
+fn select(options: impl IntoIterator<Item = (String, bool)>) -> Value {
+    Value::Object(
+        options.into_iter().map(|(k, on)| (k.clone(), json!({"value": k, "selected": u8::from(on)}))).collect(),
+    )
+}
+
+/// Nom complet d'un alias d'hôte Unbound (`AliasReflector`) : le domaine vide est celui du parent.
+fn alias_name(alias: &Map<String, Value>, parent: &Map<String, Value>) -> String {
+    let domain = Some(text(alias, "domain")).filter(|d| !d.is_empty()).unwrap_or_else(|| text(parent, "domain"));
+    format!("{}.{domain}", text(alias, "hostname"))
+}
+
+/// Champs déduits d'une autre collection déclarée, comme le font les contrôleurs d'OPNsense 26.7.11 :
+/// `aliases` (et `_children` en recherche) d'un override Unbound, `servers` d'un pair WireGuard.
+fn reflect(m: &Model, id: &str, uuid: &str, row: &mut Map<String, Value>, search: bool) {
+    if let (HOST_OVERRIDE, Some(aliases)) = (id, rows_of(m, HOST_ALIAS)) {
+        let mine: Vec<_> = aliases.iter().filter(|(_, a)| text(a, "host") == uuid).collect();
+        let names: Vec<String> = mine.iter().map(|(_, a)| alias_name(a, row)).collect();
+        if search {
+            row.insert("isAlias".into(), json!(false));
+            if !mine.is_empty() {
+                let children: Vec<Value> = mine
+                    .iter()
+                    .map(|(u, a)| json!({"uuid": u, "isAlias": true, "hostname": a.get("hostname")}))
+                    .collect();
+                row.insert("_children".into(), json!(children));
+            }
+            row.insert("aliases".into(), json!(names.join(",")));
+        } else {
+            // explode(',', '') = [''] : une option vide choisie
+            let names = if names.is_empty() { vec![String::new()] } else { names };
+            row.insert("aliases".into(), select(names.into_iter().map(|n| (n, true))));
+        }
+    }
+    if let (WG_CLIENT, Some(servers)) = (id, rows_of(m, WG_SERVER)) {
+        let attached = |s: &Map<String, Value>| list(s, "peers").iter().any(|p| p == uuid);
+        let value = if search {
+            json!(servers.iter().filter(|(_, s)| attached(s)).map(|(u, _)| u.clone()).collect::<Vec<_>>().join(","))
+        } else {
+            select(servers.iter().map(|(u, s)| (u.clone(), attached(s))))
+        };
+        row.insert("servers".into(), value);
+    }
+}
+
+/// Champs reflétés d'un corps `add`/`set` : retirés de l'objet enregistré, écrits dans l'autre collection par
+/// [`write_reflected`].
+fn take_reflected(m: &Model, id: &str, fields: &mut Map<String, Value>) -> Option<Vec<String>> {
+    let (field, other) = match id {
+        HOST_OVERRIDE => ("aliases", HOST_ALIAS),
+        WG_CLIENT => ("servers", WG_SERVER),
+        _ => return None,
+    };
+    rows_of(m, other)?;
+    let given = fields.contains_key(field);
+    let values = list(fields, field);
+    fields.remove(field);
+    // setClientAction repart de servers=[] quand le champ manque ; un reflet Unbound absent ne change rien.
+    (given || id == WG_CLIENT).then_some(values)
+}
+
+fn write_reflected(m: &mut Model, id: &str, uuid: &str, values: &[String]) {
+    if id == WG_CLIENT {
+        let Some(servers) = m.collections.iter_mut().find(|c| c.id == WG_SERVER) else { return };
+        for (u, s) in &mut servers.rows {
+            let mut peers = list(s, "peers");
+            match (peers.iter().position(|p| p == uuid), values.contains(u)) {
+                (Some(i), false) => drop(peers.remove(i)),
+                (None, true) => peers.push(uuid.to_owned()),
+                _ => continue,
+            }
+            s.insert("peers".into(), json!(peers.join(",")));
+        }
+        return;
+    }
+    // AliasReflector::setValue : crée et supprime réellement les objets alias.
+    let parent = rows_of(m, HOST_OVERRIDE).and_then(|r| r.get(uuid)).cloned().unwrap_or_default();
+    let mut next = m.next;
+    let Some(aliases) = m.collections.iter_mut().find(|c| c.id == HOST_ALIAS) else { return };
+    aliases.rows.retain(|_, a| text(a, "host") != uuid || values.contains(&alias_name(a, &parent)));
+    let kept: Vec<String> =
+        aliases.rows.values().filter(|a| text(a, "host") == uuid).map(|a| alias_name(a, &parent)).collect();
+    for name in values.iter().filter(|n| !kept.contains(n)) {
+        let (hostname, domain) = name.split_once('.').unwrap_or((name, ""));
+        let domain = if domain == text(&parent, "domain") { "" } else { domain };
+        next += 1;
+        aliases.rows.insert(
+            format!("alias-{next:04}"),
+            json!({"enabled": "1", "host": uuid, "hostname": hostname, "domain": domain, "description": ""})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    m.next = next;
+}
+
+/// Traitements propres à un contrôleur avant `addBase`/`setBase` : refus éventuel, champs recalculés depuis le corps.
+fn controller_quirks(m: &mut Model, id: &str, uuid: &str, fields: &mut Map<String, Value>) -> Option<Value> {
+    let refused = |field: String, msg: &str| Some(json!({"result": "failed", "validations": { field: msg }}));
+    let current = rows_of(m, id).and_then(|r| r.get(uuid)).cloned();
+    for (_, field, shape) in m.shapes.iter().filter(|(k, _, _)| k == id) {
+        if let (Shape::IndexedSelect(n), Some(v)) = (shape, fields.get(field))
+            && v.as_str().and_then(|s| s.parse::<usize>().ok()).is_none_or(|i| i >= *n)
+        {
+            return refused(field.clone(), "Option not in list.");
+        }
+    }
+    if id == VIP {
+        // getVipOverlay : sans `network`, subnet et subnet_bits sont vidés ; setItemAction planifie le retrait de
+        // l'adresse quand le réseau ou l'interface postés diffèrent de ceux enregistrés.
+        if text(fields, "network").is_empty() {
+            return refused("vip.network".into(), "A valid network address is required.");
+        }
+        if let Some(cur) = current
+            && ["network", "interface"].iter().any(|f| text(fields, f) != text(&cur, f))
+        {
+            m.todos.push(format!("delete_vip_{uuid}"));
+        }
+    } else if let (VLAN, Some(cur)) = (id, current) {
+        // generateVlanIfName : nom repris du corps, sinon gardé s'il suit la convention, sinon renuméroté.
+        let (old, parent) = (text(&cur, "vlanif"), text(fields, "if"));
+        let prefix = if parent.contains("vlan") { "qinq" } else { "vlan" };
+        let kept = old == format!("{parent}_vlan{}", text(fields, "tag"))
+            || (!old.contains("_vlan") && old.starts_with(prefix));
+        if text(fields, "vlanif").is_empty() {
+            fields.insert("vlanif".into(), json!(if kept { old } else { format!("{prefix}01") }));
+        }
+    }
+    None
+}
+
 fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, ApiError> {
     let key = path.to_string();
     if let Some(v) = m.statics.get(&key) {
@@ -545,16 +738,31 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
         return Err(ApiError::Http { status: 404, message: format!("pas de réponse programmée pour {key}") });
     };
     let mut revision = false;
-    let c = &mut m.collections[idx];
+    let c = &m.collections[idx];
+    let id = c.id.clone();
+    let is_search = c.search == cmd;
     let verb = c.commands.iter().find(|(_, command)| *command == cmd).map(|(v, _)| (*v).to_owned());
-    let uuid = args.first().cloned().unwrap_or_default();
-    let fields =
-        || body.and_then(|b| b.get(c.body_key.as_str())).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut uuid = args.first().cloned().unwrap_or_default();
+    let mut sent =
+        body.and_then(|b| b.get(c.body_key.as_str())).and_then(Value::as_object).cloned().unwrap_or_default();
+    let writes = !is_search && matches!(verb.as_deref(), Some("add" | "set"));
     // OPNsense : un tableau à la place d'une valeur simple fait échouer `BaseField::setNodes` (HTTP 500).
-    if matches!(verb.as_deref(), Some("add" | "set")) && fields().values().any(Value::is_array) {
+    if writes && sent.values().any(Value::is_array) {
         return Err(ApiError::Http { status: 500, message: "Internal Server Error".into() });
     }
-    let resp = if c.search == cmd {
+    let mut reflected = None;
+    if writes {
+        if let Some(refusal) = controller_quirks(m, &id, &uuid, &mut sent) {
+            return Ok(refusal);
+        }
+        reflected = take_reflected(m, &id, &mut sent);
+    }
+    if is_search {
+        m.ticks += 1;
+    }
+    let c = &mut m.collections[idx];
+    let fields = || sent.clone();
+    let mut resp = if is_search {
         let current = body.and_then(|b| b.get("current")).and_then(Value::as_u64).unwrap_or(1).max(1);
         let count = body.and_then(|b| b.get("rowCount")).and_then(Value::as_u64).unwrap_or(10);
         let all: Vec<Value> = c
@@ -609,6 +817,7 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
                     let c = &mut m.collections[idx];
                     let new = format!("{}-{:04}", c.body_key, m.next);
                     c.rows.insert(new.clone(), f);
+                    uuid.clone_from(&new);
                     revision = true;
                     json!({"result": "saved", "uuid": new})
                 }
@@ -660,7 +869,35 @@ fn route(m: &mut Model, path: &ApiPath, body: Option<&Value>) -> Result<Value, A
             _ => return Err(ApiError::Http { status: 404, message: format!("commande inconnue {key}") }),
         }
     };
+    if is_search {
+        for row in resp["rows"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            let u = text(row, "uuid");
+            reflect(m, &id, &u, row, true);
+            for (_, column) in m.live.iter().filter(|(k, _)| *k == id) {
+                row.insert(column.clone(), json!(format!("{}.0 ms", m.ticks)));
+            }
+        }
+    } else if verb.as_deref() == Some("get") {
+        for row in resp.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+            reflect(m, &id, &uuid, row, false);
+            for (_, field, shape) in m.shapes.iter().filter(|(k, _, _)| *k == id) {
+                let value = match shape {
+                    Shape::IndexedSelect(n) => {
+                        let chosen = text(row, field);
+                        let option =
+                            |i| json!({"value": format!("option {i}"), "selected": u8::from(chosen == format!("{i}"))});
+                        Value::Array((0..*n).map(option).collect())
+                    }
+                    Shape::StoredOrder => select(list(row, field).into_iter().map(|v| (v, true))),
+                };
+                row.insert(field.clone(), value);
+            }
+        }
+    }
     if revision {
+        if let Some(values) = reflected {
+            write_reflected(m, &id, &uuid, &values);
+        }
         push_revision(m, MCP_USER, &format!("/api/{key} made changes"));
     }
     Ok(resp)

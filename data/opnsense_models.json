@@ -83,7 +83,10 @@
       "toggle": "toggle",
       "toggle_mode": "flip",
       "apply": "acmeclient/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "ordered_fields": [
+        "restartActions"
+      ]
     },
     {
       "id": "acmeclient.validations.validation",
@@ -1256,7 +1259,10 @@
       "toggle": "toggle_backend",
       "toggle_mode": "flip",
       "apply": "haproxy/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "ordered_fields": [
+        "linkedActions"
+      ]
     },
     {
       "id": "haproxy.settings.cpu",
@@ -1309,7 +1315,10 @@
       "set": "set_fcgi",
       "del": "del_fcgi",
       "apply": "haproxy/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "ordered_fields": [
+        "linkedActions"
+      ]
     },
     {
       "id": "haproxy.settings.frontend",
@@ -1331,6 +1340,9 @@
       "apply_kind": "reconfigure",
       "secret_fields": [
         "stickiness_counter_key"
+      ],
+      "ordered_fields": [
+        "linkedActions"
       ]
     },
     {
@@ -2896,7 +2908,10 @@
       "toggle": "toggle_pac_rule",
       "toggle_mode": "flip",
       "apply": "proxy/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "ordered_fields": [
+        "proxies"
+      ]
     },
     {
       "id": "proxy.settings.remote_blacklist",
@@ -3363,7 +3378,11 @@
       "toggle": "toggle_item",
       "toggle_mode": "target",
       "apply": "radsecproxy/service/reconfigure",
-      "apply_kind": "reconfigure"
+      "apply_kind": "reconfigure",
+      "ordered_fields": [
+        "server",
+        "accountingServer"
+      ]
     },
     {
       "id": "radsecproxy.rewrites.item",

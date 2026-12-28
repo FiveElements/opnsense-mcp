@@ -13,7 +13,7 @@
 //! sens du toggle (`$disabled` = inversé), endpoint d'application (apply hérité de FilterBaseController, reconfigure du
 //! contrôleur, sinon reconfigure du contrôleur de service du module), champs secrets (PasswordField…) et séparateurs de
 //! liste différents de la virgule (AliasContentField, FieldSeparator, types de champ propres au module qui découpent leur
-//! valeur sur les retours ligne, comme KeaPoolsField).
+//! valeur sur les retours ligne, comme KeaPoolsField) et relations dont l'ordre est gardé (`<Sorted>Y</Sorted>`).
 //! Chaque chemin est vérifié contre le catalogue embarqué : une action absente du catalogue est abandonnée (avertissement).
 use std::{
     collections::{BTreeMap, HashMap},
@@ -328,6 +328,8 @@ struct KindOut {
     secret_fields: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     list_separators: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ordered_fields: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -363,6 +365,24 @@ fn fields(node: &Node, prefix: &str, out: &mut Vec<(String, String, Option<Strin
     }
 }
 
+/// Relations dont OPNsense garde l'ordre enregistré (`ModelRelationField` avec `<Sorted>Y</Sorted>` : règles d'un
+/// frontend HAProxy…). `OptionField` ignore cette option et `AsList` ne dit rien du sens de l'ordre : ces listes sont
+/// déclarées à la main (`overrides::ORDERED_FIELDS`).
+fn sorted_relations(node: &Node, prefix: &str, out: &mut Vec<String>) {
+    for c in &node.children {
+        let name = format!("{prefix}{}", c.name);
+        match c.attr("type") {
+            Some(t) if t.ends_with("ModelRelationField") => {
+                if c.child("Sorted").is_some_and(|s| s.text.trim().eq_ignore_ascii_case("y")) {
+                    out.push(name);
+                }
+            }
+            Some(_) => {}
+            None => sorted_relations(c, &format!("{name}."), out),
+        }
+    }
+}
+
 /// Types de champs à valeurs fermées ou structurées : jamais un secret, quel que soit leur nom.
 const NON_SECRET_TYPES: &[&str] = &[
     "BooleanField",
@@ -392,23 +412,34 @@ fn newline_list_type(app_dirs: &[PathBuf], model_dir: &str, field_type: &str) ->
         })
 }
 
-fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, Vec<String>, BTreeMap<String, String>) {
+/// Ce que le modèle XML dit d'un kind.
+#[derive(Default)]
+struct ModelInfo {
+    description: String,
+    secret_fields: Vec<String>,
+    list_separators: BTreeMap<String, String>,
+    ordered_fields: Vec<String>,
+}
+
+fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> ModelInfo {
     let rel = model_class.replace('\\', "/");
     let model_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
     let Some(xml) = app_dirs.iter().find_map(|d| fs::read_to_string(d.join("models").join(format!("{rel}.xml"))).ok())
     else {
-        return (String::new(), vec![], BTreeMap::new());
+        return ModelInfo::default();
     };
-    let Some(root) = parse_xml(&xml) else { return (String::new(), vec![], BTreeMap::new()) };
+    let Some(root) = parse_xml(&xml) else { return ModelInfo::default() };
     let description =
         root.child("description").map(|d| d.text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let mut node = root.child("items");
     for seg in path.split('.').filter(|s| !s.is_empty()) {
         node = node.and_then(|n| n.child(seg));
     }
-    let Some(node) = node else { return (description, vec![], BTreeMap::new()) };
+    let Some(node) = node else { return ModelInfo { description, ..Default::default() } };
     let mut fs_ = Vec::new();
     fields(node, "", &mut fs_);
+    let mut ordered_fields = Vec::new();
+    sorted_relations(node, "", &mut ordered_fields);
     let redactor = Redactor::default();
     let secrets = fs_
         .iter()
@@ -433,7 +464,7 @@ fn model_info(app_dirs: &[PathBuf], model_class: &str, path: &str) -> (String, V
             (sep != ",").then(|| (n.clone(), sep))
         })
         .collect();
-    (description, secrets, seps)
+    ModelInfo { description, secret_fields: secrets, list_separators: seps, ordered_fields }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -600,9 +631,9 @@ fn main() -> anyhow::Result<()> {
                     None => "flip",
                 }
             });
-            let (description, secret_fields, list_separators) = match (&c.model_class, &model_path) {
+            let info = match (&c.model_class, &model_path) {
                 (Some(mc), Some(p)) => model_info(&app_dirs, mc, p),
-                _ => (String::new(), vec![], BTreeMap::new()),
+                _ => ModelInfo::default(),
             };
             let noun_id = if noun.is_empty() { body_key.clone() } else { noun.clone() };
             let (search, add, set, del) = (has("search"), has("add"), has("set"), has("del"));
@@ -612,7 +643,7 @@ fn main() -> anyhow::Result<()> {
                 module: c.module.clone(),
                 controller: c.controller.clone(),
                 noun: noun.clone(),
-                description,
+                description: info.description,
                 model_path: model_path.clone(),
                 body_key,
                 search,
@@ -624,8 +655,9 @@ fn main() -> anyhow::Result<()> {
                 toggle_mode,
                 apply: apply.as_ref().map(|(p, _)| p.clone()),
                 apply_kind: apply.as_ref().map(|(_, k)| *k),
-                secret_fields,
-                list_separators,
+                secret_fields: info.secret_fields,
+                list_separators: info.list_separators,
+                ordered_fields: info.ordered_fields,
             });
         }
     }

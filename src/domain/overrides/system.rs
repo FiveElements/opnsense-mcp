@@ -135,6 +135,9 @@ const OVERRIDES: &[Override] = &[
     },
     Override {
         aliases: &["interfaces.vlan"],
+        // generateVlanIfName lit if, tag et vlanif dans le corps : sans eux, un périphérique au nom historique
+        // (em0_vlan10) ou QinQ (qinq01) serait renommé, ou l'update refusé si l'interface est assignée.
+        preserve_fields: &["if", "tag", "vlanif"],
         notes: APPLY_INTERFACE,
         ..Override::new("interfaces.vlan_settings.item")
     },
@@ -160,7 +163,17 @@ const OVERRIDES: &[Override] = &[
         notes: APPLY_INTERFACE,
         ..Override::new("interfaces.vxlan_settings.item")
     },
-    Override { aliases: &["interfaces.vip"], notes: APPLY_INTERFACE, ..Override::new("interfaces.vip_settings.item") },
+    Override {
+        aliases: &["interfaces.vip"],
+        // getVipOverlay vide subnet et subnet_bits sans network ; setItemAction planifie le retrait de l'adresse
+        // (/tmp/delete_vip_<uuid>.todo) quand network ou interface manquent ou changent.
+        preserve_fields: &["network", "interface"],
+        notes: &[
+            "network = adresse/préfixe (ex. 10.0.0.5/24) ; subnet et subnet_bits en sont déduits",
+            "apply reconfigure le type d'interface : coupure du trafic qui la traverse, administration comprise",
+        ],
+        ..Override::new("interfaces.vip_settings.item")
+    },
     // ---- routes et passerelles ----
     Override {
         // RoutesController::setrouteAction lit $_POST['route']['network'] : absent du patch, il planifie la

@@ -1232,7 +1232,7 @@ impl OpnsenseService {
         if !self.changesets(|m| m.get(&target).is_some_and(|c| c.baselines.contains_key(spec.id.as_str()))) {
             match fingerprint::fetch_collection(&*self.api, spec).await {
                 Ok(rows) => {
-                    let snap = Snapshot::of(&rows);
+                    let snap = Snapshot::of(spec, &rows);
                     self.changesets(|m| {
                         if let Some(c) = m.get_mut(&target) {
                             c.baselines.insert(spec.id.as_str(), (spec, snap));
@@ -1493,13 +1493,13 @@ impl OpnsenseService {
             detail: detail.into(),
         };
         let again = self.fetch(spec, uuid).await?;
-        if batch::stored(&again) != batch::stored(current) {
+        if batch::stored(spec, &again) != batch::stored(spec, current) {
             return Err(changed("objet modifié pendant la confirmation"));
         }
         if let Some(before) = cascade {
             let kind = KindId::parse(spec.id.as_str()).ok_or_else(|| changed("type inconnu"))?;
-            let now = self.cascade_children(kind, uuid).await.map(|c| batch::stored(&cascade_value(&c)));
-            if now != Some(batch::stored(before)) {
+            let now = self.cascade_children(kind, uuid).await.map(|c| batch::stored_cascade(&cascade_value(&c)));
+            if now != Some(batch::stored_cascade(before)) {
                 return Err(changed("objets rattachés modifiés ou illisibles"));
             }
         }
@@ -2196,7 +2196,7 @@ impl OpnsenseService {
                 }
                 Err(e) => return Err(e),
             };
-            let now = Snapshot::of(&rows);
+            let now = Snapshot::of(kspec, &rows);
             report.fingerprints.push(FingerprintReport {
                 kind,
                 baseline: baseline.fingerprint.clone(),
@@ -2483,15 +2483,15 @@ impl OpnsenseService {
                 ));
                 continue;
             };
-            let now = Snapshot::of(&rows);
+            let now = Snapshot::of(spec, &rows);
             self.changesets(|m| {
                 let Some((_, base)) = m.get_mut(target).and_then(|c| c.baselines.get_mut(spec.id.as_str())) else {
                     return;
                 };
                 for (_, old, new) in refresh.iter().filter(|(s, _, _)| s.id == spec.id) {
                     let known = base.rows.contains_key(old.as_deref().unwrap_or(new));
-                    if let (true, Some(h)) = (known, now.rows.get(new)) {
-                        base.replace_row(old.as_deref(), new, h.clone());
+                    if known && now.rows.contains_key(new) {
+                        base.replace_row(old.as_deref(), new, &now);
                     }
                 }
             });

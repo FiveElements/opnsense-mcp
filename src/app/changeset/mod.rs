@@ -32,7 +32,7 @@ pub(crate) use verify::{Verified, fetch_raw, verify_create, verify_delete, verif
 
 use crate::{
     backup::{BackupRecord, ConfigRevision},
-    domain::kinds::KindSpec,
+    domain::{kinds::KindSpec, overrides::LINKED_FIELDS},
 };
 use fingerprint::Expectations;
 
@@ -144,7 +144,10 @@ impl Changeset {
     /// Ce que nos mutations autorisent à avoir changé dans la collection d'un type.
     pub(crate) fn expectations(&self, kind: &str) -> Expectations {
         let mut exp = Expectations::default();
+        let linked: Vec<&str> = LINKED_FIELDS.iter().filter(|l| l.kind == kind).map(|l| l.written_by).collect();
         for m in &self.mutations {
+            let mut written = std::iter::once(m.spec).chain(m.cascade.iter().map(|c| c.spec));
+            exp.linked_writes |= written.any(|s| linked.contains(&s.id.as_str()));
             for c in m.cascade.iter().filter(|c| c.spec.id == kind) {
                 exp.deleted.insert(c.uuid.clone());
             }
