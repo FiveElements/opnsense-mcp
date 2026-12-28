@@ -3,7 +3,7 @@
 Toutes les évolutions notables de ce projet sont consignées ici. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon [SemVer](https://semver.org/lang/fr/).
 
-## [Unreleased]
+## [0.3.5](https://github.com/FiveElements/opnsense-mcp/compare/v0.3.4...v0.3.5) (2026-12-28)
 
 Corrections issues d'un audit complet du code (sécurité, écritures, protocole MCP, client OPNsense, tests et CI).
 
